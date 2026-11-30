@@ -108,8 +108,8 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal(tools.find(t => t.name === "lark_approval_status")?.annotations?.readOnlyHint, true);
     assert.equal(tools.find(t => t.name === "forge__deploy__production")?.annotations?.readOnlyHint, false);
     const now = new Date().toISOString(), source = { chat_id: "oc_fixture", chat_type: "p2p" };
-    app.store.db.prepare("INSERT INTO lark_codex_sessions (session_key,chat_id,trust_scope,codex_session_id,created_at,updated_at) VALUES (?,?,'untrusted','00000000-0000-4000-8000-000000000017',?,?)")
-      .run(larkCodexSessionKeyForMessage(source, false), source.chat_id, now, now);
+    app.store.db.prepare("INSERT INTO lark_codex_sessions (session_key,chat_id,trust_scope,codex_session_id,codex_model,created_at,updated_at) VALUES (?,?,'untrusted','00000000-0000-4000-8000-000000000017',?,?,?)")
+      .run(larkCodexSessionKeyForMessage(source, false), source.chat_id, config.larkCodexModel, now, now);
     app.store.db.prepare(`INSERT INTO lark_messages(id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,content,mentioned,reply_trigger,reply_status,codex_status,raw_json,received_at,created_at)
       VALUES(1,'om_fixture','oc_fixture','p2p','ou_requester','user','text','Deploy the fixture service',1,'p2p','skipped','failed','{}',?,?)`).run(now, now);
     assert.equal(enqueueLarkCodexReply(1), true);
@@ -184,8 +184,8 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     app.store.setSetting("ownerMessageFastPathEnabled", "true");
     app.store.setSetting("ownerMessageFastPathOwnerId", "ou_owner");
     app.store.db.prepare("INSERT INTO contacts (open_id,name,updated_at) VALUES (?,?,?)").run("ou_contact", "Example", now);
-    app.store.db.prepare("INSERT INTO lark_codex_sessions (session_key,chat_id,trust_scope,codex_session_id,created_at,updated_at) VALUES (?,?,'trusted','00000000-0000-4000-8000-000000000017',?,?)")
-      .run(larkCodexSessionKeyForMessage(source, true), source.chat_id, now, now);
+    app.store.db.prepare("INSERT INTO lark_codex_sessions (session_key,chat_id,trust_scope,codex_session_id,codex_model,created_at,updated_at) VALUES (?,?,'trusted','00000000-0000-4000-8000-000000000017',?,?,?)")
+      .run(larkCodexSessionKeyForMessage(source, true), source.chat_id, config.larkCodexModel, now, now);
     const ownerId = Number(app.store.db.prepare(`INSERT INTO lark_messages(message_id,chat_id,chat_type,sender_id,sender_type,message_type,content,mentioned,reply_trigger,reply_status,codex_status,raw_json,received_at,created_at)
       VALUES('om_owner','oc_fixture','p2p','ou_owner','user','text','跟Example说：hello',1,'p2p','skipped','failed','{}',?,?)`).run(now, now).lastInsertRowid);
     assert.equal(enqueueLarkCodexReply(ownerId), true);

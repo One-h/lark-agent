@@ -248,6 +248,7 @@ export class SqliteAgentStore {
     this.ensureColumn("contacts", "source", "TEXT NOT NULL DEFAULT 'manual'");
     this.ensureColumn("contacts", "created_at", "TEXT");
     this.ensureColumn("contacts", "last_seen_at", "TEXT");
+    this.ensureColumn("lark_codex_sessions", "codex_model", "TEXT");
     this.ensureColumn("lark_messages", "direction", "TEXT NOT NULL DEFAULT 'inbound'");
     this.ensureColumn("lark_messages", "sender_type", "TEXT");
     this.ensureColumn("lark_messages", "listener_verified", "INTEGER NOT NULL DEFAULT 0");
