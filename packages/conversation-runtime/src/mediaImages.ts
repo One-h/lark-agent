@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { downloadLarkStickerResource } from "@lark-agent/adapter-lark-cli";
 import type { LarkMessageRow } from "./context.js";
 import { detectStickerImage } from "./stickers.js";
 
@@ -11,6 +12,14 @@ type ImageMessage = Pick<LarkMessageRow, "message_id" | "message_type" | "conten
   & Partial<Pick<LarkMessageRow, "reply_to_raw_json">>;
 
 export type LarkImageResource = { messageId: string; imageKey: string };
+export type LarkStickerImageResource = { messageId: string; kind: "sticker" };
+
+export function larkStickerImagesFromMessage(message: ImageMessage): LarkStickerImageResource[] {
+  const ids = new Set<string>();
+  if (message.reply_to_message_type === "sticker" && message.reply_to_message_id) ids.add(message.reply_to_message_id);
+  if (message.message_type === "sticker" && message.message_id) ids.add(message.message_id);
+  return [...ids].map(messageId => ({ messageId, kind: "sticker" }));
+}
 
 export function imageKeysFromContent(content: string | null): string[] {
   if (!content) return [];
@@ -79,13 +88,44 @@ export async function downloadLarkImageToTask(input: {
     const parsed = JSON.parse(stdout) as { data?: { saved_path?: unknown } };
     if (typeof parsed.data?.saved_path === "string") saved = parsed.data.saved_path;
   } catch { /* The CLI may emit a path without JSON metadata. */ }
-  const imagePath = fs.realpathSync(path.resolve(input.taskDir, saved));
-  if (!imagePath.startsWith(`${fs.realpathSync(directory)}${path.sep}`)) throw new Error("Downloaded image escaped the task directory");
-  const size = fs.statSync(imagePath).size;
-  if (size < 1 || size > 8 * 1024 * 1024) throw new Error("Downloaded image exceeds the 8 MB limit");
+  const image = readLarkTaskImage(path.resolve(input.taskDir, saved), fs.realpathSync(directory));
+  fs.chmodSync(image.path, 0o600);
+  return { path: image.path, mimeType: image.mimeType, bytes: image.bytes };
+}
+
+export async function downloadLarkStickerToTask(input: {
+  messageId: string;
+  chatId: string;
+  taskDir: string;
+  timeoutMs: number;
+}): Promise<{ path: string; mimeType: string; bytes: Buffer }> {
+  const taskDir = fs.realpathSync(input.taskDir);
+  const directory = path.join(taskDir, "images");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (fs.realpathSync(directory) !== directory) throw new Error("Sticker image directory is not local to the task");
+  const staging = fs.mkdtempSync(path.join(directory, "sticker-"));
+  const output = "attachment";
+  try {
+    await downloadLarkStickerResource({ messageId: input.messageId, chatId: input.chatId, cwd: staging,
+      output, signal: AbortSignal.timeout(input.timeoutMs) });
+    const image = readLarkTaskImage(path.join(staging, output), staging);
+    const imagePath = path.join(staging, output + image.extension);
+    fs.chmodSync(image.path, 0o600);
+    fs.renameSync(image.path, imagePath);
+    return { path: imagePath, mimeType: image.mimeType, bytes: image.bytes };
+  } catch (error) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function readLarkTaskImage(file: string, directory: string) {
+  const imagePath = fs.realpathSync(file);
+  if (!imagePath.startsWith(directory + path.sep)) throw new Error("Downloaded image escaped the task directory");
+  const stat = fs.statSync(imagePath);
+  if (!stat.isFile() || stat.size < 1 || stat.size > 8 * 1024 * 1024) throw new Error("Downloaded image is invalid or exceeds the 8 MB limit");
   const bytes = fs.readFileSync(imagePath);
   const detected = detectStickerImage(bytes);
   if (!detected) throw new Error("Downloaded file is not a supported image");
-  fs.chmodSync(imagePath, 0o600);
-  return { path: imagePath, mimeType: detected.mimeType, bytes };
+  return { path: imagePath, ...detected, bytes };
 }

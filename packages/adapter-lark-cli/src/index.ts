@@ -7,3 +7,4 @@ export * from "./replyReadback.js";
 export * from "./richReply.js";
 export * from "./progress.js";
 export * from "./managedChat.js";
+export * from "./stickerResource.js";

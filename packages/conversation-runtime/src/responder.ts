@@ -25,7 +25,7 @@ import { collectLarkTurnContext } from "./runtimeHooks.js";
 import { larkBuiltinCapabilityEnabled, larkBuiltinPluginEnabled } from "./builtinPlugins.js";
 import { recordLarkDeliveryConfirmation, publishLarkDeliveryConfirmation } from "./deliveryConfirmations.js";
 import { applySelectedSticker, runStickerTool, type StickerToolState } from "./stickerTools.js";
-import { downloadLarkImageToTask, imageMarkersWithoutKeys, larkImageResourcesFromMessage } from "./mediaImages.js";
+import { downloadLarkImageToTask, downloadLarkStickerToTask, imageMarkersWithoutKeys, larkImageResourcesFromMessage, larkStickerImagesFromMessage } from "./mediaImages.js";
 export { larkImageResourceFromMessage, larkImageResourcesFromMessage } from "./mediaImages.js";
 import { createHistoryImageBudget, createHistoryImageState, historyImagesAllowed, openLarkHistoryImage, searchLarkHistoryImages, type HistoryImageBudget, type HistoryImageState } from "./historyImages.js";
 import { conversationSpontaneousSettings } from "./spontaneous.js";
@@ -1736,13 +1736,14 @@ export function larkFileResourcesFromMessage(message: Pick<LarkMessageRow, "mess
 }
 
 export async function downloadReferencedImages(message: LarkMessageRow, taskDir: string): Promise<{ paths: string[]; missingCount: number }> {
-  const resources = larkImageResourcesFromMessage(message);
+  const images = larkImageResourcesFromMessage(message);
+  const resources = [...images, ...larkStickerImagesFromMessage(message)];
   const maxImages = 8;
   const errors: string[] = [];
   const paths: string[] = [];
   const omitted = Math.max(0, resources.length - maxImages);
-  const missingKeys = Math.max(0, imageMarkersWithoutKeys(message.content) - resources.filter((item) => item.messageId === message.message_id).length)
-    + Math.max(0, imageMarkersWithoutKeys(message.reply_to_content) - resources.filter((item) => item.messageId === message.reply_to_message_id).length);
+  const missingKeys = Math.max(0, imageMarkersWithoutKeys(message.content) - images.filter((item) => item.messageId === message.message_id).length)
+    + Math.max(0, imageMarkersWithoutKeys(message.reply_to_content) - images.filter((item) => item.messageId === message.reply_to_message_id).length);
   let missingCount = omitted + missingKeys;
   if (omitted > 0) errors.push(`${omitted} images omitted by the ${maxImages}-image limit`);
   if (missingKeys > 0) errors.push(`${missingKeys} image placeholders had no downloadable image key`);
@@ -1750,13 +1751,17 @@ export async function downloadReferencedImages(message: LarkMessageRow, taskDir:
   for (const resource of resources.slice(0, maxImages)) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) { missingCount += 1; errors.push(`${resource.messageId}: download budget exceeded`); continue; }
+    const timeoutMs = Math.min(15_000, remaining);
     try {
-      const image = await downloadLarkImageToTask({ messageId: resource.messageId, imageKey: resource.imageKey, taskDir,
-        subdirectory: "images", fileStem: `${resource.messageId}-${resource.imageKey}`, timeoutMs: Math.min(15_000, remaining) });
+      const image = "kind" in resource
+        ? await downloadLarkStickerToTask({ messageId: resource.messageId, chatId: message.chat_id ?? "", taskDir, timeoutMs })
+        : await downloadLarkImageToTask({ messageId: resource.messageId, imageKey: resource.imageKey, taskDir,
+          subdirectory: "images", fileStem: `${resource.messageId}-${resource.imageKey}`, timeoutMs });
       paths.push(image.path);
     } catch (error) {
       missingCount += 1;
-      errors.push(`${resource.messageId}/${resource.imageKey}: ${error instanceof Error ? error.message : String(error)}`);
+      const label = "kind" in resource ? "sticker" : resource.imageKey;
+      errors.push(`${resource.messageId}/${label}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   if (errors.length > 0) fs.writeFileSync(path.join(taskDir, "image-download-error.log"), `${errors.join("\n")}\n`);
