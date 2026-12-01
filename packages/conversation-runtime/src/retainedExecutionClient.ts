@@ -8,7 +8,7 @@ export { retainedForegroundMcpBearer, retainedForegroundMcpPrompt } from "./reta
 
 export type RetainedHostConfig = { socketPath: string; token: string; engineIds: readonly string[] };
 export type RetainedTurnSnapshot = NonNullable<ReturnType<RetainedExecutionTurns["attach"]>> & { foregroundLarkToolsActive?: boolean };
-export type RetainedHostStatus = { generation: string; workspace: string; engines?: readonly { id: string; foregroundLarkTools?: boolean }[] };
+export type RetainedHostStatus = { generation: string; workspace: string; engines?: readonly { id: string; foregroundLarkTools?: boolean; imageInput?: boolean }[] };
 
 export class RetainedHostError extends Error {
   constructor(readonly status: number) { super(`Retained engine host returned HTTP ${status}`); }
@@ -35,7 +35,7 @@ export class RetainedExecutionClient {
       const payload = JSON.stringify(input);
       const request = http.request({ socketPath: this.config.socketPath, method: "POST", path: "/turns", signal,
         headers: { authorization: `Bearer ${this.config.token}`, "content-type": "application/json",
-          "content-length": Buffer.byteLength(payload) } }, response => {
+          ...(Array.isArray(input.images) ? { "x-lark-input-images": "1" } : {}), "content-length": Buffer.byteLength(payload) } }, response => {
         const chunks: Buffer[] = [];
         let length = 0;
         response.on("data", (chunk: Buffer) => {

@@ -4,12 +4,16 @@ import { createServer, type IncomingMessage } from "node:http";
 import path from "node:path";
 import { z } from "zod";
 import type { ExecutionEngine } from "./executionEngines.js";
-import { larkExecutionPolicy } from "./executionEngines.js";
+import { engineImageBytes, larkExecutionPolicy } from "./executionEngines.js";
 import { retainedForegroundMcpPrompt } from "./retainedForegroundMcp.js";
 import { RetainedExecutionTurns } from "./retainedExecutionTurns.js";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/);
 const generation = z.uuid();
+const imageBudget = 4 * Math.ceil(engineImageBytes / 3) + 32;
+const foregroundImages = z.array(z.strictObject({ mimeType: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]),
+  data: z.string().min(4).max(imageBudget).regex(/^[a-zA-Z0-9+/]+={0,2}$/) })).min(1).max(8)
+  .refine(images => images.reduce((size, image) => size + Buffer.byteLength(image.data, "base64"), 0) <= engineImageBytes);
 const calls = z.discriminatedUnion("method", [
   z.strictObject({ method: z.literal("status") }),
   z.strictObject({
@@ -17,7 +21,7 @@ const calls = z.discriminatedUnion("method", [
     sessionId: z.string().min(1).max(256).nullable(), model: z.string().min(1).max(256).nullable(),
     trusted: z.boolean(), deadline: z.iso.datetime().optional(), cwd: z.string().min(1).max(4096).optional(),
     lane: z.enum(["foreground", "task"]).optional(), taskId: z.uuid().optional(),
-    resumeProof: z.string().regex(/^[a-f0-9]{64}$/).optional()
+    resumeProof: z.string().regex(/^[a-f0-9]{64}$/).optional(), images: foregroundImages.optional()
   }),
   z.strictObject({ method: z.literal("attach"), generation, id, afterSequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }),
   z.strictObject({ method: z.literal("steer"), generation, id, inputId: id, text: z.string().min(1).max(24_000) }),
@@ -42,7 +46,7 @@ async function parseRequest(req: IncomingMessage) {
   for await (const chunk of req) {
     const bytes = Buffer.from(chunk);
     size += bytes.length;
-    if (size > 192_000) return null;
+    if (size > 192_000 + (req.headers["x-lark-input-images"] === "1" ? imageBudget : 0)) return null;
     chunks.push(bytes);
   }
   try { return calls.parse(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
@@ -82,7 +86,7 @@ export async function listenRetainedExecutionHost(options: {
   };
   const capabilities = (cwd: string | undefined, extra: boolean) => [...engines.values()]
     .filter(engine => !extra || taskEngineIds.has(engine.descriptor.id))
-    .map(engine => ({ id: engine.descriptor.id, models: engine.descriptor.models,
+    .map(engine => ({ id: engine.descriptor.id, models: engine.descriptor.models, ...(engine.supportsImageInput && { imageInput: true }),
       trusted: !!cwd && engine.supportsPolicy(larkExecutionPolicy(cwd, true)),
       restricted: !!cwd && engine.supportsPolicy(larkExecutionPolicy(cwd, false)) }));
   const nativeIdentities = new Map<string, { sessionId: string; turnId: string | null }>();
@@ -146,6 +150,7 @@ export async function listenRetainedExecutionHost(options: {
       const engine = engines.get(call.engineId);
       const foreground = call.lane === "foreground";
       const task = call.lane === "task";
+      if (call.images && (task || !engine?.supportsImageInput)) return send(422, { error: "image input not supported" });
       if (task !== Boolean(call.taskId) || !task && call.resumeProof || task && !call.sessionId && call.resumeProof)
         return send(422, { error: "invalid task session scope" });
       const foregroundServer = foreground ? options.foregroundMcpServer : undefined;
@@ -175,7 +180,7 @@ export async function listenRetainedExecutionHost(options: {
           recordNativeIdentity: (identity: { sessionId: string; turnId: string | null }) => nativeIdentities.set(call.id, identity)
         } };
       const text = foreground ? retainedForegroundMcpPrompt(call.text, options.token, hostGeneration, call.id, call.trusted) : call.text;
-      turns.start(call.id, engine, start, text, duration);
+      turns.start(call.id, engine, start, text, duration, call.images);
       if (foreground) foregroundTurns.add(call.id);
       if (taskScope) taskScopes.set(call.id, taskScope);
       send(202, { started: true });

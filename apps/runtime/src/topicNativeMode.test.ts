@@ -101,6 +101,38 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 }
 const mention = [{ id: { open_id: "ou_bot" } }];
 
+test("external foreground receives current file text, direct quote and quoted image bytes", async () => {
+  let received: { text: string; images?: { mimeType: string; data: string }[] } | undefined;
+  const engine: ExecutionEngine = {
+    descriptor: { id: "fixture", label: "Fixture", models: [] }, supportsImageInput: true, supportsPolicy: () => true,
+    async open() { return { id: "session", close() {}, async run(text, _signal, _event, images) {
+      received = { text, images }; return { status: "completed", text: "fixture answer" };
+    } }; }
+  };
+  const f = fixture([engine]);
+  try {
+    fs.writeFileSync(path.join(f.root, "lark-cli"), `#!${process.execPath}
+const fs=require("node:fs"), argv=process.argv.slice(2);
+if (argv.includes("+messages-resources-download")) {
+  const file=argv[argv.indexOf("--output")+1], type=argv[argv.indexOf("--type")+1];
+  fs.writeFileSync(file,type==="image"?Buffer.from("iVBORw0KGgo=","base64"):"fixture file text");
+  console.log(JSON.stringify({data:{saved_path:file}}));
+} else console.log(JSON.stringify({ok:true,data:{messages:[]},identities:{bot:{openId:"ou_bot"}}}));
+`);
+    const parent = await f.message({ message_type: "post", content: "fixture quote ![Image](img_example)" });
+    const selected = await f.runtime().app.inject({ method: "PUT", url: "/v1/chats/oc_fixture/execution",
+      headers: { authorization: "Bearer fixture-token" }, payload: { override: { engineId: "fixture", model: null } } });
+    assert.equal(selected.statusCode, 200, selected.body);
+    const child = await f.message({ mentions: mention, reply_to: parent.id, message_type: "file",
+      content: JSON.stringify({file_key:"file_fixture",file_name:"guide.md"}) });
+    await until(() => child.row().codex_status === "answered");
+    assert(received);
+    assert.match(received.text, /fixture quote/);
+    assert.match(received.text, /fixture file text/);
+    assert.deepEqual(received.images, [{ mimeType: "image/png", data: "iVBORw0KGgo=" }]);
+  } finally { await f.close(); }
+});
+
 test("group and direct chat execution settings share the registry without mixing sessions or bypassing policy", async () => {
   const opened: Array<{ engineId: string; sessionId: string | null; model: string | null; policy: LarkExecutionPolicy }> = [];
   const prompts: string[] = [];

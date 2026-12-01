@@ -111,8 +111,15 @@ that Codex preference. Changes of external routing while work is queued or runni
 rejected. `POST .../execution/cancel` requests cancellation; a 202 response
 on the topic endpoint reports admission, not proof that the agent stopped.
 
-Only new text is sent; no previous Codex thread, quotes, or attachments are
-carried over. Conversation-level routes include the configured
+Foreground engines prepare the current message, its direct quote, supported text
+files and images through the same attachment pipeline as Codex. No unrelated
+history is imported. ACP receives image blocks only if initialize advertises
+promptCapabilities.image; otherwise the prompt explicitly notes unavailable
+images. For ACP the combined image budget is 8 MiB (up to eight images).
+The retained host accepts bounded inline image data, never client-supplied
+filesystem paths. Upgrade the independent host to enable this protocol;
+older hosts still receive text and an explicit missing-image note.
+Conversation-level routes include the configured
 assistant persona on each new turn. External sessions are tracked separately by
 binding, trust scope and workspace, and an inherited topic never shares the
 main group's session. Switching a chat back to an engine can reuse its own

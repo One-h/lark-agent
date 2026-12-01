@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,6 +10,7 @@ import { readLarkReplyReceipt } from "@lark-agent/adapter-lark-cli";
 import { codexAppServer, codexAppServerActiveTurnCount, configureLarkCodexSocket, isCodexAppServerTurnRegistered, larkAgentToolsMcpServer, larkCodexSocket, larkExternalStickerMcpServer, registerCodexAppServerTurn, requestLarkCodexSocketReadback, stopLarkCodexSocketReadback, unregisterCodexAppServerTurn } from "./codexRuntime.js";
 import { addLocalAuditEvent, appSettingValue, config, configuredLarkCodexModel, configuredLarkCodexReasoningEffort, configuredLarkStickerUsageMode, db, getAppSettings, isTrustedLarkSender, larkSenderReplyProfile, larkTextReplySender, larkMediaReplySender, nowIso, recordOutboundLarkMessage, setAppSettingValue, type LarkCodexSessionRow, type LarkExecutionApprovalRow, type LarkMessageRow } from "./context.js";
 import { ensureLarkStickerSelection, larkStickerPrompt, recordLarkStickerSend, stageLarkStickerSelection, stripLarkStickerSelection } from "./stickers.js";
+import { compactAttachmentText, externalForegroundInput, type ForegroundInput, type LarkReferencedFile } from "./foregroundInput.js";
 import { captureConversationStyle, type ConversationStyle } from "./persona.js";
 import { PromptInstructionCache, type PromptInstructionSnapshot } from "./promptInstructionCache.js";
 import { sanitizeLarkReply } from "./replySanitization.js";
@@ -35,7 +37,7 @@ import { applyPlanAuthorization, approvalPlanSummary, approvalPlanToolName, clea
   declareApprovalPlan, parseApprovalPlan, planCoversOperation, preparePlanAuthorization, type ApprovalOperationKind, type ApprovalPlan } from "./approvalPlan.js";
 import { larkPromptTime, shortLarkTime } from "./promptTime.js";
 import { isNativeTopicConversation } from "./topicNativeMode.js";
-import { larkExecutionPolicy, type ExecutionEngineEvent, type ExecutionEngineSession, type ExecutionNativeApproval, type ExecutionTurnResult, type ExecutionWorkStage } from "./executionEngines.js";
+import { engineImageBytes, larkExecutionPolicy, type EngineImage, type ExecutionEngineEvent, type ExecutionEngineSession, type ExecutionNativeApproval, type ExecutionTurnResult, type ExecutionWorkStage } from "./executionEngines.js";
 import { externalExecutionForMessage, loadTopicExecutionSession, recordTopicExecution, resolveTopicExecutionEngine, saveTopicExecutionSession, topicEngineSessionKey, type ExternalExecutionRoute } from "./topicExecution.js";
 import { isLarkModelCapacityError, larkCapacityRetryDelayMs } from "./capacityRecovery.js";
 import { isNativeThreadArchived, isNativeThreadLoaded, isNativeThreadMissingError, nativeThreadArchiveSafety, nativeThreadNeedsUnarchive } from "./nativeThreadState.js";
@@ -94,13 +96,7 @@ type LarkFileResource = {
   fileName: string;
 };
 
-export type LarkReferencedFile = {
-  name: string;
-  path: string;
-  mimeType: string;
-  size: number;
-  text: string;
-};
+export type { LarkReferencedFile } from "./foregroundInput.js";
 
 export type LarkCodexUserInput =
   | { type: "text"; text: string }
@@ -389,13 +385,7 @@ function normalizedPromptText(value: string | null): string {
   return (value ?? "").replace(/\s+/g, " ").trim() || "none";
 }
 
-function compactAttachmentText(value: string, maxLength = 20_000): string {
-  const text = value.replace(/\r\n/g, "\n").trim();
-  if (text.length <= maxLength) {
-    return text;
-  }
-  return `${unicodeSafePrefix(text, maxLength)}\n\n[文件内容过长，后续已截断]`;
-}
+
 
 function formatReferencedFileForPrompt(file: LarkReferencedFile, index: number): string {
   const fence = "```";
@@ -1735,7 +1725,8 @@ export function larkFileResourcesFromMessage(message: Pick<LarkMessageRow, "mess
   return resources;
 }
 
-export async function downloadReferencedImages(message: LarkMessageRow, taskDir: string): Promise<{ paths: string[]; missingCount: number }> {
+export async function downloadReferencedImages(message: LarkMessageRow, taskDir: string,
+  onImage?: (bytes: Buffer, mimeType: string) => void): Promise<{ paths: string[]; missingCount: number }> {
   const images = larkImageResourcesFromMessage(message);
   const resources = [...images, ...larkStickerImagesFromMessage(message)];
   const maxImages = 8;
@@ -1757,6 +1748,7 @@ export async function downloadReferencedImages(message: LarkMessageRow, taskDir:
         ? await downloadLarkStickerToTask({ messageId: resource.messageId, chatId: message.chat_id ?? "", taskDir, timeoutMs })
         : await downloadLarkImageToTask({ messageId: resource.messageId, imageKey: resource.imageKey, taskDir,
           subdirectory: "images", fileStem: `${resource.messageId}-${resource.imageKey}`, timeoutMs });
+      onImage?.(image.bytes, image.mimeType);
       paths.push(image.path);
     } catch (error) {
       missingCount += 1;
@@ -1768,7 +1760,9 @@ export async function downloadReferencedImages(message: LarkMessageRow, taskDir:
   return { paths, missingCount };
 }
 
-function downloadReferencedFiles(message: LarkMessageRow, taskDir: string): LarkReferencedFile[] {
+const execLarkFile = promisify(execFile);
+
+async function downloadReferencedFiles(message: LarkMessageRow, taskDir: string): Promise<LarkReferencedFile[]> {
   const resources = larkFileResourcesFromMessage(message);
   if (resources.length === 0) {
     return [];
@@ -1778,7 +1772,7 @@ function downloadReferencedFiles(message: LarkMessageRow, taskDir: string): Lark
   const errors: string[] = [];
   for (const resource of resources) {
     const output = path.join("files", safeAttachmentFileName(resource.fileName));
-    const result = spawnSync(
+    const result = await execLarkFile(
       "lark-cli",
       [
         "im",
@@ -1794,10 +1788,10 @@ function downloadReferencedFiles(message: LarkMessageRow, taskDir: string): Lark
         "--output",
         output
       ],
-      { cwd: taskDir, encoding: "utf8" }
-    );
-    if (result.status !== 0) {
-      errors.push(`${resource.fileName}: ${(result.stderr || result.stdout || `lark-cli exited with code ${result.status}`).trim()}`);
+      { cwd: taskDir, encoding: "utf8", timeout: 15_000, maxBuffer: 256 * 1024 }
+    ).catch(() => null);
+    if (!result) {
+      errors.push(`${resource.fileName}: download failed`);
       continue;
     }
     let savedPath = path.join(taskDir, output);
@@ -1809,8 +1803,15 @@ function downloadReferencedFiles(message: LarkMessageRow, taskDir: string): Lark
     } catch {
       // Keep the requested output path when lark-cli does not return JSON.
     }
+    savedPath = path.resolve(taskDir, savedPath);
     if (!fs.existsSync(savedPath)) {
       errors.push(`${resource.fileName}: downloaded file not found at ${savedPath}`);
+      continue;
+    }
+    savedPath = fs.realpathSync(savedPath);
+    const stat = fs.statSync(savedPath);
+    if (!savedPath.startsWith(path.join(fs.realpathSync(taskDir), "files") + path.sep) || !stat.isFile() || stat.size > 8 * 1024 * 1024) {
+      errors.push("Referenced file path or size is invalid");
       continue;
     }
     const text = fs.readFileSync(savedPath, "utf8");
@@ -4326,8 +4327,7 @@ async function prepareLarkCodexMessage(larkMessageId: number, promptMode: LarkPr
   const { sessionDir, taskDir } = larkCodexTaskPaths(message, trustedSender);
   fs.mkdirSync(taskDir, { recursive: true });
   fs.mkdirSync(path.join(taskDir, "output"), { recursive: true });
-  const { paths: referencedImagePaths, missingCount: missingImageCount } = await downloadReferencedImages(message, taskDir);
-  const referencedFiles = downloadReferencedFiles(message, taskDir);
+  const { referencedImagePaths, missingImageCount, referencedFiles } = await prepareForegroundInput(message, taskDir);
   const sessionKey = preparedSessionKey(message, trustedSender);
   const promptPath = path.join(taskDir, "prompt.md");
   const stdoutPath = path.join(taskDir, "codex.stdout.jsonl");
@@ -5073,9 +5073,22 @@ function preparePluginContext(message: LarkMessageRow, engineId: string, trusted
     chatType: message.chat_type, engineId, trusted, text: message.content ?? "" });
 }
 
+async function prepareForegroundInput(row: LarkMessageRow, taskDir: string, inlineImages = false): Promise<ForegroundInput> {
+  const images: EngineImage[] = [];
+  let remaining = engineImageBytes;
+  const { paths: referencedImagePaths, missingCount: missingImageCount } = await downloadReferencedImages(row, taskDir,
+    inlineImages ? (bytes, mimeType) => {
+      if (bytes.length > remaining) return;
+      images.push({ mimeType, data: bytes.toString("base64") });
+      remaining -= bytes.length;
+    } : undefined);
+  return { row, referencedImagePaths, missingImageCount, images, referencedFiles: await downloadReferencedFiles(row, taskDir) };
+}
+
 async function prepareExternalPrompt(message: LarkMessageRow, route: ExternalExecutionRoute, trusted: boolean, text: string): Promise<string> {
   const persona = route.conversation ? captureConversationStyle(message.chat_id).effectiveInstructions : "";
   const prompt = persona ? `${persona}\n\n当前飞书消息：\n${text}` : text;
+  if (prompt.length > 24_000) throw new Error("Conversation instructions and message exceed the external engine input budget");
   const extra = await preparePluginContext(message, route.engineId, trusted);
   return prompt.length + extra.length <= 24_000 ? prompt + extra : prompt;
 }
@@ -5086,9 +5099,9 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     return;
   }
   recordTopicExecution(message.id, route);
-  const text = message.message_type === "text" ? message.content?.trim() : "";
-  if (!text || text.length > 24_000) {
-    finishExternalTopicMessage(message, "failed", "当前外部引擎只处理不超过 24,000 字符的文本。");
+  if (!["text", "image", "post", "sticker", "file"].includes(message.message_type ?? "") ||
+      message.message_type === "text" && (!message.content?.trim() || message.content.trim().length > 24_000)) {
+    finishExternalTopicMessage(message, "failed", "当前消息类型不受支持，或文本为空或超过 24,000 字符。");
     return;
   }
   const engine = resolveTopicExecutionEngine(route);
@@ -5100,14 +5113,23 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     return;
   }
   const key = topicEngineSessionKey(route, policy, message.chat_type === "group" ? larkMessageTopicKey(message) : null);
+  if (retainedLark?.supports(route.engineId) && retainedLark.busySession(key)) {
+    db.prepare("UPDATE lark_messages SET codex_dispatch_phase='queued' WHERE id=? AND codex_dispatch_phase='preparing'").run(message.id);
+    return;
+  }
+  const { taskDir } = larkCodexTaskPaths(message, trusted);
+  fs.mkdirSync(taskDir, { recursive: true });
+  const supportsImages = engine.supportsImageInput === true;
+  const { text, images } = externalForegroundInput(await prepareForegroundInput(message, taskDir, supportsImages), supportsImages);
+  const current = canDispatchLarkReply(message.id);
+  if (!current || current.codex_dispatch_phase !== "preparing" || current.codex_dispatch_context !== dispatchContext(current)) {
+    finishExternalTopicMessage(message, "no_reply", "");
+    return;
+  }
   if (retainedLark?.supports(route.engineId)) {
-    if (retainedLark.busySession(key)) {
-      db.prepare("UPDATE lark_messages SET codex_dispatch_phase='queued' WHERE id=? AND codex_dispatch_phase='preparing'").run(message.id);
-      return;
-    }
     const prompt = await prepareExternalPrompt(message, route, trusted, text);
     await retainedLark.start({ messageId: message.id, sessionKey: key, engineId: route.engineId, trusted,
-      prompt, model: route.model, sessionId: loadTopicExecutionSession(key),
+      prompt, images, model: route.model, sessionId: loadTopicExecutionSession(key),
       larkTools: Boolean(engine.supportsLarkMcp && config.larkAgentRuntimeUrl && config.larkAgentMcpToken
         && message.chat_id && message.sender_id && larkMcpSourceAllowed(message)) });
     return;
@@ -5119,7 +5141,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     const input = nextToken ? `${text}\n\n${externalLarkMcpInstructions(message, nextToken, trusted)}` : text;
     const sendSteer = active.session.steer.bind(active.session);
     markLarkTurnSubmitted(message.id);
-    const steer = Promise.resolve().then(() => sendSteer(input, AbortSignal.any([running.controller.signal, AbortSignal.timeout(12_000)]))).then(outcome => {
+    const steer = Promise.resolve().then(() => sendSteer(input, AbortSignal.any([running.controller.signal, AbortSignal.timeout(12_000)]), images)).then(outcome => {
       if (outcome === "injected") {
         recordTopicExecution(message.id, route, running.session.id, running.id);
         updateCodexState(message.id, { status: "running", startedAt: nowIso(), heartbeatAt: nowIso(),
@@ -5230,7 +5252,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
       markLarkTurnSubmitted(message.id);
       publishLarkTurnObservation(db, { kind: "turn.dispatched", runId: progressId, turnId: progressId,
         threadId: session.id, sourceMessageId: message.id, engineId: route.engineId });
-      result = await session.run(`${prompt}${mcpToken ? `\n\n${externalLarkMcpInstructions(message, mcpToken, trusted)}` : ""}${nativePolicy}`, controller.signal, onEngineEvent);
+      result = await session.run(`${prompt}${mcpToken ? `\n\n${externalLarkMcpInstructions(message, mcpToken, trusted)}` : ""}${nativePolicy}`, controller.signal, onEngineEvent, images);
       if (result.status === "completed") acceptFirstInput();
     }
     catch { /* A failed or disconnected turn is never rerun automatically. */ }

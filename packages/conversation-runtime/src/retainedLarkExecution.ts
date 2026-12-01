@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { ExecutionNativeApproval, ExecutionTurnResult, ExecutionWorkStage } from "./executionEngines.js";
+import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { unavailableEngineImages, type EngineImage, type ExecutionNativeApproval, type ExecutionTurnResult, type ExecutionWorkStage } from "./executionEngines.js";
 import { RetainedExecutionClient, RetainedHostError, type RetainedHostConfig, type RetainedHostStatus, type RetainedTurnSnapshot } from "./retainedExecutionClient.js";
 
 type Binding = { message_id: number; turn_id: string; generation: string; session_key: string;
@@ -20,6 +21,7 @@ type Hooks = {
   finish(binding: Binding, result: ExecutionTurnResult | null): (() => void) | undefined;
   ended(binding: Binding, result: ExecutionTurnResult | null): void;
 };
+
 
 export class RetainedLarkExecution {
   private readonly client: RetainedExecutionClient;
@@ -121,11 +123,13 @@ export class RetainedLarkExecution {
     return this.client.foregroundMcpContextToken(binding.generation, binding.turn_id);
   }
 
-  async start(input: Source & { prompt: string; model: string | null; sessionId: string | null; larkTools?: boolean }): Promise<void> {
+  async start(input: Source & { prompt: string; images?: EngineImage[]; model: string | null; sessionId: string | null; larkTools?: boolean }): Promise<void> {
     const host = await this.client.call<RetainedHostStatus>({ method: "status" }, this.lifetime.signal);
     if (host.workspace !== this.hooks.workspace()) throw new Error("Retained engine workspace mismatch");
     this.lifetime.signal.throwIfAborted();
     const foreground = input.larkTools && host.engines?.some(engine => engine.id === input.engineId && engine.foregroundLarkTools === true);
+    const acceptsImages = host.engines?.some(e => e.id === input.engineId && e.imageInput);
+    const text = input.images?.length && !acceptsImages ? unicodeSafePrefix(input.prompt, 24_000 - unavailableEngineImages.length) + unavailableEngineImages : input.prompt;
     const turnId = randomUUID();
     const deadline = new Date(Date.now() + (input.trusted ? 180_000 : 600_000)).toISOString();
     this.db.transaction(() => {
@@ -139,7 +143,7 @@ export class RetainedLarkExecution {
     })();
     try {
       await this.client.call({ method: "start", generation: host.generation, id: turnId, engineId: input.engineId,
-        text: input.prompt, sessionId: input.sessionId, model: input.model, trusted: input.trusted, deadline,
+        text, ...(acceptsImages && input.images?.length && { images: input.images }), sessionId: input.sessionId, model: input.model, trusted: input.trusted, deadline,
         ...(foreground ? { lane: "foreground" } : {}) }, this.lifetime.signal);
     } catch {
       // Even a lost response can mean the engine accepted this exact request.

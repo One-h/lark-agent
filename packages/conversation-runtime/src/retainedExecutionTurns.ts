@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { EngineImage } from "./executionEngines.js";
 import type { ExecutionEngine, ExecutionEngineEvent, ExecutionEngineSession, ExecutionNativeApproval, ExecutionTurnResult } from "./executionEngines.js";
 
 type OpenOptions = Omit<Parameters<ExecutionEngine["open"]>[0], "signal" | "authorizeNative">;
@@ -34,7 +35,7 @@ export class RetainedExecutionTurns {
 
   constructor(private readonly limits = { turns: 64, eventsPerTurn: 512, rememberedIds: 16_384 }) {}
 
-  start(id: string, engine: ExecutionEngine, options: OpenOptions, text: string, duration?: number): void {
+  start(id: string, engine: ExecutionEngine, options: OpenOptions, text: string, duration?: number, images?: EngineImage[]): void {
     if (this.stopping) throw new Error("Execution host is stopping");
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(id) || this.turns.has(id)) throw new Error("Invalid or existing execution turn ID");
     if (this.turns.size >= this.limits.rememberedIds
@@ -47,7 +48,7 @@ export class RetainedExecutionTurns {
     };
     this.turns.set(id, turn);
     const timer = duration === undefined ? undefined : setTimeout(() => turn.controller.abort(), duration).unref();
-    turn.done = this.run(turn, engine, options, text).finally(() => clearTimeout(timer));
+    turn.done = this.run(turn, engine, options, text, images).finally(() => clearTimeout(timer));
   }
 
   attach(id: string, afterSequence = 0) {
@@ -128,7 +129,7 @@ export class RetainedExecutionTurns {
     await Promise.all([...this.turns.values()].map(turn => turn.done));
   }
 
-  private async run(turn: Turn, engine: ExecutionEngine, options: OpenOptions, text: string): Promise<void> {
+  private async run(turn: Turn, engine: ExecutionEngine, options: OpenOptions, text: string, images?: EngineImage[]): Promise<void> {
     let session: Awaited<ReturnType<ExecutionEngine["open"]>> | undefined;
     let sessionKey: string | undefined;
     let terminal: Status;
@@ -183,7 +184,7 @@ export class RetainedExecutionTurns {
           const removed = turn.events.shift()?.event;
           if (removed?.type === "text-delta") turn.retainedTextChars -= removed.text.length;
         }
-      });
+      }, images);
       terminal = { state: "finished", sessionId: session.id, result };
     } catch {
       terminal = { state: "failed", sessionId: session?.id ?? null };

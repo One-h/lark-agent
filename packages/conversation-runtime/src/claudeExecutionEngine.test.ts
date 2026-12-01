@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { acpPromptContent } from "./nativeAcpExecutionEngine.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -136,4 +137,12 @@ createInterface({input:process.stdin}).on('line', line => {
     else process.env.LARK_AGENT_MCP_TOKEN = previousMcp;
     fs.rmSync(cwd, { recursive: true, force: true });
   }
+});
+test("ACP only receives image blocks when the opened agent advertises image input", () => {
+  const images = [{ mimeType: "image/png", data: "iVBORw0KGgo=" }];
+  assert.deepEqual(acpPromptContent("question", images, true), [{ type: "text", text: "question" }, { type: "image", ...images[0] }]);
+  const fallback = acpPromptContent("question", images);
+  assert.equal(fallback.length, 1);
+  assert.match(JSON.stringify(fallback), /图片未传给模型/);
+  assert.deepEqual(acpPromptContent("question"), [{ type: "text", text: "question" }]);
 });

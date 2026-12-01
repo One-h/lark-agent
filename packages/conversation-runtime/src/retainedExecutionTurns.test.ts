@@ -32,11 +32,12 @@ const tool = {toolCallId:"one", title:"Read", kind:"read", status:"pending", raw
 createInterface({input:process.stdin}).on("line", line => {
   const message = JSON.parse(line);
   const {id,method,params} = message;
-  if (method === "initialize") result(id,{protocolVersion:1});
+  if (method === "initialize") result(id,{protocolVersion:1,agentCapabilities:{promptCapabilities:{image:true}}});
   if (method === "session/new") result(id,{sessionId,modes:{currentModeId:"default",availableModes:[{id:"default",name:"Default"}]}});
   if (method === "session/prompt") {
     assert.equal(promptId, undefined);
     assert.equal(params.prompt[0].text, "fixture");
+    assert.deepEqual(params.prompt[1], {type:"image",mimeType:"image/png",data:"iVBORw0KGgo="});
     promptId = id;
     update({sessionUpdate:"tool_call",...tool});
     write({id:999,method:"session/request_permission",params:{sessionId,toolCall:tool,
@@ -228,7 +229,8 @@ for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
       assert.match(String(ready), /ready/);
       assert.equal((await send("status", {}, "wrong-token")).status, 401);
       generation = (await send<{ generation: string }>("status")).body.generation;
-      const start = { id: "message-one", engineId: id, model: null, sessionId: null, trusted: false, text: "fixture" };
+      const start = { id: "message-one", engineId: id, model: null, sessionId: null, trusted: false, text: "fixture",
+        images: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }] };
       assert.equal((await send("start", { ...start, generation: randomUUID() })).status, 409);
       assert.equal((await send("start", start)).status, 202);
       await eventually(async () => {

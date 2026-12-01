@@ -29,17 +29,22 @@ export type ExecutionEngineMcpServer = { name: string; command: string; args: st
 export type ExecutionNativeApproval = (operation: { engineId: string; text: string; cwd: string },
   signal: AbortSignal, stillCurrent: () => boolean) => Promise<boolean>;
 
+export type EngineImage = { mimeType: string; data: string };
+export const engineImageBytes = 8 * 1024 * 1024;
+export const unavailableEngineImages = "\n[本轮图片未传给模型：当前引擎或宿主未声明支持图片输入。]";
+
 export interface ExecutionEngineSession {
   readonly id: string;
-  run(text: string, signal: AbortSignal, onEvent?: (event: ExecutionEngineEvent) => void): Promise<ExecutionTurnResult>;
+  run(text: string, signal: AbortSignal, onEvent?: (event: ExecutionEngineEvent) => void, images?: EngineImage[]): Promise<ExecutionTurnResult>;
   // "idle" means the engine explicitly did not consume the input.
-  steer?(text: string, signal: AbortSignal): Promise<"injected" | "idle">;
+  steer?(text: string, signal: AbortSignal, images?: EngineImage[]): Promise<"injected" | "idle">;
   close(): void | Promise<void>;
 }
 
 export interface ExecutionEngine {
   readonly descriptor: ExecutionEngineDescriptor;
   // Local engine adapters opt in to mounting the trusted stdio gateway.
+  readonly supportsImageInput?: boolean;
   readonly supportsLarkMcp?: boolean;
   readonly supportsNativeApproval?: boolean;
   supportsPolicy(policy: LarkExecutionPolicy): boolean;

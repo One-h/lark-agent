@@ -6,7 +6,12 @@ import { client, ndJsonStream, type LoadSessionResponse, type NewSessionResponse
 import { maxReviewedOperationChars } from "./approvalPlan.js";
 import type { ExecutionEngine, ExecutionEngineEvent, ExecutionWorkStage, LarkExecutionPolicy } from "./executionEngines.js";
 
-const promptText = (text: string) => [{ type: "text" as const, text }];
+import { unavailableEngineImages, type EngineImage } from "./executionEngines.js";
+
+export function acpPromptContent(text: string, images: EngineImage[] = [], acceptsImages = false) {
+  return [{ type: "text" as const, text: text + (images.length && !acceptsImages ? unavailableEngineImages : "") },
+    ...(acceptsImages ? images.map(({ mimeType, data }) => ({ type: "image" as const, mimeType, data })) : [])];
+}
 const profiles = {
   claude: { label: "Claude Code", args: [], env: ["CLAUDE_CONFIG_DIR"] },
   dsh: { label: "DeepSeek Harness", args: ["--profile", "acp"], env: ["DSH_HOME"] },
@@ -70,6 +75,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
   return {
     descriptor: { id: engineId, label: profile.label, models: [...new Set(options.models)] },
     supportsLarkMcp: true,
+    supportsImageInput: true,
     supportsNativeApproval: Boolean(restrictedLauncher),
     supportsPolicy,
     async open({ sessionId, model, policy, signal, mcpServers, authorizeNative }) {
@@ -216,7 +222,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
         let closing: Promise<void> | undefined;
         return {
           id: activeId,
-          async run(text, turnSignal, onEvent) {
+          async run(text, turnSignal, onEvent, images) {
             turnSignal.throwIfAborted();
             const cancel = () => {
               void peer.notify("session/cancel", { sessionId: activeId }).catch(() => {});
@@ -227,7 +233,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
             output = turnOutput;
             turnPermissionSignal = turnSignal;
             try {
-              const result = await peer.request<PromptResponse>("session/prompt", { sessionId: activeId, prompt: promptText(text) });
+              const result = await peer.request<PromptResponse>("session/prompt", { sessionId: activeId, prompt: acpPromptContent(text, images, hello.agentCapabilities?.promptCapabilities?.image) });
               if (result.stopReason === "cancelled") return { status: "cancelled" };
               turnSignal.throwIfAborted();
               if (result.stopReason !== "end_turn") throw new Error("ACP turn did not finish normally");
@@ -240,10 +246,10 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
             }
           },
           ...(steering ? {
-            async steer(text: string, steerSignal: AbortSignal) {
+            async steer(text: string, steerSignal: AbortSignal, images?: EngineImage[]) {
               steerSignal.throwIfAborted();
               const result = await peer.request<{ outcome?: string }>("_session/steering", {
-                sessionId: activeId, prompt: promptText(text), _meta: { steering: { idleBehavior: "promptRequired" } }
+                sessionId: activeId, prompt: acpPromptContent(text, images, hello.agentCapabilities?.promptCapabilities?.image), _meta: { steering: { idleBehavior: "promptRequired" } }
               }, { cancellationSignal: steerSignal, stopWaitingOnCancel: true });
               if (result.outcome === "injected") return "injected" as const;
               if (result.outcome === "promptRequired") return "idle" as const;
