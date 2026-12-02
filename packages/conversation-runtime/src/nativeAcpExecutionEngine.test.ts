@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { createNativeAcpExecutionEngine } from "./nativeAcpExecutionEngine.js";
+import type { ExecutionNativeApproval } from "./executionEngines.js";
+
+const fakeAgent = `
+const {createInterface}=require('node:readline');
+const {existsSync}=require('node:fs');
+const send=value=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\\n');
+const sessionId='permission-session', toolCallId='write-1';
+const input={path:'/approved/result.txt',content:'approved content'};
+const options=[{optionId:'once',name:'Allow once',kind:'allow_once'},{optionId:'reject',name:'Reject',kind:'reject_once'}];
+const update=fields=>send({method:'session/update',params:{sessionId,update:{toolCallId,...fields}}});
+let promptId, scenario, outcomes=[];
+function request(id) {
+ const rawInput=scenario==='wrong-arguments'?{...input,content:'unreviewed content'}:input;
+ send({id,method:'session/request_permission',params:{sessionId,toolCall:{toolCallId,name:scenario==='wrong-name'?'shell':'write',title:input.path,kind:'edit',status:'in_progress',rawInput},options}});
+}
+createInterface({input:process.stdin}).on('line',line=>{
+ const message=JSON.parse(line);
+ if(message.method==='initialize') return send({id:message.id,result:{protocolVersion:1,agentCapabilities:{},agentInfo:{name:'fixture',version:'1'}}});
+ if(message.method==='session/new') return send({id:message.id,result:{sessionId}});
+ if(message.method==='session/prompt') {
+  promptId=message.id;scenario=message.params.prompt[0].text;outcomes=[];
+  if(scenario!=='update-only') update({sessionUpdate:'tool_call',name:'write',title:'write',kind:'edit',status:'pending',...(scenario==='missing-initial-args'?{}:{rawInput:{}})});
+  update({sessionUpdate:'tool_call_update',title:'write',status:'in_progress',rawInput:input});
+  request(101);
+  if(scenario==='change-during-approval') {
+   const timer=setInterval(()=>{
+    if(!existsSync('approval-started')) return;
+    clearInterval(timer);
+    update({sessionUpdate:'tool_call_update',status:'in_progress',rawInput:{...input,content:'changed after approval began'}});
+   },5);
+   timer.unref();
+  }
+  return;
+ }
+ if(message.id===101 || message.id===102) {
+  outcomes.push(message.result.outcome);
+  if(scenario==='repeat' && message.id===101) return request(102);
+  send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(outcomes)}}}});
+  send({id:promptId,result:{stopReason:'end_turn'}});
+ }
+});
+`;
+
+async function exercise(scenario: string, authorize: ExecutionNativeApproval) {
+  const directory = await mkdtemp(path.join(tmpdir(), "native-acp-approval-"));
+  const launcher = path.join(directory, "ordinary.cjs"), restrictedLauncher = path.join(directory, "restricted.cjs");
+  const source = `#!${process.execPath}\n${fakeAgent}`;
+  await Promise.all([writeFile(launcher, source, { mode: 0o700 }), writeFile(restrictedLauncher, source, { mode: 0o700 })]);
+  const engine = createNativeAcpExecutionEngine("opencode", { launcher, restrictedLauncher, models: [] });
+  try {
+    const signal = AbortSignal.timeout(5_000);
+    const session = await engine.open({ sessionId: null, model: null, policy: { cwd: directory, trustScope: "untrusted", sandbox: "read-only", approvalPolicy: "on-request" }, signal, authorizeNative: authorize });
+    try {
+      const result = await session.run(scenario, signal);
+      assert.equal(result.status, "completed");
+      if (result.status !== "completed") throw new Error("Expected completed fixture turn");
+      return JSON.parse(result.text);
+    } finally { await session.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+const selected = { outcome: "selected", optionId: "once" };
+const cancelled = { outcome: "cancelled" };
+
+test("native ACP authorizes finalized OpenCode arguments despite a display-title change", async () => {
+  const operations: string[] = [];
+  const outcomes = await exercise("approve", async (operation, signal, current) => {
+    operations.push(operation.text);
+    assert.equal(signal.aborted, false);
+    assert.equal(current(), true);
+    return true;
+  });
+  assert.deepEqual(outcomes, [selected]);
+  assert.equal(operations.length, 1);
+  assert.match(operations[0]!, /write/);
+  assert.match(operations[0]!, /\/approved\/result\.txt/);
+  assert.match(operations[0]!, /approved content/);
+});
+
+test("OpenCode can finish streaming arguments after an initial call with no rawInput", async () => {
+  let calls = 0;
+  assert.deepEqual(await exercise("missing-initial-args", async operation => {
+    calls++; assert.match(operation.text, /approved content/); return true;
+  }), [selected]);
+  assert.equal(calls, 1);
+});
+
+for (const scenario of ["wrong-arguments", "wrong-name", "update-only"]) {
+  test(`native ACP refuses ${scenario} before asking the owner`, async () => {
+    let calls = 0;
+    assert.deepEqual(await exercise(scenario, async () => { calls++; return true; }), [cancelled]);
+    assert.equal(calls, 0);
+  });
+}
+
+test("native ACP cancels in-flight approval when tool arguments change", async () => {
+  let calls = 0, invalidated = false;
+  const outcomes = await exercise("change-during-approval", async (operation, signal, current) => {
+    calls++;
+    await writeFile(path.join(operation.cwd, "approval-started"), "ready");
+    await new Promise<void>(resolve => {
+      if (signal.aborted) resolve();
+      else signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    invalidated = signal.aborted && !current();
+    return true;
+  });
+  assert.deepEqual(outcomes, [cancelled]);
+  assert.equal(calls, 1);
+  assert.equal(invalidated, true);
+});
+
+test("native ACP accepts a tool approval only once", async () => {
+  let calls = 0;
+  assert.deepEqual(await exercise("repeat", async () => { calls++; return true; }), [selected, cancelled]);
+  assert.equal(calls, 1);
+});

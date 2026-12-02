@@ -54,14 +54,14 @@ function orderedJson(value: unknown): unknown {
   return value;
 }
 
-function permissionOperation(engineId: NativeAcpEngineId, tool: PermissionTool): string | undefined {
+function permissionOperation(engineId: NativeAcpEngineId, tool: PermissionTool, knownName?: string): { name: string; text: string } | undefined {
   const meta = tool._meta?.claudeCode as { toolName?: unknown } | undefined;
-  const name = tool.name ?? (engineId === "claude" && typeof meta?.toolName === "string" ? meta.toolName : tool.title);
+  const name = tool.name ?? (engineId === "claude" && typeof meta?.toolName === "string" ? meta.toolName : (engineId === "opencode" ? knownName : undefined) ?? tool.title);
   if (!name || !/^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(name) || !tool.rawInput
     || typeof tool.rawInput !== "object" || Array.isArray(tool.rawInput)) return;
   try {
     const text = `acp.${engineId}.${name}: ${JSON.stringify(orderedJson(tool.rawInput))}`;
-    return text.length <= maxReviewedOperationChars ? text : undefined;
+    return text.length <= maxReviewedOperationChars ? { name, text } : undefined;
   } catch { return; }
 }
 
@@ -92,7 +92,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
       const child = spawn(restricted ? restrictedLauncher! : launcher, args, { cwd, env, stdio: ["pipe", "pipe", "ignore"] });
       let id = sessionId;
       let output: { text: string; messageId?: string; retiredMessages: Set<string>; tools: Set<string>;
-        permissionTools: Map<string, { operation: string; cancelled: AbortController }>; requestedPermissions: Set<string>;
+        pendingNames: Map<string, string>; permissionTools: Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>; requestedPermissions: Set<string>;
         emit?: (event: ExecutionEngineEvent) => void } | null = null;
       let turnPermissionSignal: AbortSignal | null = null;
       const isOpenCodeChild = (meta?: Record<string, unknown> | null) =>
@@ -110,13 +110,13 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
             const callId = params.toolCall.toolCallId;
             const record = current.permissionTools.get(callId);
             if (!record || current.requestedPermissions.has(callId)) return cancel;
-            if (params.toolCall.rawInput !== undefined && permissionOperation(engineId, params.toolCall) !== record.operation) return cancel;
+            if (params.toolCall.rawInput !== undefined && permissionOperation(engineId, params.toolCall, record.operation.name)?.text !== record.operation.text) return cancel;
             current.requestedPermissions.add(callId);
             const lifetime = AbortSignal.any([turn, requestSignal, record.cancelled.signal]);
             const stillCurrent = () => !lifetime.aborted && output === current && turnPermissionSignal === turn
               && current.permissionTools.get(callId) === record;
             try {
-              if (!await authorizeNative({ engineId, text: record.operation, cwd }, lifetime, stillCurrent) || !stillCurrent()) return cancel;
+              if (!await authorizeNative({ engineId, text: record.operation.text, cwd }, lifetime, stillCurrent) || !stillCurrent()) return cancel;
             } catch { return cancel; }
           }
           return { outcome: { outcome: "selected" as const, optionId: option.optionId } };
@@ -136,14 +136,27 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
           if (!output) return;
           if (restricted && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
             const record = output.permissionTools.get(update.toolCallId);
-            if (record && (update.status === "completed" || update.status === "failed" || update.rawInput !== undefined
-              && permissionOperation(engineId, update) !== record.operation)) {
+            const knownName = record?.operation.name ?? output.pendingNames.get(update.toolCallId);
+            const operation = update.rawInput === undefined ? record?.operation
+              : permissionOperation(engineId, update, knownName);
+            const finished = update.status === "completed" || update.status === "failed";
+            const changed = update.rawInput !== undefined && operation?.text !== record?.operation.text;
+            if (record && (finished || changed)) {
               record.cancelled.abort();
               output.permissionTools.delete(update.toolCallId);
-            } else if (!record && update.sessionUpdate === "tool_call" && !output.tools.has(update.toolCallId)
-              && (update.status == null || update.status === "pending" || update.status === "in_progress") && output.permissionTools.size < 256) {
-              const operation = permissionOperation(engineId, update);
-              if (operation) output.permissionTools.set(update.toolCallId, { operation, cancelled: new AbortController() });
+            }
+            const initial = update.sessionUpdate === "tool_call" && !output.tools.has(update.toolCallId);
+            if (engineId === "opencode" && initial && !finished && update.rawInput === undefined && output.pendingNames.size < 256) {
+              const name = update.name ?? update.title;
+              if (name && /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(name)) output.pendingNames.set(update.toolCallId, name);
+            }
+            const streamed = engineId === "opencode" && update.sessionUpdate === "tool_call_update"
+              && output.tools.has(update.toolCallId) && !!knownName && operation?.name === knownName && changed;
+            if (finished || update.rawInput !== undefined) output.pendingNames.delete(update.toolCallId);
+            if ((initial || streamed) && !finished && !output.requestedPermissions.has(update.toolCallId)
+              && (update.status == null || update.status === "pending" || update.status === "in_progress")
+              && operation && output.permissionTools.size < 256) {
+              output.permissionTools.set(update.toolCallId, { operation, cancelled: new AbortController() });
             }
           }
           if (update.sessionUpdate === "tool_call" && !output.tools.has(update.toolCallId)
@@ -229,7 +242,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
             };
             turnSignal.addEventListener("abort", cancel, { once: true });
             const turnOutput = { text: "", tools: new Set<string>(), retiredMessages: new Set<string>(), emit: onEvent,
-              permissionTools: new Map<string, { operation: string; cancelled: AbortController }>(), requestedPermissions: new Set<string>() };
+              pendingNames: new Map<string, string>(), permissionTools: new Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>(), requestedPermissions: new Set<string>() };
             output = turnOutput;
             turnPermissionSignal = turnSignal;
             try {
