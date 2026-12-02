@@ -11,8 +11,14 @@ export function configureAutoApprovalNotificationSender(value?: AutoApprovalNoti
   injectedSender = Boolean(value);
 }
 
+export function configuredTurnAutoApprovalNotificationsEnabled(database: Database.Database | undefined = db): boolean {
+  const stored = (database?.prepare("SELECT value FROM settings WHERE key='turnAutoApprovalNotificationsEnabled'").get() as { value?: string } | undefined)?.value?.trim();
+  return stored !== "false";
+}
+
 type NotificationPayload = { recipientId: string; card: LarkAutoApprovalCardInput };
 export function queueTurnAutoApprovalNotification(reviewId: number): void {
+  if (!configuredTurnAutoApprovalNotificationsEnabled(db)) return;
   if (config.runtimeMode !== "active" && !injectedSender) return;
   const row = db.prepare(`SELECT r.*,m.content AS request,c.name AS requester
     FROM lark_turn_auto_reviews r LEFT JOIN lark_messages m ON m.id=r.lark_message_id

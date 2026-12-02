@@ -82,6 +82,7 @@ const validators = {
   reasoningEffort: (value: unknown) => enumValue(value, "reasoningEffort", larkCodexReasoningEfforts),
   stickerUsageMode: (value: unknown) => enumValue(value, "stickerUsageMode", larkStickerUsageModes),
   turnAutoApprovalEnabled: (value: unknown) => booleanValue(value, "turnAutoApprovalEnabled"),
+  turnAutoApprovalNotificationsEnabled: (value: unknown) => booleanValue(value, "turnAutoApprovalNotificationsEnabled"),
   turnAutoApprovalModel: (value: unknown) => modelValue(value, "turnAutoApprovalModel"),
   turnAutoApprovalDataSources: (value: unknown) => idSet(value, "turnAutoApprovalDataSources", 100, id => /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(id)).map(id => id.toLowerCase()).filter((id, index, ids) => ids.indexOf(id) === index),
   ownerMessageFastPathEnabled: (value: unknown) => booleanValue(value, "ownerMessageFastPathEnabled")

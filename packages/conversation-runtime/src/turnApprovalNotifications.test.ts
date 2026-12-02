@@ -47,6 +47,18 @@ test("automatic authorization notification is durable, once per review, and sent
   } finally {f.close();}
 });
 
+test("muting new automatic notifications preserves the applied review audit", async () => {
+  const f=fixture();
+  configureAutoApprovalNotificationSender(async()=>{ throw new Error("Unexpected notification"); });
+  try {
+    f.store.setSetting("turnAutoApprovalNotificationsEnabled","false");
+    markTurnAutoApprovalApplied(1);
+    assert(f.store.db.prepare("SELECT applied_at FROM lark_turn_auto_reviews WHERE id=1").pluck().get());
+    assert.equal(f.store.db.prepare("SELECT count(*) FROM lark_delivery_outbox").pluck().get(),0);
+    assert.equal(await retryPendingAutoApprovalNotifications(),0);
+  } finally { f.close(); }
+});
+
 test("concurrent notification retries send once and manual decisions never notify",async()=>{
   const f=fixture();let calls=0;let release!:()=>void;
   const gate=new Promise<void>(resolve=>{release=resolve;});
