@@ -8,6 +8,37 @@ import { sendLarkTextReply } from "./reply.js";
 
 const elements = (reply: ReturnType<typeof renderLarkReply>) => (reply.content.body as { elements: Array<Record<string, any>> }).elements;
 
+const line = { type: "line", title: { text: "Daily sales" }, xField: "day", yField: "sales", seriesField: "region",
+  data: { values: [{ day: "Mon", sales: 0, region: "East" }, { day: "Tue", sales: -2, region: "East" }] } };
+const chartFence = (spec: unknown) => ["```lark-chart", JSON.stringify(spec), "```"].join("\n");
+
+test("chart replies preserve the mention, summary, series, values and detail table in order", () => {
+  const source = '<at user_id="ou_sender"></at> Sales fell.\n\n' + chartFence(line) + "\n\n| Day | Sales |\n| --- | --- |\n| Tue | -2 |";
+  const reply = renderLarkReply(source);
+  assert.equal(reply.msgType, "interactive");
+  assert.deepEqual(elements(reply).map(x => x.tag), ["markdown", "chart", "table"]);
+  assert.match(elements(reply)[0].content, /<at id=ou_sender>.*Sales fell/s);
+  assert.deepEqual(elements(reply)[1].chart_spec, line);
+  assert.deepEqual(parseLarkReplyPresentation(JSON.stringify(reply)), reply);
+  const bar = { type: "bar", direction: "horizontal", xField: "sales", yField: "name", data: { values: [{ name: "A", sales: 12 }] } };
+  assert.deepEqual(elements(renderLarkReply(chartFence(bar)))[1].chart_spec, bar);
+});
+
+test("invalid charts and ordinary code examples remain readable without becoming native charts", () => {
+  for (const source of [chartFence(line).replace("lark-chart", "json"), "```lark-chart\nnot JSON\n```",
+    chartFence({ ...line, type: "custom" }), chartFence({ ...line, transform: "custom" }),
+    chartFence({ ...line, xField: "constructor" }), chartFence({ ...line, yField: "missing" }),
+    chartFence({ ...line, data: { values: [{ day: "Mon", sales: "12%", region: "East" }] } }),
+    chartFence({ ...line, data: { values: Array(201).fill(line.data.values[0]) } })]) {
+    assert.deepEqual(renderLarkReply(source).content, { zh_cn: { content: [[{ tag: "md", text: source }]] } });
+  }
+  const source = Array(6).fill(chartFence(line)).join("\n\n");
+  const result = renderLarkReply(source);
+  assert.equal(elements(result).filter(x => x.tag === "chart").length, 5);
+  assert.equal(result.overflowMarkdown, source);
+  assert.match(elements(result).at(-1)!.content, /共 6 个图表/);
+});
+
 test("Markdown explanations, links, code and ordinary lists use post/md without modifying their content", () => {
   const source = "## Result\n\n**Ready** [details](https://example.com)\n\n- First explanation\n- Second explanation\n\n```sql\nSELECT id FROM demo LIMIT 2;\n```";
   const reply = renderLarkReply(source);
@@ -91,7 +122,7 @@ test("CLI sender uses exact persisted post/card JSON and legacy calls keep the t
   fs.writeFileSync(path.join(root, "lark-cli"), `#!${process.execPath}\nimport fs from 'node:fs';fs.writeFileSync(${JSON.stringify(log)},JSON.stringify(process.argv.slice(2)));console.log(JSON.stringify({ok:true,data:{message_id:'om_sent',msg_type:process.argv[process.argv.indexOf('--msg-type')+1]}}));\n`, { mode: 0o755 });
   process.env.PATH = `${root}:${previous ?? ""}`;
   try {
-    for (const source of ["**Ready**", "| A | B |\n| --- | --- |\n| 1 | 2 |"] ) {
+    for (const source of ["**Ready**", "| A | B |\n| --- | --- |\n| 1 | 2 |", chartFence(line)] ) {
       const presentation = renderLarkReply(source);
       assert.equal(sendLarkTextReply("om_source", source, "fixed-key", presentation).ok, true);
       const args = JSON.parse(fs.readFileSync(log, "utf8")) as string[];

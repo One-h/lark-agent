@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { unicodeSafePrefix, type CodexAppServerNotification, type CodexAppServerRequest } from "@lark-agent/adapter-codex-app-server";
 import { larkAtTag, larkReplyIdempotencyKey, sendLarkExecutionApprovalCard, sendLarkExecutionReceiptCard, sendLarkImagePostReply, sendLarkMediaReply, updateLarkExecutionApprovalCard, updatePendingLarkExecutionApprovalCard, type LarkExecutionReceiptEntry } from "@lark-agent/adapter-lark-cli";
-import { renderLarkReply, parseLarkReplyPresentation, type LarkReplyPresentation } from "@lark-agent/adapter-lark-cli";
+import { chartReplyGuidance, renderLarkReply, parseLarkReplyPresentation, type LarkReplyPresentation } from "@lark-agent/adapter-lark-cli";
 import { readLarkReplyReceipt } from "@lark-agent/adapter-lark-cli";
 import { codexAppServer, codexAppServerActiveTurnCount, configureLarkCodexSocket, isCodexAppServerTurnRegistered, larkAgentToolsMcpServer, larkCodexSocket, larkExternalStickerMcpServer, registerCodexAppServerTurn, requestLarkCodexSocketReadback, stopLarkCodexSocketReadback, unregisterCodexAppServerTurn } from "./codexRuntime.js";
 import { addLocalAuditEvent, appSettingValue, config, configuredLarkCodexModel, configuredLarkCodexReasoningEffort, configuredLarkStickerUsageMode, db, getAppSettings, isTrustedLarkSender, larkSenderReplyProfile, larkTextReplySender, larkMediaReplySender, nowIso, recordOutboundLarkMessage, setAppSettingValue, type LarkCodexSessionRow, type LarkExecutionApprovalRow, type LarkMessageRow } from "./context.js";
@@ -780,6 +780,8 @@ ${spontaneousParticipationInstruction}
 
 ${mediaOutputInstruction}
 
+${chartReplyGuidance}
+
 ${stickerInstruction}
 
 ${historyImageInstruction}
@@ -924,7 +926,7 @@ export function buildLarkCodexDeltaPrompt(
   const style = attachments.conversationStyle ?? captureConversationStyle(message.chat_id);
   if (attachments.nativeTopicMode) {
     const refreshedInstructions = attachments.includeStableInstructions !== false
-      ? [style.effectiveInstructions, groupMentionInstruction,
+      ? [style.effectiveInstructions, groupMentionInstruction, chartReplyGuidance,
         larkToolExecutionPrompt(Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")), larkGroupReplyDecisionPrompt(message),
         mediaOutputInstruction, historyImageInstruction].filter(Boolean).join("\n\n") : "";
     return [
@@ -947,6 +949,7 @@ export function buildLarkCodexDeltaPrompt(
     larkMcpToolsInstruction(attachments.stickerContextToken, Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")),
     attachments.includeStableInstructions === false ? "" : style.effectiveInstructions,
     attachments.includeStableInstructions === false ? "" : groupMentionInstruction,
+    attachments.includeStableInstructions === false ? "" : chartReplyGuidance,
     larkToolExecutionPrompt(Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")),
     spontaneousParticipationInstruction,
     mediaOutputInstruction,
@@ -4263,7 +4266,7 @@ codexAppServer.onExit((error, transport) => {
 });
 
 function updatePreparedPrompt(prepared: PreparedLarkCodexMessage, promptMode: LarkPromptMode, threadId?: string): void {
-  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ version: 1,
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ version: 1, chartReplyGuidance,
     instructions: prepared.conversationStyle.effectiveInstructions,
     globalPromptHash: prepared.conversationStyle.globalPromptHash,
     group: prepared.row.chat_type !== "p2p", trusted: prepared.trustedSender,
@@ -5090,7 +5093,8 @@ async function prepareExternalPrompt(message: LarkMessageRow, route: ExternalExe
   const prompt = persona ? `${persona}\n\n当前飞书消息：\n${text}` : text;
   if (prompt.length > 24_000) throw new Error("Conversation instructions and message exceed the external engine input budget");
   const extra = await preparePluginContext(message, route.engineId, trusted);
-  return prompt.length + extra.length <= 24_000 ? prompt + extra : prompt;
+  const prepared = prompt.length + extra.length <= 24_000 ? prompt + extra : prompt;
+  return chartReplyGuidance.length + 2 + prepared.length <= 24_000 ? chartReplyGuidance + "\n\n" + prepared : prepared;
 }
 
 async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalExecutionRoute, trusted: boolean): Promise<void> {

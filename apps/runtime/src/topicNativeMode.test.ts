@@ -288,7 +288,9 @@ test("topic engine routes are protected, isolated and persistent; live steering 
     const follow = await f.message({ content: "steer current external turn" });
     await until(() => follow.row().codex_status === "running");
     assert.deepEqual(steered, ["steer current external turn"]);
-    assert.deepEqual(prompts, ["start external turn"]);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /lark-chart/);
+    assert.ok(prompts[0].endsWith("start external turn"));
     const table = "## Fixture result\n\n| Name | Count |\n| --- | --- |\n| Example | 2 |";
     complete!({ status: "completed", text: table });
     await until(() => first.row().codex_status === "answered" && follow.row().codex_status === "answered");

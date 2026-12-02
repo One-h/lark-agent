@@ -9,6 +9,22 @@ Codex final replies are rendered by the service, without asking the model to gen
 
 The renderer uses a Markdown parser, so fenced code containing table syntax remains code. Original Markdown and literal numeric strings are retained; values are not recomputed or coerced. Sender mentions are separated from the first Markdown block and use the platform syntax appropriate to `post` or cards. No remote image is downloaded by the renderer; images and stickers continue through the attachment tools.
 
+## Charts
+
+In foreground final replies, a top-level `lark-chart` fence renders as a native
+chart at its position in the answer. Use ordinary `json` fences for code examples.
+
+```lark-chart
+{"type":"line","title":{"text":"Daily sales (USD)"},"data":{"values":[{"day":"Mon","sales":12},{"day":"Tue","sales":18}]},"xField":"day","yField":"sales"}
+```
+
+Use `line` for trends and `bar` for comparisons. For horizontal bars set
+`direction:"horizontal"` and put the numeric metric on X. Optional
+`seriesField` groups observations by a string label. Data is not inferred
+from unrelated tables, sorted, interpolated or coerced. Invalid specs
+remain Markdown; each chart accepts at most 200 rows. More than five valid
+charts use the existing full Markdown attachment policy.
+
 ## Delivery and History
 
 New final replies persist a versioned `reply_delivery_payload` snapshot beside the original `reply_delivery_text`. Retries and restarts use the same snapshot and idempotency key. Legacy pending messages without a snapshot retain their literal text transport. A missing delivery receipt or invalid snapshot is not marked as successful.

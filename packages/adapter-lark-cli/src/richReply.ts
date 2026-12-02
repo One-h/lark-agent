@@ -1,4 +1,5 @@
 import { Lexer, marked, type Token, type Tokens } from "marked";
+import { replyChart } from "./chart.js";
 
 export type LarkReplyPresentation = {
   version: 1;
@@ -75,15 +76,23 @@ export function renderLarkReply(markdown: string): LarkReplyPresentation {
   const tokens = Lexer.lex(display, { gfm: true });
   const tables = tokens.filter(token => token.type === "table") as Tokens.Table[];
   const lists = tokens.filter(isRecords);
-  const needsCard = tables.length > 0 || lists.length > 0;
+  const charts = new Map<Token, Record<string, unknown>>();
+  for (const token of tokens) {
+    const chart = replyChart(token);
+    if (chart) charts.set(token, chart);
+  }
+  const needsCard = tables.length > 0 || lists.length > 0 || charts.size > 0;
   if (!needsCard && bytes(post(display).content) <= maxBodyBytes) return post(display);
-  let overflow = tables.length > 5 || tables.some(item => item.rows.length > tableRows || item.header.length > tableColumns)
+  let overflow = charts.size > 5 || tables.length > 5 || tables.some(item => item.rows.length > tableRows || item.header.length > tableColumns)
     || lists.some(item => item.items.length > recordRows) || Buffer.byteLength(markdown, "utf8") > maxBodyBytes;
   const elements: Record<string, unknown>[] = [];
-  let shownTables = 0;
+  let shownTables = 0, shownCharts = 0;
   for (const token of tokens) {
     if (token.type === "space") continue;
-    if (token.type === "table") {
+    const chart = charts.get(token);
+    if (chart) {
+      if (++shownCharts <= 5) elements.push(chart);
+    } else if (token.type === "table") {
       if (++shownTables <= 5) elements.push(table(token as Tokens.Table));
     } else if (isRecords(token)) elements.push(records(token));
     else {
@@ -99,6 +108,7 @@ export function renderLarkReply(markdown: string): LarkReplyPresentation {
       `表格共 ${item.rows.length} 行、${item.header.length} 列，本卡展示前 ${Math.min(tableRows, item.rows.length)} 行、${Math.min(tableColumns, item.header.length)} 列。`),
     ...lists.filter(item => item.items.length > recordRows).map(item => `列表共 ${item.items.length} 项，本卡展示前 ${recordRows} 项。`),
     ...(tables.length > 5 ? [`共 ${tables.length} 个表格，本卡展示前 5 个。`] : []),
+    ...(charts.size > 5 ? [`共 ${charts.size} 个图表，本卡展示前 5 个。`] : []),
     "完整内容见随附的 Markdown 文件。"
   ].join("\n");
   const makeCard = (body: Record<string, unknown>[]): LarkReplyPresentation => ({ version: 1, msgType: "interactive", content: {

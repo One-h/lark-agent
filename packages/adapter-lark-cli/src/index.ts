@@ -5,6 +5,7 @@ export * from "./reactions.js";
 export * from "./reply.js";
 export * from "./replyReadback.js";
 export * from "./richReply.js";
+export { chartReplyGuidance } from "./chart.js";
 export * from "./progress.js";
 export * from "./managedChat.js";
 export * from "./stickerResource.js";

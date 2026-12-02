@@ -91,8 +91,10 @@ test("native final replies deliver post/card snapshots and archive readable orig
 
 test("rich replies confirmed not sent survive restart with the exact snapshot and idempotency key", async () => {
   const f = fixture(); try {
-    f.failText(true, true); await f.start("| A | B |\n| --- | --- |\n| Demo | 2 |");
+    const chart = { type: "line", xField: "day", yField: "count", data: { values: [{ day: "Mon", count: 0 }, { day: "Tue", count: 2 }] } };
+    f.failText(true, true); await f.start(["Counts increased.", "", "```lark-chart", JSON.stringify(chart), "```"].join("\n"));
     const snapshot = f.row().reply_delivery_payload, key = f.row().reply_delivery_key;
+    assert.deepEqual(JSON.parse(snapshot).content.body.elements.find((item: { tag: string }) => item.tag === "chart").chart_spec, chart);
     assert.equal(f.row().reply_status, "pending"); assert.equal(f.events.includes("DONE"), false);
     f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='2999-01-01',codex_reply='later diagnostics are not a delivery template' WHERE id=1").run();
     await f.reopen(); f.failText(false); f.due(); retryPendingLarkTextReplies(); retryPendingLarkCompletionReactions();
