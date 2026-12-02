@@ -162,7 +162,11 @@ for (const manual of [false, true]) test(`allowlisted bot read-only assistance h
       reviews++;
       assert.equal(input.wholeTask, true);
       assert.equal(input.readOnlyWholeTask, true);
-      assert.deepEqual(input.approvalPlan?.steps.map(step => step.intent), ["读取指定服务日志"]);
+      if (input.supplementalRead) {
+        assert.equal(input.approvalPlan, undefined);
+        assert.match(input.operationIntent ?? "", /补充只读范围：日志 app=(other-api|private-api), namespace=infra/);
+        if (input.operation.includes("private-api")) return { decision: "manual", reason: "目标关联不确定" };
+      } else assert.deepEqual(input.approvalPlan?.steps.map(step => step.intent), ["读取指定服务日志"]);
       return { decision: manual ? "approve_once" : "approve_turn", reason: "确认告警的有界只读排查" };
     },
     approvalCardSender: (_owner, card) => { cards.push(card); return { ok: true, messageId: "om_turn_card" }; },
@@ -179,7 +183,10 @@ for (const manual of [false, true]) test(`allowlisted bot read-only assistance h
     const source = await f.start(message, { sender_type: "bot", sender_id: "ou_alert", content: "检查生产 demo-api 服务日志" });
     const db = f.runtime.store.db;
     assert.equal(source.reply_trigger, "owner_mention");
-    const logs = (service: string, tail: number) => `kubectl logs deploy/${service} --namespace=production --tail=${tail}`;
+    const script = ".agents/skills/grafana-observability/scripts/grafana_observe.py";
+    fs.mkdirSync(path.dirname(path.join(f.root, script)), { recursive: true });
+    fs.writeFileSync(path.join(f.root, script), "");
+    const logs = (service: string, limit: number) => `python3 ${script} logs --uid fixture --query '{namespace="${service === "demo-api" ? "prod" : "infra"}",app="${service}"} |= "error"' --since 20m --limit ${limit}`;
     const apply = "kubectl apply -f fixture.yaml";
     const params = { threadId: source.codex_session_id, turnId: source.codex_turn_id };
     const request = (id: string, command: string) => codexAppServer.request("fixture/approval", { request: {
@@ -213,7 +220,21 @@ for (const manual of [false, true]) test(`allowlisted bot read-only assistance h
     assert.equal(response("bounded-first").decision, "accept");
     assert.equal(response("bounded-second").decision, "accept");
     await request("different-service", logs("other-api", 30));
-    await until(() => response("different-service")?.decision === "decline");
+    await request("different-service-followup", logs("other-api", 50));
+    if (manual) {
+      await until(() => cards.length === 2);
+      assert.equal(cards[1].taskPlan, undefined);
+      assert.equal(response("different-service"), undefined);
+      assert.equal((await f.runtime.app.inject({ method: "POST", url: `/v1/approvals/${cards[1].approvalId}/approve-turn`, headers: f.headers })).statusCode, 200);
+    }
+    await until(() => response("different-service")?.decision === "accept" && response("different-service-followup")?.decision === "accept");
+    await request("private-service", logs("private-api", 30));
+    await until(() => cards.length === (manual ? 3 : 1));
+    assert.equal((await f.runtime.app.inject({ method: "POST", url: `/v1/approvals/${cards.at(-1)!.approvalId}/reject`, headers: f.headers })).statusCode, 200);
+    await until(() => response("private-service")?.decision === "decline");
+    await request("private-repeat", logs("private-api", 50));
+    await request("original-again", logs("demo-api", 60));
+    await until(() => response("private-repeat")?.decision === "decline" && response("original-again")?.decision === "accept");
     await codexAppServer.request("fixture/approval", { request: { id: "permission-bundle", method: "item/permissions/requestApproval",
       params: { ...params, itemId: "network", permissions: { network: { enabled: true } } } } });
     await until(() => Boolean(response("permission-bundle")));
@@ -225,8 +246,8 @@ for (const manual of [false, true]) test(`allowlisted bot read-only assistance h
     assert.equal(decideLarkExecutionApprovalFromCard({ token: write.token, messageId: write.card_message_id, decision: "reject", operatorId: "ou_owner" }).ok, true);
     await until(() => response("write-needs-own-approval")?.decision === "decline");
     await retryPendingAutoApprovalNotifications();
-    assert.equal(reviews, 1);
-    assert.equal(cards.length, manual ? 1 : 0);
+    assert.equal(reviews, 3);
+    assert.equal(cards.length, manual ? 3 : 1);
     assert.equal(notices, manual ? 0 : 1);
     assert.equal((db.prepare("SELECT approval_scope FROM lark_turn_auto_reviews WHERE applied_at IS NOT NULL").get() as {approval_scope: string} | undefined)?.approval_scope, manual ? undefined : "turn");
     await f.runtime.app.inject({ method: "PATCH", url: "/v1/settings", headers: f.headers, payload: { ownerMentionAssistBotIds: [] } });

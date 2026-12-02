@@ -47,6 +47,7 @@ export type TurnApprovalInput = {
   taskContext?: ApprovalTaskContext;
   wholeTask?: boolean;
   readOnlyWholeTask?: boolean;
+  supplementalRead?: boolean;
 };
 export type ApprovalPrecedent = {
   id: number; originalMessage: string; operation: string; cwd: string | null;
@@ -294,7 +295,7 @@ export function reviewLarkTurnAutoApproval(input: TurnApprovalInput, refreshInpu
       ...candidate,
       directQuote: loadApprovalDirectQuote(db, candidate.messageId, candidate.senderId),
       taskContext: loadApprovalTaskContext(db, candidate.messageId, candidate.senderId),
-      approvalPlan: candidate.readOnlyWholeTask ? boundedReadApprovalPlan(plan) : plan
+      approvalPlan: candidate.supplementalRead ? undefined : candidate.readOnlyWholeTask ? boundedReadApprovalPlan(plan) : plan
     };
   };
   input = withContext(input);

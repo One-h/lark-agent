@@ -119,6 +119,26 @@ function readScope(command: string, cwd: string | null, botReadScope = false): s
   return bounded && scope.length > 2 ? JSON.stringify(scope) : undefined;
 }
 
+// Only named, bounded service reads may request an additional grant.
+export function supplementalReadScope(input: TurnApprovalInput): string | undefined {
+  if (!input.readOnlyWholeTask || input.operationKind !== "command") return;
+  const key = readScope(input.operation, input.cwd, true);
+  if (!key) return;
+  const parts = JSON.parse(key) as unknown[];
+  if (parts[0] === "kubectl") {
+    const args = parts.slice(2).map(String);
+    const target = args[0];
+    if (!target || !/^(?:deploy(?:ment)?\/|pod\/)?[A-Za-z0-9][A-Za-z0-9.-]*$/.test(target)) return;
+    const ns = args.slice(1).join(" ").match(/^(?:--namespace=|--namespace |-n )([A-Za-z0-9.-]+)$/);
+    return ns ? "补充只读范围：读取 " + ns[1] + " / " + target + " 的日志" : undefined;
+  }
+  if (parts[0] !== "managed-observability") return;
+  const labels = parts[3] === "logs" ? parts[5] : parts[5] === "service-labels" ? JSON.parse(String(parts[6])) : undefined;
+  if (!Array.isArray(labels)) return;
+  return "补充只读范围：" + (parts[3] === "logs" ? "日志 " : "指标 ") + labels.map(([name, entry]) =>
+    name + "=" + (typeof entry === "string" ? entry : entry.value)).join(", ") + "（数据源 " + (parts[4] ?? "默认") + "）";
+}
+
 export function hasWholeTurnReadScope(input: TurnApprovalInput): boolean {
   return input.operationKind === "command" && readScope(input.operation, input.cwd) !== undefined;
 }

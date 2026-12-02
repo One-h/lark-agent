@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { wholeTurnScope } from "./wholeTurnScope.js";
+import { supplementalReadScope, wholeTurnScope } from "./wholeTurnScope.js";
 import type { TurnApprovalInput } from "./turnAutoApproval.js";
 
 test("managed observability reuse keeps exact source, service, namespace and safe query controls", () => {
@@ -18,6 +18,12 @@ test("managed observability reuse keeps exact source, service, namespace and saf
     const logs = (service: string, filter: string, source = "fixture", ns = "prod", limit = 30) =>
       `python3 ${relative} --insecure logs --uid ${source} --query '{namespace="${ns}",app="${service}"} ${filter}' --since 8m --limit ${limit}`;
     const filters = ["|= \"error\"", "|~ \"500|timeout\""];
+    const supplement = (operation: string) => supplementalReadScope({ ...base, operation, readOnlyWholeTask: true });
+    assert.match(supplement(shell(logs("store", filters[1], "fixture", "infra")))!, /app=store, namespace=infra/);
+    assert.match(supplement("kubectl logs deploy/store -n infra --tail=30")!, /infra \/ deploy\/store/);
+    assert.equal(supplement(logs("store", filters[1]) + " && echo unexpected"), undefined);
+    assert.equal(supplement("kubectl apply -f change.yaml"), undefined);
+    assert.equal(supplementalReadScope({ ...base, operation: logs("store", filters[1]) }), undefined);
     const allows = wholeTurnScope({ ...base, operation: shell(logs("demo-api", filters[0])) }, undefined, true);
     assert.equal(allows({ ...base, operation: logs("demo-api", filters[1], "fixture", "prod", 90) }), true);
     assert.equal(allows({ ...base, operation: logs("demo-worker", filters[1]) }), false);

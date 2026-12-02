@@ -284,6 +284,7 @@ export type LarkExecutionApprovalDetails = {
   taskPlan?: string;
   allowPlanApproval?: boolean;
   wholeTask?: boolean;
+  supplementalRead?: boolean;
 };
 export type LarkExecutionApprovalCardInput = LarkExecutionApprovalDetails & (
   { approvalToken: string; approvalId?: never } | { approvalId: number; approvalToken?: never }
@@ -345,7 +346,7 @@ export function buildLarkExecutionApprovalCard(input: LarkExecutionApprovalCardI
           ...(input.allowPlanApproval === false ? [] : [{
             tag: "button",
             type: "default",
-            text: { tag: "plain_text", content: input.wholeTask ? "允许整轮任务" : input.taskPlan ? "允许列出的计划" : "允许当前任务" },
+            text: { tag: "plain_text", content: input.supplementalRead ? "允许本轮新增只读范围" : input.wholeTask ? "允许整轮任务" : input.taskPlan ? "允许列出的计划" : "允许当前任务" },
             value: { action: "approve-turn", ...(input.approvalId !== undefined ? { approval_id: String(input.approvalId) } : { approval_token: input.approvalToken }) }
           }]),
           {
@@ -360,7 +361,7 @@ export function buildLarkExecutionApprovalCard(input: LarkExecutionApprovalCardI
         tag: "note",
         elements: [{
           tag: "plain_text",
-          content: input.wholeTask
+          content: input.supplementalRead ? "只补充所列只读目标。拒绝或超时不影响本轮已有授权。" : input.wholeTask
             ? "批准的是本轮任务，不代表已经执行。范围变化或会话结束后，原授权不能继续使用。"
             : input.allowPlanApproval === false
             ? "没有可授权的匹配计划；仅能批准当前操作。审批 10 分钟后失效。"
@@ -377,8 +378,10 @@ export function buildLarkExecutionApprovalCard(input: LarkExecutionApprovalCardI
 
 export function buildLarkExecutionApprovalResultCard(input: LarkExecutionApprovalResultCardInput): Record<string, unknown> {
   const status = input.status === "approved"
-    ? input.wholeTask
-      ? { label: "已允许整轮任务", template: "green", note: "仅允许本轮任务范围内的操作；超出范围需开启新任务。授权不代表执行成功。" }
+    ? input.supplementalRead
+      ? { label: "已允许新增只读范围", template: "green", note: "仅限本轮所列只读目标，授权不代表执行成功。" }
+      : input.wholeTask
+      ? { label: "已允许整轮任务", template: "green", note: "仅允许本轮任务范围内的操作；其他范围不在本次授权内。授权不代表执行成功。" }
       : input.planApproved
       ? { label: "已允许列出的计划", template: "green", note: "只允许已核对的计划操作，范围变化需重新审批。授权不代表执行成功。" }
       : input.approvalScope === "turn"
