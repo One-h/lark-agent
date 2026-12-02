@@ -1559,19 +1559,20 @@ function markLarkGroupContextDelivered(prepared: PreparedLarkCodexMessage): void
   );
 }
 
-function upsertLarkCodexSession(message: Pick<LarkMessageRow, "chat_id"> & Partial<Pick<LarkMessageRow, "chat_type" | "root_message_id" | "thread_id" | "reply_trigger" | "sender_id">>, trustedSender: boolean, sessionId: string | null | undefined): void {
+function upsertLarkCodexSession(message: LarkMessageRow, trustedSender: boolean, sessionId: string, model: string): void {
   const sessionKey = larkCodexSessionKeyForMessage(message, trustedSender);
   if (!message.chat_id || !sessionKey || !sessionId) {
     return;
   }
   const now = nowIso();
   db.prepare(`
-    INSERT INTO lark_codex_sessions (session_key, chat_id, trust_scope, codex_session_id, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO lark_codex_sessions (session_key, chat_id, trust_scope, codex_session_id, codex_model, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(session_key) DO UPDATE SET
       codex_session_id = excluded.codex_session_id,
+      codex_model = excluded.codex_model,
       updated_at = excluded.updated_at
-  `).run(sessionKey, message.chat_id, trustedSender ? "trusted" : "untrusted", sessionId, now, now);
+  `).run(sessionKey, message.chat_id, trustedSender ? "trusted" : "untrusted", sessionId, model || null, now, now);
 }
 
 export function readLarkCodexAnswer(outputPath: string, stdout: string): string {
@@ -2964,7 +2965,7 @@ async function retryLarkTurnAfterAuthenticationFailure(run: ActiveLarkCodexRun, 
   promptInstructionCache.clear();
   codexAppServer.stop();
   try {
-    const model = conversationCodexModelSettings(prepared.row.chat_id).effectiveModel;
+    const model = run.model ?? "";
     const threadParams = buildLarkCodexThreadParams(run.trustedSender && prepared.row.reply_trigger !== "owner_mention", "resume", model);
     const resumed = await codexAppServer.request<ThreadResponse>("thread/resume", {
       threadId: previousThreadId,
@@ -2996,7 +2997,7 @@ async function retryLarkTurnAfterAuthenticationFailure(run: ActiveLarkCodexRun, 
       threadParameters: threadParams, trustedSender: run.trustedSender, style: prepared.conversationStyle });
     recordAcceptedExecutionConfig(prepared, run.executionConfig);
     run.authRecovering = false;
-    upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId);
+    upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId, model);
     updateCodexState(prepared.row.id, { status: "running", sessionId: threadId, turnId: turn.turn.id, heartbeatAt: nowIso(), taskDir: prepared.taskDir });
     setLarkThreadDisplayName(threadId, prepared);
     writeSessionArtifact(prepared, {
@@ -4379,7 +4380,8 @@ async function startPreparedTurn(prepared: PreparedLarkCodexMessage): Promise<vo
   const model = conversationCodexModelSettings(prepared.row.chat_id).effectiveModel;
   const resumeParams = buildLarkCodexThreadParams(prepared.trustedSender && prepared.row.reply_trigger !== "owner_mention", "resume", model);
   let createdThread = false;
-  let threadId = previousSession?.codex_session_id ?? null;
+  // A legacy binding has no reliable evidence of which model created its thread.
+  let threadId = previousSession?.codex_model === model ? previousSession.codex_session_id : null;
 
   if (threadId) {
     const previousWorkspace = appSettingValue(`codex.threadWorkspace:${threadId}`);
@@ -4426,7 +4428,7 @@ async function startPreparedTurn(prepared: PreparedLarkCodexMessage): Promise<vo
     scheduleLarkThreadArchive(threadId, prepared.sessionKey, prepared.activityVersion);
     return;
   }
-    upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId);
+  upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId, model);
   updateCodexState(prepared.row.id, { status: "running", sessionId: threadId, heartbeatAt: nowIso(), taskDir: prepared.taskDir });
   setLarkThreadDisplayName(threadId, prepared);
   let turnParams = buildLarkCodexTurnParams(prepared, threadId, model);
@@ -4443,7 +4445,7 @@ async function startPreparedTurn(prepared: PreparedLarkCodexMessage): Promise<vo
       const resumed = await codexAppServer.request<ThreadResponse>("thread/resume", { threadId, ...resumeParams });
       threadId = resumed.thread.id;
       loadedLarkThreadParameters.set(threadId, resumeParams);
-      upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId);
+      upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId, model);
       turnParams = buildLarkCodexTurnParams(prepared, threadId, model);
       turn = await codexAppServer.request<TurnStartResponse>("turn/start", turnParams);
     } else if (recovery === "restart-app-server") {
@@ -4459,7 +4461,7 @@ async function startPreparedTurn(prepared: PreparedLarkCodexMessage): Promise<vo
       });
       threadId = resumed.thread.id;
       loadedLarkThreadParameters.set(threadId, resumeParams);
-      upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId);
+      upsertLarkCodexSession(prepared.row, prepared.trustedSender, threadId, model);
       updatePreparedPrompt(prepared, prepared.promptMode ?? "full", threadId);
       turnParams = { ...turnParams, threadId, input: prepared.input };
       turn = await codexAppServer.request<TurnStartResponse>("turn/start", turnParams);

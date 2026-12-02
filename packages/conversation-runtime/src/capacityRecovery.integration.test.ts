@@ -137,7 +137,7 @@ test("capacity failure resumes the same thread with compact input, pinned model 
   } finally { await f.close(); }
 });
 
-test("authentication recovery retains turn snapshots and requires a fresh turn approval", async () => {
+test("authentication recovery keeps the original thread model and requires a fresh turn approval", async () => {
   const f = fixture();
   try {
     await f.ready();
@@ -151,7 +151,10 @@ test("authentication recovery retains turn snapshots and requires a fresh turn a
     await until(() => f.row().codex_turn_id === "turn-2");
     const snapshots = parseLarkExecutionConfigs(fs.readFileSync(path.join(f.row().codex_task_dir, "execution-configs.jsonl"), "utf8"));
     assert.deepEqual(snapshots.map(item => item.turnId), ["turn-1", "turn-2"]);
-    assert.deepEqual(snapshots.map(item => item.model), ["gpt-6.1-sol", "after-auth-model"]);
+    assert.deepEqual(snapshots.map(item => item.model), ["gpt-6.1-sol", "gpt-6.1-sol"]);
+    const resume = f.records().find(r => r.method === "thread/resume");
+    assert.equal(resume.params.threadId, path.basename(f.root));
+    assert.equal(resume.params.model, "gpt-6.1-sol");
     assert.equal(snapshots[1].reasoningEffort, "high");
     assert.equal(snapshots[1].sandbox, "read-only");
     await f.approval("auth-new");

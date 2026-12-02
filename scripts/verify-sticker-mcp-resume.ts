@@ -9,7 +9,8 @@ import { codexAppServer } from "../packages/conversation-runtime/src/codexRuntim
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-sticker-mcp-resume-"));
 const legacy = new CodexAppServerClient(() => root);
-const created = await legacy.request<{ thread: { id: string } }>("thread/start", { cwd: root, model: "gpt-5.6-terra", approvalPolicy: "never", sandbox: "read-only" });
+const model = "gpt-5.6-terra";
+const created = await legacy.request<{ thread: { id: string } }>("thread/start", { cwd: root, model, approvalPolicy: "never", sandbox: "read-only" });
 const legacyThreadId = created.thread.id;
 let legacyTurnId = "";
 const legacyCompleted = new Promise<void>((resolve, reject) => {
@@ -39,8 +40,9 @@ try {
   runtime.store.db.prepare("DELETE FROM capabilities").run();
   runtime.store.setSetting("prompt.larkAssistant", "这是隔离的 MCP 恢复测试。用户要表情包时必须使用 lark_stickers MCP 搜索并选择，再简短回复；不调用其他工具。");
   runtime.store.setSetting("interimRepliesEnabled", "false");
+  runtime.store.setSetting("codexModel", model);
   const now = new Date().toISOString();
-  runtime.store.db.prepare("INSERT INTO lark_codex_sessions (session_key,chat_id,trust_scope,codex_session_id,created_at,updated_at) VALUES ('oc_resume::untrusted','oc_resume','untrusted',?,?,?)").run(legacyThreadId, now, now);
+  runtime.store.db.prepare("INSERT INTO lark_codex_sessions (session_key,chat_id,trust_scope,codex_session_id,codex_model,created_at,updated_at) VALUES ('oc_resume::untrusted','oc_resume','untrusted',?,?,?,?)").run(legacyThreadId, model, now, now);
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL4WQAAAABJRU5ErkJggg==";
   uploadLarkStickers([{ name: "得意", description: "得意自夸", tags: ["得意", "自夸"], fileName: "test.png", mimeType: "image/png", dataBase64: png }]);
   const saved = runtime.store.db.prepare("INSERT INTO lark_messages (message_id,chat_id,chat_type,sender_id,sender_type,message_type,content,mentioned,reply_trigger,raw_json,received_at,created_at) VALUES ('om_resume','oc_resume','p2p','ou_test','user','text',?,1,'p2p','{}',?,?)").run("来一个得意的表情包，再配一句话。", now, now);

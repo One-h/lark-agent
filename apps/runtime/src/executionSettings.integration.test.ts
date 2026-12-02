@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import test from "node:test";
+import Database from "better-sqlite3";
 import { enqueueLarkCodexReply, parseLarkExecutionConfigs } from "@lark-agent/conversation-runtime";
 import { codexAppServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
 import { createRuntime } from "./index.js";
@@ -16,10 +17,17 @@ async function until(predicate: () => boolean) {
   }
 }
 
-test("settings reach native thread and turn parameters, rebind old sessions and preserve all message history", async () => {
+test("Codex switches threads on effective model changes and resumes threads with the same model", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-native-settings-"));
   const workspaceA = path.join(root, "workspace-a"); const workspaceB = path.join(root, "workspace-b");
   fs.mkdirSync(workspaceA); fs.mkdirSync(workspaceB);
+  const databasePath = path.join(root, "test.sqlite");
+  const legacy = new Database(databasePath);
+  legacy.exec(`CREATE TABLE lark_codex_sessions (session_key TEXT PRIMARY KEY, chat_id TEXT NOT NULL, trust_scope TEXT NOT NULL,
+    codex_session_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    INSERT INTO lark_codex_sessions VALUES ('oc_legacy::untrusted','oc_legacy','untrusted','legacy-thread',
+      '2020-01-01T00:00:00.000Z','2020-01-01T00:00:00.000Z');`);
+  legacy.close();
   const log = path.join(root, "rpc.jsonl"); const executable = path.join(root, "codex.mjs");
   fs.writeFileSync(executable, `#!${process.execPath}
 import fs from "node:fs";
@@ -32,6 +40,7 @@ readline.createInterface({input: process.stdin}).on("line", line => {
   else if (m.method === "thread/resume") { currentThread=m.params.threadId; send({id:m.id,result:{thread:{id:currentThread}}}); }
   else if (m.method === "thread/loaded/list") send({id:m.id,result:{data:currentThread?[currentThread]:[],nextCursor:null}});
   else if (m.method === "thread/list") send({id:m.id,result:{data:!m.params.archived&&currentThread?[{id:currentThread}]:[],nextCursor:null}});
+  else if (m.method === "fixture/unload") { currentThread = ""; send({id:m.id,result:{}}); }
   else if (m.method === "turn/start") send({id:m.id,result:{turn:{id:"settings-turn-" + (++turn),status:"inProgress"}}});
   else if (m.method === "fixture/complete") {
     send({id:m.id,result:{}});
@@ -43,13 +52,13 @@ readline.createInterface({input: process.stdin}).on("line", line => {
 `);
   fs.chmodSync(executable, 0o755);
   const oldExecutable = process.env.CODEX_EXECUTABLE; process.env.CODEX_EXECUTABLE = executable;
-  const runtime = createRuntime({databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: workspaceA, trustedSenderIds: ["ou_sender"], reactionSender: () => ({ok: true})});
+  const runtime = createRuntime({databasePath, mode: "active", workspaceRoot: workspaceA, trustedSenderIds: ["ou_sender"], reactionSender: () => ({ok: true})});
   const row = (id: number) => runtime.store.db.prepare("SELECT codex_status,codex_turn_id,codex_session_id,codex_task_dir FROM lark_messages WHERE id=?").get(id) as {codex_status: string; codex_turn_id: string; codex_session_id: string; codex_task_dir: string};
   const records = () => fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  const start = async (id: number, expectedTurn = id, chatId = "oc_same", chatType = "p2p") => {
+  const start = async (id: number, expectedTurn = id, chatId = "oc_same", chatType = "p2p", sender = "ou_sender") => {
     const now = new Date().toISOString();
     runtime.store.db.prepare(`INSERT INTO lark_messages(id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,content,mentioned,reply_status,codex_status,raw_json,received_at,created_at)
-      VALUES (?,?,?,?,'ou_sender','user','text','fixture request',1,'pending','failed','{}',?,?)`).run(id, `om_${id}`, chatId, chatType, now, now);
+      VALUES (?,?,?,?,?,'user','text','fixture request',1,'pending','failed','{}',?,?)`).run(id, `om_${id}`, chatId, chatType, sender, now, now);
     assert.equal(enqueueLarkCodexReply(id), true);
     await until(() => row(id).codex_turn_id === `settings-turn-${expectedTurn}`);
   };
@@ -61,6 +70,7 @@ readline.createInterface({input: process.stdin}).on("line", line => {
   const chatSettings = (chat: string, model: string | null) => runtime.app.inject({
     method: "PATCH", url: `/v1/chats/${chat}/settings`, payload: { codexModel: model }
   });
+  const binding = (key: string) => runtime.store.db.prepare("SELECT codex_session_id, codex_model FROM lark_codex_sessions WHERE session_key=?").get(key);
   try {
     await runtime.app.inject({method: "PATCH", url: "/v1/settings", payload: {trustedExecutionEnabled: true, stickerUsageMode: "off", executionReceiptsEnabled: false, codexModel: "model-a", reasoningEffort: "high"}});
     await start(1);
@@ -92,11 +102,12 @@ readline.createInterface({input: process.stdin}).on("line", line => {
     assert.equal(saved.statusCode, 200, saved.body);
     await start(3, 2);
     calls = records();
-    const resumed = calls.filter(r => r.method === "thread/resume").at(-1);
-    assert.equal(resumed.params.threadId, row(1).codex_session_id);
-    assert.equal(resumed.params.cwd, workspaceB);
-    assert.equal(resumed.params.model, "provider/private-model");
-    assert.equal(row(1).codex_session_id, row(3).codex_session_id);
+    const switched = calls.filter(r => r.method === "thread/start").at(-1);
+    assert.equal(calls.some(r => r.method === "thread/resume"), false);
+    assert.equal(switched.params.cwd, workspaceB);
+    assert.equal(switched.params.model, "provider/private-model");
+    assert.notEqual(row(1).codex_session_id, row(3).codex_session_id);
+    assert.deepEqual(binding("oc_same::trusted"), { codex_session_id: row(3).codex_session_id, codex_model: "provider/private-model" });
     assert.equal(snapshots(3)[0].model, "provider/private-model");
     assert.equal(snapshots(3)[0].reasoningEffort, "low");
     assert.equal(snapshots(3)[0].persona.name, "新版人设");
@@ -107,27 +118,49 @@ readline.createInterface({input: process.stdin}).on("line", line => {
     assert.equal(artifact.workspaceRoot, workspaceB);
     assert.equal(artifact.promptMode, "full");
     await complete(3);
+    await codexAppServer.request("fixture/unload", {});
+    await start(4, 3);
+    const resumed = records().filter(r => r.method === "thread/resume").at(-1);
+    assert.equal(resumed.params.threadId, row(3).codex_session_id);
+    assert.equal(resumed.params.model, "provider/private-model");
+    assert.equal(row(4).codex_session_id, row(3).codex_session_id);
+    await complete(4);
     const inherited = await chatSettings("oc_same", null);
     assert.deepEqual(inherited.json().codexModel, { override: null, effectiveModel: "model-b", globalModel: "model-b" });
     assert.equal((await runtime.app.inject({method: "PATCH", url: "/v1/settings", payload: {trustedExecutionEnabled: false}})).statusCode, 200);
-    await start(4, 3);
+    await start(5, 4);
     calls = records();
-    assert.notEqual(row(4).codex_session_id, row(3).codex_session_id);
+    assert.notEqual(row(5).codex_session_id, row(3).codex_session_id);
     const untrusted = calls.filter(r => r.method === "thread/start").at(-1);
     assert.equal(untrusted.params.sandbox, "read-only");
     assert.equal(untrusted.params.approvalPolicy, "on-request");
     assert.equal(untrusted.params.model, "model-b");
     assert.equal(calls.filter(r => r.method === "turn/start").at(-1).params.cwd, workspaceB);
-    assert.equal(snapshots(4)[0].sandbox, "read-only");
-    await complete(4);
-    assert.equal((await chatSettings("oc_group", "group-model")).statusCode, 200);
-    await start(5, 4, "oc_group", "group");
-    assert.equal(records().filter(r => r.method === "thread/start").at(-1).params.model, "group-model");
-    assert.equal(records().filter(r => r.method === "turn/start").at(-1).params.model, "group-model");
-    assert.equal(snapshots(5)[0].model, "group-model");
+    assert.equal(snapshots(5)[0].sandbox, "read-only");
     await complete(5);
-    assert.equal((await runtime.app.inject({ url: "/v1/chats/oc_same/settings" })).json().codexModel.effectiveModel, "model-b");
-    assert.equal((runtime.store.db.prepare("SELECT count(*) AS n FROM lark_messages").get() as {n: number}).n, 5);
+    assert.equal((await runtime.app.inject({method: "PATCH", url: "/v1/settings", payload: {codexModel: "model-c", trustedExecutionEnabled: true}})).statusCode, 200);
+    await start(6, 5, "oc_same", "p2p", "ou_other");
+    assert.notEqual(row(6).codex_session_id, row(5).codex_session_id);
+    assert.equal(snapshots(6)[0].model, "model-c");
+    await complete(6);
+    assert.equal((await chatSettings("oc_group", "group-model")).statusCode, 200);
+    await start(7, 6, "oc_group", "group"); await complete(7);
+    await start(8, 7, "oc_group", "group", "ou_other"); await complete(8);
+    assert.equal((await chatSettings("oc_group", null)).statusCode, 200);
+    await start(9, 8, "oc_group", "group"); await complete(9);
+    await start(10, 9, "oc_group", "group", "ou_other"); await complete(10);
+    for (const [old, fresh, scope] of [[7, 9, "trusted"], [8, 10, "untrusted"]] as const) {
+      assert.notEqual(row(old).codex_session_id, row(fresh).codex_session_id);
+      assert.equal(snapshots(old)[0].model, "group-model");
+      assert.equal(snapshots(fresh)[0].model, "model-c");
+      assert.deepEqual(binding(`oc_group::main-v2::${scope}`), {codex_session_id: row(fresh).codex_session_id, codex_model: "model-c"});
+    }
+    assert.deepEqual(binding("oc_legacy::untrusted"), {codex_session_id: "legacy-thread", codex_model: null});
+    await start(11, 10, "oc_legacy", "p2p", "ou_other"); await complete(11);
+    assert.notEqual(row(11).codex_session_id, "legacy-thread");
+    assert.deepEqual(binding("oc_legacy::untrusted"), {codex_session_id: row(11).codex_session_id, codex_model: "model-c"});
+    assert.deepEqual(records().filter(r => r.method === "thread/resume").map(r => r.params.threadId), [row(3).codex_session_id]);
+    assert.equal((runtime.store.db.prepare("SELECT count(*) AS n FROM lark_messages").get() as {n: number}).n, 11);
   } finally {
     await runtime.app.close(); runtime.stop(); await immediate();
     if (oldExecutable === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = oldExecutable;
