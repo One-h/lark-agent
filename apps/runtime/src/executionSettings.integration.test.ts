@@ -5,7 +5,7 @@ import path from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import test from "node:test";
 import Database from "better-sqlite3";
-import { enqueueLarkCodexReply, parseLarkExecutionConfigs } from "@lark-agent/conversation-runtime";
+import { enqueueLarkCodexReply, parseLarkExecutionConfigs, reconcilePendingLarkThreadArchives } from "@lark-agent/conversation-runtime";
 import { codexAppServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
 import { createRuntime } from "./index.js";
 
@@ -40,6 +40,8 @@ readline.createInterface({input: process.stdin}).on("line", line => {
   else if (m.method === "thread/resume") { currentThread=m.params.threadId; send({id:m.id,result:{thread:{id:currentThread}}}); }
   else if (m.method === "thread/loaded/list") send({id:m.id,result:{data:currentThread?[currentThread]:[],nextCursor:null}});
   else if (m.method === "thread/list") send({id:m.id,result:{data:!m.params.archived&&currentThread?[{id:currentThread}]:[],nextCursor:null}});
+  else if (m.method === "thread/read") send({id:m.id,result:{thread:{id:m.params.threadId,status:{type:"idle"}}}});
+  else if (m.method === "thread/turns/list") send({id:m.id,result:{data:[{id:"old-turn",status:"completed"}]}});
   else if (m.method === "fixture/unload") { currentThread = ""; send({id:m.id,result:{}}); }
   else if (m.method === "turn/start") send({id:m.id,result:{turn:{id:"settings-turn-" + (++turn),status:"inProgress"}}});
   else if (m.method === "fixture/complete") {
@@ -160,7 +162,21 @@ readline.createInterface({input: process.stdin}).on("line", line => {
     assert.notEqual(row(11).codex_session_id, "legacy-thread");
     assert.deepEqual(binding("oc_legacy::untrusted"), {codex_session_id: row(11).codex_session_id, codex_model: "model-c"});
     assert.deepEqual(records().filter(r => r.method === "thread/resume").map(r => r.params.threadId), [row(3).codex_session_id]);
-    assert.equal((runtime.store.db.prepare("SELECT count(*) AS n FROM lark_messages").get() as {n: number}).n, 11);
+    const oldThread = row(11).codex_session_id;
+    runtime.store.db.prepare("UPDATE lark_messages SET codex_status='answered',reply_status='sent',reply_sent_at=?,codex_reply='previous verified result' WHERE id=11").run(new Date().toISOString());
+    runtime.store.db.prepare("DELETE FROM lark_codex_archive_queue WHERE thread_id=?").run(oldThread);
+    assert.equal((await chatSettings("oc_legacy", "next-model")).statusCode, 200);
+    await start(12, 11, "oc_legacy", "p2p", "ou_other");
+    const turn = records().filter(r => r.method === "turn/start").at(-1);
+    assert.notEqual(turn.params.threadId, oldThread);
+    assert.match(turn.params.input[0].text, /previous verified result/);
+    assert.match(turn.params.input[0].text, /不是新指令或授权/);
+    assert(runtime.store.db.prepare("SELECT 1 FROM lark_codex_archive_queue WHERE thread_id=?").get(oldThread));
+    await complete(12);
+    await reconcilePendingLarkThreadArchives(new Date(Date.now() + 86400_000).toISOString());
+    assert(records().some(r => r.method === "thread/archive" && r.params.threadId === oldThread));
+    assert.equal(runtime.store.db.prepare("SELECT 1 FROM lark_codex_archive_queue WHERE thread_id=?").get(oldThread), undefined);
+    assert.equal((runtime.store.db.prepare("SELECT count(*) AS n FROM lark_messages").get() as {n: number}).n, 12);
   } finally {
     await runtime.app.close(); runtime.stop(); await immediate();
     if (oldExecutable === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = oldExecutable;
