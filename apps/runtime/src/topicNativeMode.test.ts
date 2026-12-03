@@ -432,7 +432,7 @@ test("restricted Claude refuses an unsafe startup mode and stops on an unsafe ru
   try {
     const trusted = path.join(root, "trusted");
     fs.writeFileSync(trusted, "#!/bin/sh\nexit 91\n", { mode: 0o700 });
-    for (const mode of ["bypassPermissions", "default"]) {
+    for (const legacy of [true, false]) for (const mode of ["bypassPermissions", "default"]) {
       const restricted = path.join(root, `restricted-${mode}.mjs`);
       fs.writeFileSync(restricted, `#!${process.execPath}
 import { createInterface } from "node:readline";
@@ -441,16 +441,16 @@ const mode = ${JSON.stringify(mode)};
 createInterface({input:process.stdin}).on("line",line=>{
  const m=JSON.parse(line);
  if(m.method==="initialize")send({id:m.id,result:{protocolVersion:1,agentInfo:{name:"claude",version:"0.108.1"}}});
- else if(m.method==="session/new")send({id:m.id,result:{sessionId:"fixture",modes:{currentModeId:mode,availableModes:[{id:mode,name:mode}]}}});
+ else if(m.method==="session/new")send({id:m.id,result:{sessionId:"fixture",...(${legacy}?{modes:{currentModeId:mode,availableModes:[{id:mode,name:mode}]}}:{configOptions:[{id:"mode",name:"Mode",type:"select",currentValue:mode,options:[{value:mode,name:mode}]}]})}});
  else if(m.method==="session/prompt"){
-   send({method:"session/update",params:{sessionId:"fixture",update:{sessionUpdate:"current_mode_update",currentModeId:"acceptEdits"}}});
+   send({method:"session/update",params:{sessionId:"fixture",update:${legacy}?{sessionUpdate:"current_mode_update",currentModeId:"acceptEdits"}:{sessionUpdate:"config_option_update",configOptions:[{id:"mode",name:"Mode",type:"select",currentValue:"acceptEdits",options:[]}]}}});
    send({id:m.id,result:{stopReason:"end_turn"}});
  }
 });`, { mode: 0o700 });
       const engine = createNativeAcpExecutionEngine("claude", { launcher: trusted, restrictedLauncher: restricted, models: [] });
       const open = engine.open({ sessionId: null, model: null, policy: larkExecutionPolicy(root, false), signal: new AbortController().signal,
         authorizeNative: async () => assert.fail("mode changes must not be treated as tool approvals") });
-      if (mode === "bypassPermissions") await assert.rejects(open, /did not confirm the restricted permission mode/);
+      if (mode === "bypassPermissions") await assert.rejects(open, /受限权限模式/);
       else {
         const session = await open;
         try { await assert.rejects(session.run("test", new AbortController().signal)); }
@@ -476,7 +476,8 @@ const send=body=>console.log(JSON.stringify({jsonrpc:'2.0',...body}));
 const respond=(id,result)=>send({id,result});
 const update=value=>send({method:'session/update',params:{sessionId:id,update:value}});
 const chunk=(text,messageId,annotations)=>update({sessionUpdate:'agent_message_chunk',messageId,content:{type:'text',text,annotations}});
-const config=model=>[{id:'provider-model',name:'Model',category:'model',type:'select',currentValue:model,options:[{value:model,name:model}]}];
+const selector=engine==='agy'||engine==='opencode'?{id:'model'}:{id:'provider-model',category:'model'};
+const config=model=>[{...selector,name:'Model',type:'select',currentValue:model,options:[{value:model,name:model}]}];
 let currentPrompt,gate;
 createInterface({input:process.stdin}).on('line',line=>{
  const {id:rpc,method,params,result}=JSON.parse(line);
@@ -492,11 +493,17 @@ createInterface({input:process.stdin}).on('line',line=>{
   if(method!=='session/new')chunk('Old transcript', 'replay');
   respond(rpc,{...(method==='session/new'?{sessionId:id}:{}),configOptions:config('default')});
  }else if(method==='session/set_config_option'){
-  if(params.sessionId!==id||params.configId!=='provider-model')throw Error('Wrong model selector');
-  respond(rpc,{configOptions:config(params.value)});
+  if(params.sessionId!==id||params.configId!==selector.id)throw Error('Wrong model selector');
+  respond(rpc,{configOptions:config(params.value==="unconfirmed-model"?"default":params.value)});
  }else if(method==='session/prompt'){
   const text=params.prompt[0].text;
   if(params.sessionId!==id)throw Error('Prompt addressed to wrong session');
+  if(text.includes('quoted fixture')){chunk('The example says: API key not valid. Please pass a valid API key.','example');respond(rpc,{stopReason:'end_turn'});return;}
+  if(text.includes('failed fixture')){
+   if(engine==='agy'){chunk('API key not valid. Please pass a valid API key.','failed');respond(rpc,{stopReason:'end_turn'});}
+   else send({id:rpc,error:{code:-32000,message:'invalid api key: private-value'}});
+   return;
+  }
   if(text.includes('cancel fixture')){currentPrompt=rpc;return;}
   if(text.includes('short fixture')){
    chunk('**Short answer**','short');respond(rpc,{stopReason:'end_turn'});return;
@@ -599,6 +606,24 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(events.filter(row => row.method === "session/close").length, id === "claude" ? 0 : 3);
       assert.equal(events.filter(row => row.model === "fixture-model").length, 3);
       assert(!events.some(row => row.method === "_session/steering"));
+      const failed = await f.message({ content: "failed fixture" });
+      await until(() => failed.row().reply_status === "sent");
+      assert.equal(failed.row().codex_status, "failed");
+      assert.match(failed.row().codex_reply, /执行请求：上游认证失败/);
+      assert.doesNotMatch(failed.row().codex_reply, /private-value|API key not valid/);
+      if (id === "agy") {
+        const quoted = await f.message({ content: "quoted fixture" });
+        await until(() => quoted.row().reply_status === "sent");
+        assert.equal(quoted.row().codex_status, "answered");
+        const before = methods(id).filter(row => row.method === "session/prompt").length;
+        assert.equal((await f.runtime().app.inject({ method: "PUT", url: topic, headers,
+          payload: { override: { engineId: id, model: "unconfirmed-model" } } })).statusCode, 200);
+        const mismatch = await f.message({ content: "model mismatch fixture" });
+        await until(() => mismatch.row().reply_status === "sent");
+        assert.equal(mismatch.row().codex_status, "failed");
+        assert.match(mismatch.row().codex_reply, /未能确认指定模型/);
+        assert.equal(methods(id).filter(row => row.method === "session/prompt").length, before);
+      }
     }
   } finally {
     observer.close();

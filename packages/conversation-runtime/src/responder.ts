@@ -16,6 +16,7 @@ import { PromptInstructionCache, type PromptInstructionSnapshot } from "./prompt
 import { sanitizeLarkReply } from "./replySanitization.js";
 import { hasLarkManualTurnApproval, LarkApprovalError, larkNativeSocketReconnecting, notifyLarkNativeTurnDetached, notifyLarkTurnEnded } from "./approvalLifecycle.js";
 import { RetainedLarkExecution } from "./retainedLarkExecution.js";
+import { AcpExecutionError, formatAcpFailure, type AcpFailure } from "./acpFailure.js";
 import type { RetainedHostConfig } from "./retainedExecutionClient.js";
 import { larkMcpToolsInstruction } from "./retainedForegroundMcp.js";
 export { larkTaskDispatchGuidance, retainedForegroundMcpBearer, retainedForegroundMcpPrompt } from "./retainedForegroundMcp.js";
@@ -4730,13 +4731,15 @@ export function configureRetainedLarkExecution(options?: RetainedHostConfig): vo
         summary: stage ? externalWorkProgressText[stage] : "正在处理。" });
       return true;
     },
-    finish(binding, result) {
+    finish(binding, result, diagnostic) {
       const row = db.prepare("SELECT * FROM lark_messages WHERE id=?").get(binding.message_id) as LarkMessageRow | undefined;
       if (!row || row.codex_turn_id !== binding.turn_id || row.codex_status !== "running") return;
-      if (!result || row.codex_dispatch_context !== dispatchContext(row) || !canDispatchLarkReply(row.id)) {
+      if ((!result && !diagnostic) || row.codex_dispatch_context !== dispatchContext(row) || !canDispatchLarkReply(row.id)) {
         quarantineLarkExecution(db, row.id, nowIso());
         return;
       }
+      if (diagnostic) return stageExternalTopicMessage(row, "failed", formatAcpFailure(diagnostic), `ACP ${diagnostic.stage}:${diagnostic.code}`, undefined, binding.turn_id);
+      if (!result) return;
       const text = result.status === "completed" ? stripLarkStickerSelection(result.text) : "";
       const answer = text && !isLarkNoReplyDecision(text) ? sanitizeLarkCodexReply(text, false) : "";
       return stageExternalTopicMessage(row, result.status === "cancelled" ? "failed" : answer ? "answered" : "no_reply",
@@ -4744,14 +4747,14 @@ export function configureRetainedLarkExecution(options?: RetainedHostConfig): vo
         result.status === "cancelled" ? "Retained engine turn cancelled" : undefined,
         answer ? { turnId: binding.turn_id, trusted: Boolean(binding.trusted) } : undefined);
     },
-    ended(binding, result) {
+    ended(binding, result, diagnostic) {
       finishLarkTurnAutoApproval(binding.turn_id);
       notifyLarkTurnEnded(db, binding.turn_id);
       const row = db.prepare("SELECT codex_session_id,codex_dispatch_phase FROM lark_messages WHERE id=? AND codex_turn_id=?")
         .get(binding.message_id, binding.turn_id) as { codex_session_id: string | null; codex_dispatch_phase: string } | undefined;
       if (row?.codex_session_id) publishLarkTurnObservation(db, { kind: "turn.finished", runId: binding.turn_id,
         turnId: binding.turn_id, threadId: row.codex_session_id, sourceMessageId: binding.message_id,
-        outcome: !result || row.codex_dispatch_phase === "needs_review" ? "interrupted"
+        outcome: row.codex_dispatch_phase === "needs_review" ? "interrupted" : diagnostic ? "failed" : !result ? "interrupted"
           : result.status === "cancelled" ? "cancelled" : "completed" });
       else reconcileLarkProgressCards();
     }
@@ -5271,6 +5274,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     const closeAfterAbort = () => { closeTimer = setTimeout(() => { void session.close(); }, 5_000); };
     controller.signal.addEventListener("abort", closeAfterAbort, { once: true });
     let result: ExecutionTurnResult | null = null;
+    let diagnostic: AcpFailure | undefined;
     const nativePolicy = authorizeNative ? "\n\n默认保持只读。按工具契约发起实际调用，由引擎和运行时处理权限，依据工具结果继续。" : "";
     try {
       markLarkTurnSubmitted(message.id);
@@ -5279,7 +5283,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
       result = await session.run(`${prompt}${mcpToken ? `\n\n${externalLarkMcpInstructions(message, mcpToken, trusted)}` : ""}${nativePolicy}`, controller.signal, onEngineEvent, images);
       if (result.status === "completed") acceptFirstInput();
     }
-    catch { /* A failed or disconnected turn is never rerun automatically. */ }
+    catch (error) { if (error instanceof AcpExecutionError) diagnostic = error.diagnostic; }
     finally {
       run.accepting = false;
       if (run.mcp || run.nativeApproval) {
@@ -5298,14 +5302,14 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
       const cancelled = result?.status === "cancelled";
       const status = result?.status === "completed" ? answer ? "answered" : "no_reply" : "failed";
       const reply = result?.status === "completed" ? answer : cancelled
-        ? "外部引擎已确认取消当前任务。" : "外部引擎未返回可确认的结果，任务不会自动重跑。";
+        ? "外部引擎已确认取消当前任务。" : diagnostic ? formatAcpFailure(diagnostic) : "外部引擎未返回可确认的结果，任务不会自动重跑。";
       const mcp = run.mcp;
       const selectedSticker = answer && mcp?.stickers && !controller.signal.aborted
         && !groupPrivacyBlocks(mcp.source.id) && configuredLarkStickerUsageMode(message.chat_id) !== "off"
         ? applySelectedSticker(answer, mcp.stickers, { threadId: session.id, turnId: progressId, messageId: mcp.source.id }) ?? undefined
         : undefined;
       const deliveries = db.transaction(() => [...run.members.values()].map(member =>
-        stageExternalTopicMessage(member, status, member.id === message.id ? reply : "", cancelled ? "External engine turn cancelled" : result ? undefined : "External engine outcome unknown",
+        stageExternalTopicMessage(member, status, member.id === message.id ? reply : "", cancelled ? "External engine turn cancelled" : diagnostic ? `ACP ${diagnostic.stage}:${diagnostic.code}` : result ? undefined : "External engine outcome unknown",
           status === "answered" ? { turnId: progressId, trusted, selectedSticker: member.id === message.id ? selectedSticker : undefined } : undefined, progressId)))();
       publishLarkTurnObservation(db, { kind: "turn.finished", runId: progressId, turnId: progressId, threadId: session.id,
         sourceMessageId: message.id, outcome: cancelled ? "cancelled" : result ? "completed" : "failed" });
@@ -5334,7 +5338,11 @@ async function routeLarkCodexReply(larkMessageId: number): Promise<void> {
     const external = externalExecutionForMessage(message);
     if (external) {
       try { await dispatchExternalMessage(message, external, trustedSender); }
-      catch { finishExternalTopicMessage(message, "failed", "外部引擎无法启动或未确认接收消息，没有自动切换或重跑。", "External engine dispatch not confirmed"); }
+      catch (error) {
+        const diagnostic = error instanceof AcpExecutionError ? error.diagnostic : undefined;
+        finishExternalTopicMessage(message, "failed", diagnostic ? formatAcpFailure(diagnostic) : "外部引擎无法启动或未确认接收消息，没有自动切换或重跑。",
+          diagnostic ? `ACP ${diagnostic.stage}:${diagnostic.code}` : "External engine dispatch not confirmed");
+      }
       return;
     }
     const sessionKey = preparedSessionKey(message, trustedSender);

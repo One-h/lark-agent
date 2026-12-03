@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { promisify } from "node:util";
 import { WebSocketServer } from "ws";
-import { config as conversationConfig, enqueueLarkCodexReply, larkCodexAppServerStatus, larkShutdownBlockingTurnCount, listenRetainedExecutionHost,
+import { AcpExecutionError, config as conversationConfig, enqueueLarkCodexReply, larkCodexAppServerStatus, larkShutdownBlockingTurnCount, listenRetainedExecutionHost,
   onLarkTurnObservation, retryPendingLarkTextReplies, type ExecutionEngine, type LarkTurnObservation } from "@lark-agent/conversation-runtime";
 import { createRuntime } from "./index.js";
 
@@ -28,13 +28,14 @@ for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
     const socketRoot = mkdtempSync("/tmp/lark-retained-runtime-");
     const socketPath = path.join(socketRoot, "e.sock");
     const token = randomBytes(32).toString("hex");
-    let runs = 0, effects = 0;
+    let runs = 0, effects = 0, failOpen = false;
     const cards: number[] = [];
     const replies: string[] = [];
     const observations: LarkTurnObservation[] = [];
     const engine: ExecutionEngine = {
       descriptor: { id, label: id, models: [] }, supportsNativeApproval: true, supportsPolicy: () => true,
       async open({ authorizeNative }) {
+        if (failOpen) throw new AcpExecutionError({ stage: "model", code: "selector" });
         return {
           id: "session-" + id,
           async run(_text, signal, observe) {
@@ -156,6 +157,12 @@ for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
         assert.equal(runs,3);
         assert.deepEqual(replies,["confirmed reply","confirmed reply"]);
       }
+      failOpen = true;
+      add(30,"skipped");
+      assert(enqueueLarkCodexReply(30));
+      await until(() => row(30).reply_status === "sent");
+      assert.equal(row(30).codex_status, "failed");
+      assert.match(replies.at(-1)!, /选择模型：未找到唯一可用的模型选择器/);
     } finally {
       conversationConfig.larkCodexInterimReplyDelayMs = previousDelay;
       await runtime.app.close();

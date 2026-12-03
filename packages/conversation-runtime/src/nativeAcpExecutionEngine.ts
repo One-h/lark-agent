@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { AcpExecutionError, agyFailureNotice, classifyAcpError, type AcpFailure } from "./acpFailure.js";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type LoadSessionResponse, type NewSessionResponse, type PromptResponse, type ResumeSessionResponse, type SetSessionConfigOptionResponse, type ToolKind } from "@agentclientprotocol/sdk";
 import { maxReviewedOperationChars } from "./approvalPlan.js";
@@ -11,6 +12,14 @@ import { unavailableEngineImages, type EngineImage } from "./executionEngines.js
 export function acpPromptContent(text: string, images: EngineImage[] = [], acceptsImages = false) {
   return [{ type: "text" as const, text: text + (images.length && !acceptsImages ? unavailableEngineImages : "") },
     ...(acceptsImages ? images.map(({ mimeType, data }) => ({ type: "image" as const, mimeType, data })) : [])];
+}
+type ConfigOptions = NonNullable<NewSessionResponse["configOptions"]>;
+function selectors(options: ConfigOptions | null | undefined, kind: "model" | "mode") {
+  return options?.filter(item => item.category === kind || item.category == null && item.id === kind) ?? [];
+}
+function unsafeMode(options: ConfigOptions | null | undefined) {
+  const modes = selectors(options, "mode");
+  return modes.length > 1 || modes.some(mode => mode.type !== "select" || mode.currentValue !== "default");
 }
 const profiles = {
   claude: { label: "Claude Code", args: [], env: ["CLAUDE_CONFIG_DIR"] },
@@ -89,9 +98,11 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
         .flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
       if (restricted && engineId === "dsh") env.DSH_PERMISSION_MODE = "read-only";
       const args = restricted && engineId === "agy" ? [...profile.args, "--sandbox"] : profile.args;
-      const child = spawn(restricted ? restrictedLauncher! : launcher, args, { cwd, env, stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(restricted ? restrictedLauncher! : launcher, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      let stderr = "", stage: AcpFailure["stage"] = "initialize", forced: AcpExecutionError | undefined;
+      child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
       let id = sessionId;
-      let output: { text: string; messageId?: string; retiredMessages: Set<string>; tools: Set<string>;
+      let output: { text: string; notice?: AcpFailure; messageId?: string; retiredMessages: Set<string>; tools: Set<string>;
         pendingNames: Map<string, string>; permissionTools: Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>; requestedPermissions: Set<string>;
         emit?: (event: ExecutionEngineEvent) => void } | null = null;
       let turnPermissionSignal: AbortSignal | null = null;
@@ -127,13 +138,17 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
           if (meta?.parentToolUseId || meta?.kind === "informational" || meta?.kind === "mcpServerStatus") return;
           if (requireDefaultMode && (
             update.sessionUpdate === "current_mode_update" && update.currentModeId !== "default"
-            || update.sessionUpdate === "config_option_update" && update.configOptions.some(option =>
-              option.category === "mode" && (!("currentValue" in option) || option.currentValue !== "default"))
+            || update.sessionUpdate === "config_option_update" && unsafeMode(update.configOptions)
           )) {
+            forced = new AcpExecutionError({ stage, code: "policy" });
             terminate();
             return;
           }
           if (!output) return;
+          if (engineId === "agy" && update.sessionUpdate === "notice" && update.severity === "error") {
+            output.notice = classifyAcpError(new Error([update.title, update.description].filter(Boolean).join(" ")), "prompt", "", null).diagnostic;
+            return;
+          }
           if (restricted && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
             const record = output.permissionTools.get(update.toolCallId);
             const knownName = record?.operation.name ?? output.pendingNames.get(update.toolCallId);
@@ -191,12 +206,13 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
       };
       child.once("error", () => connection.close(new Error(`${profile.label} ACP launcher failed`)));
       signal.addEventListener("abort", terminate, { once: true });
-      const startupTimer = setTimeout(terminate, 15_000);
+      const startupTimer = setTimeout(() => { forced = new AcpExecutionError({ stage, code: "timeout" }); terminate(); }, 15_000);
       try {
         const hello = await peer.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } });
         if (hello.protocolVersion !== 1) throw new Error("ACP protocol version is unsupported");
         const request = { cwd, mcpServers: mcpServers ?? [],
           ...(restricted && engineId === "claude" ? { _meta: { claudeCode: { options: { allowDangerouslySkipPermissions: false } } } } : {}) };
+        stage = sessionId ? "resume" : "session";
         const session = sessionId
           ? await (async () => {
               if (engineId !== "claude" && hello.agentCapabilities?.sessionCapabilities?.resume != null) {
@@ -215,23 +231,32 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
         if (!id) throw new Error("ACP agent returned no session ID");
         const activeId = id;
         const options = session.configOptions;
-        const modeOptions = options?.filter(option => option.category === "mode") ?? [];
+        const modeOptions = selectors(options, "mode");
         if (requireDefaultMode && (
           (!session.modes && modeOptions.length === 0)
           || (session.modes && session.modes.currentModeId !== "default")
-          || modeOptions.some(option => !("currentValue" in option) || option.currentValue !== "default")
-        )) throw new Error(`${profile.label} ACP did not confirm the restricted permission mode`);
+          || unsafeMode(options)
+        )) throw new AcpExecutionError({ stage, code: "policy" });
         if (model) {
-          const option = options?.find(item => item.category === "model");
-          if (!option) throw new Error("ACP agent did not advertise a model selector");
+          stage = "model";
+          const candidates = selectors(options, "model");
+          const option = candidates[0];
+          if (candidates.length !== 1 || option?.type !== "select" || options?.filter(item => item.id === option.id).length !== 1)
+            throw new AcpExecutionError({ stage, code: "selector" });
           const result = await peer.request<SetSessionConfigOptionResponse>("session/set_config_option", { sessionId: activeId, configId: option.id, value: model });
-          const selected = result.configOptions?.find(item => item.id === option.id);
-          if (!selected || !("currentValue" in selected) || selected.currentValue !== model) throw new Error("ACP agent did not confirm the requested model");
+          if (requireDefaultMode && unsafeMode(result.configOptions)) throw new AcpExecutionError({ stage, code: "policy" });
+          const confirmed = selectors(result.configOptions, "model");
+          const selected = confirmed[0];
+          if (confirmed.length !== 1 || selected?.id !== option.id || result.configOptions.filter(item => item.id === option.id).length !== 1
+            || selected.type !== "select" || selected.currentValue !== model)
+            throw new AcpExecutionError({ stage, code: "model" });
         }
         const steering = !restricted && engineId === "claude" && supportsOwnedClaudeSteering(hello.agentInfo?.version)
           && (hello._meta?.steering as { supported?: boolean } | undefined)?.supported === true;
         signal.removeEventListener("abort", terminate);
         signal.throwIfAborted();
+        if (forced) throw forced;
+        stage = "prompt";
         let closing: Promise<void> | undefined;
         return {
           id: activeId,
@@ -250,7 +275,13 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
               if (result.stopReason === "cancelled") return { status: "cancelled" };
               turnSignal.throwIfAborted();
               if (result.stopReason !== "end_turn") throw new Error("ACP turn did not finish normally");
+              if (forced) throw forced;
+              const failure = engineId === "agy" && (agyFailureNotice(turnOutput.text, text) || (!turnOutput.text.trim() && output?.notice));
+              if (failure) throw new AcpExecutionError(failure);
               return { status: "completed", text: turnOutput.text };
+            } catch (error) {
+              turnSignal.throwIfAborted();
+              throw forced ?? classifyAcpError(error, "prompt", stderr, child.exitCode);
             } finally {
               turnPermissionSignal = null;
               turnSignal.removeEventListener("abort", cancel);
@@ -285,7 +316,8 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
       } catch (error) {
         signal.removeEventListener("abort", terminate);
         terminate();
-        throw error;
+        signal.throwIfAborted();
+        throw forced ?? classifyAcpError(error, stage, stderr, child.exitCode);
       } finally { clearTimeout(startupTimer); }
     }
   };

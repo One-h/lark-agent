@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AcpExecutionError, type AcpFailure } from "./acpFailure.js";
 import type { EngineImage } from "./executionEngines.js";
 import type { ExecutionEngine, ExecutionEngineEvent, ExecutionEngineSession, ExecutionNativeApproval, ExecutionTurnResult } from "./executionEngines.js";
 
@@ -12,7 +13,7 @@ type Input = { state: RetainedInputStatus["state"]; done?: Promise<void> };
 const inputsPerTurn = 32;
 type Status = { state: "starting" } | { state: "active"; sessionId: string }
   | { state: "finished"; sessionId: string; result: ExecutionTurnResult }
-  | { state: "failed"; sessionId: string | null }
+  | { state: "failed"; sessionId: string | null; diagnostic?: AcpFailure }
   | { state: "acknowledged"; sessionId: string | null };
 type Turn = {
   engineId: string;
@@ -186,8 +187,9 @@ export class RetainedExecutionTurns {
         }
       }, images);
       terminal = { state: "finished", sessionId: session.id, result };
-    } catch {
-      terminal = { state: "failed", sessionId: session?.id ?? null };
+    } catch (error) {
+      terminal = { state: "failed", sessionId: session?.id ?? null,
+        ...(!turn.controller.signal.aborted && error instanceof AcpExecutionError && { diagnostic: error.diagnostic }) };
     }
     // Stop accepting new input before exposing the terminal result or releasing the session.
     turn.activeSession = undefined;

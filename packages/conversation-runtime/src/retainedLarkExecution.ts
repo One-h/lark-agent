@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { acpDiagnostic, type AcpFailure } from "./acpFailure.js";
 import type Database from "better-sqlite3";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
 import { unavailableEngineImages, type EngineImage, type ExecutionNativeApproval, type ExecutionTurnResult, type ExecutionWorkStage } from "./executionEngines.js";
@@ -18,8 +19,8 @@ type Hooks = {
   acceptInput(binding: Binding, sessionId: string): void;
   authorize(binding: Binding, requestId: string, operation: Operation, signal: AbortSignal, stillCurrent: () => boolean): Promise<boolean>;
   observe(binding: Binding, sessionId: string, stage?: ExecutionWorkStage): boolean;
-  finish(binding: Binding, result: ExecutionTurnResult | null): (() => void) | undefined;
-  ended(binding: Binding, result: ExecutionTurnResult | null): void;
+  finish(binding: Binding, result: ExecutionTurnResult | null, diagnostic?: AcpFailure): (() => void) | undefined;
+  ended(binding: Binding, result: ExecutionTurnResult | null, diagnostic?: AcpFailure): void;
 };
 
 
@@ -212,6 +213,10 @@ export class RetainedLarkExecution {
     if (snapshot && snapshot.status.state !== "starting" && snapshot.foregroundLarkToolsActive !== true) {
       this.mcpSessions.delete(binding.turn_id);
     }
+    if (snapshot?.status.state === "failed") {
+      this.finish(binding, null, acpDiagnostic(snapshot.status.diagnostic));
+      return;
+    }
     if (snapshot?.status.state === "finished") {
       this.hooks.acceptSession(binding, snapshot.status.sessionId);
       if (snapshot.status.result.status === "completed" || snapshot.sequence > 0) {
@@ -226,7 +231,7 @@ export class RetainedLarkExecution {
       return;
     }
     if (!snapshot) return;
-    if (snapshot.status.state === "failed" || snapshot.status.state === "acknowledged") { this.finish(binding, null); return; }
+    if (snapshot.status.state === "acknowledged") { this.finish(binding, null); return; }
     if (snapshot.status.state !== "active") return;
     this.hooks.acceptSession(binding, snapshot.status.sessionId);
     if (snapshot.sequence > 0 || snapshot.approvals.length > 0) this.hooks.acceptInput(binding, snapshot.status.sessionId);
@@ -256,7 +261,7 @@ export class RetainedLarkExecution {
     }
   }
 
-  private finish(binding: Binding, result: ExecutionTurnResult | null): void {
+  private finish(binding: Binding, result: ExecutionTurnResult | null, diagnostic?: AcpFailure): void {
     this.active.get(binding.turn_id)?.controller.abort();
     this.active.delete(binding.turn_id);
     this.mcpSessions.delete(binding.turn_id);
@@ -264,10 +269,10 @@ export class RetainedLarkExecution {
     if (result?.status === "completed") result = { ...result, text: result.text.replaceAll(this.contextToken(binding), "[redacted]") };
     const commit = this.db.transaction(() => {
       if (!this.db.prepare(`UPDATE lark_retained_turns SET finalized=1 WHERE turn_id=? AND finalized=0`).run(binding.turn_id).changes) return;
-      return { deliver: this.hooks.finish(binding, result) };
+      return { deliver: this.hooks.finish(binding, result, diagnostic) };
     })();
     if (!commit) return;
-    this.hooks.ended(binding, result);
+    this.hooks.ended(binding, result, diagnostic);
     commit.deliver?.();
   }
 }
