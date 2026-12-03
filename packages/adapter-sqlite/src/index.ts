@@ -263,6 +263,7 @@ export class SqliteAgentStore {
     this.ensureColumn("lark_execution_receipts", "send_stage", "TEXT");
     this.ensureColumn("lark_messages", "codex_dispatch_phase", "TEXT");
     this.ensureColumn("lark_messages", "codex_dispatch_context", "TEXT");
+    this.ensureColumn("lark_messages", "group_model_snapshot", "TEXT");
     this.ensureColumn("lark_messages", "codex_recovery_engine_status", "TEXT");
     this.ensureColumn("lark_messages", "codex_recovery_replays", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("lark_messages", "codex_recovery_readonly", "INTEGER NOT NULL DEFAULT 0");

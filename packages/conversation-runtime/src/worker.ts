@@ -2,7 +2,8 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { defaultLarkAcknowledgeReactionEmoji, isLarkReactionEmojiType, larkReactionEmojiTypes } from "@lark-agent/adapter-lark-cli";
 import { config, db, getAppSettings, larkReactionSender, nowIso, type LarkMessageRow } from "./context.js";
 import { ensureOwnerMentionAssist, observeOwnerAssistContext, ownerMentionAssistSettings, ownerAssistSourceAllowed } from "./ownerMentionAssist.js";
-import { appendOwnerAssistContext, claimLarkCodexReply, decideLarkExecutionApprovalFromCard, scheduleLarkCodexReply, replyToNativeTopicCommand } from "./responder.js";
+import { appendOwnerAssistContext, claimLarkCodexReply, decideLarkExecutionApprovalFromCard, scheduleLarkCodexReply, replyToNativeTopicCommand, stageGroupModelCommandReply } from "./responder.js";
+import { parseGroupModelCommand, applyGroupModelCommand } from "./groupModelCommand.js";
 import { applyLarkRoute } from "./runtimeHooks.js";
 import { backfillLarkContactsFromMessageMentions, upsertLarkContactsFromMentions } from "./contacts.js";
 import { conversationSpontaneousSettings } from "./spontaneous.js";
@@ -286,7 +287,7 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
       .get(messageId, eventId) as { reply_trigger: string; listener_verified: number; codex_dispatch_phase: string | null } | undefined
     : undefined;
   if (existing?.codex_dispatch_phase || existing?.reply_trigger === "topic" || existing?.reply_trigger === "topic_command"
-    || (!fromListener && existing?.listener_verified === 1)) return;
+    || existing?.reply_trigger === "model_command" || (!fromListener && existing?.listener_verified === 1)) return;
   const fromBot = event.sender_type === "bot";
   const botOpenId = fromBot ? resolveCurrentBotOpenId() : undefined;
   const directlyMentioned = fromBot
@@ -302,6 +303,11 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
   const topicCommand = !config.groupPrivacyEnforced && directlyMentioned && !ownerMentioned
     && event.sender_type === "user" && event.chat_type === "group" && event.message_type === "text"
     ? parseNativeTopicCommand(event.content) : null;
+  const mentions = eventMentions(event);
+  const modelCommand = !config.groupPrivacyEnforced && directlyMentioned && !ownerMentioned && mentions.length === 1
+    && event.sender_type === "user" && event.chat_type === "group" && event.message_type === "text"
+    ? parseGroupModelCommand(event.content, mentions[0] as { key?: unknown; name?: unknown }) : null;
+  if (modelCommand && (!fromListener || !chatId || !messageId)) return;
   const topicContinuation = !ownerMentioned && !directlyMentioned && isNativeTopicConversation(topicMessage);
   const spontaneous = !ownerMentioned && !topicContinuation && shouldStartSpontaneousLarkReply(event, directlyMentioned, hasRecentHandledLarkMessage(chatId));
   const replyContext = config.groupPrivacyEnforced && event.chat_type === "group"
@@ -309,8 +315,8 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
     : resolveReplyContext(messageId, stringValue(event.reply_to));
   const routeEvent = { ...event, message_id: messageId, reply_to: replyContext.replyToMessageId,
     privacy_trigger: directlyMentioned || spontaneous || ownerMentioned || topicContinuation };
-  const defaultShouldRespond = !topicCommand && config.runtimeMode === "active" && (directlyMentioned || spontaneous || ownerMentioned || topicContinuation);
-  const replyTrigger = topicCommand ? "topic_command" : ownerMentioned ? "owner_mention" : topicContinuation ? "topic" : spontaneous ? "spontaneous" : event.chat_type === "p2p" ? "p2p" : directlyMentioned ? "mention" : "none";
+  const defaultShouldRespond = !modelCommand && !topicCommand && config.runtimeMode === "active" && (directlyMentioned || spontaneous || ownerMentioned || topicContinuation);
+  const replyTrigger = modelCommand ? "model_command" : topicCommand ? "topic_command" : ownerMentioned ? "owner_mention" : topicContinuation ? "topic" : spontaneous ? "spontaneous" : event.chat_type === "p2p" ? "p2p" : directlyMentioned ? "mention" : "none";
   upsertLarkContactsFromMentions(eventMentions(event));
   let replyStatus = defaultShouldRespond ? "pending" : "skipped";
   let replyError: string | null = null;
@@ -322,6 +328,7 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
 
   const receivedAt = nowIso();
   const messageAt = eventMessageAt(event, receivedAt);
+  let deliverCommand: (() => void) | undefined;
   const { insert, queuedId, externallyRouted, shouldRespond } = db.transaction(() => {
     let routed = externalMessageHandler?.(routeEvent, fromListener) ?? false;
     if (routed) { replyStatus = "skipped"; replyError = null; }
@@ -357,11 +364,17 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
     receivedAt,
     fromListener && event.sender_type === "user" ? 1 : 0
     );
-    if (!routed && (insert.changes > 0 && !config.groupPrivacyEnforced && config.runtimeMode === "active"
+    if (!modelCommand && !routed && (insert.changes > 0 && !config.groupPrivacyEnforced && config.runtimeMode === "active"
       && applyLarkRoute(db, routeEvent, fromListener) || externalMessageFallback?.(routeEvent))) {
       routed = true;
       replyStatus = "skipped";
       if (insert.changes > 0) db.prepare("UPDATE lark_messages SET reply_status='skipped',reply_error=NULL WHERE id=?").run(insert.lastInsertRowid);
+    }
+    if (modelCommand && !routed && insert.changes && config.runtimeMode === "active" && getAppSettings().larkCodexRepliesEnabled) {
+      const source = db.prepare("SELECT * FROM lark_messages WHERE id=?").get(insert.lastInsertRowid) as LarkMessageRow;
+      const authorized = source.listener_verified === 1 && !!source.sender_id && source.sender_id === config.larkExecutionApproverId;
+      deliverCommand = stageGroupModelCommandReply(source, authorized ? applyGroupModelCommand(chatId!, threadId, modelCommand)
+        : "只有机器人配置的审批负责人可以切换本群模型。");
     }
     const shouldRespond = !routed && defaultShouldRespond;
     let queuedId: number | undefined;
@@ -373,6 +386,7 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
     }
     return { insert, queuedId, externallyRouted: routed, shouldRespond };
   })();
+  if (modelCommand) { deliverCommand?.(); return; }
   if (insert.changes === 0) {
     const keyColumn = messageId ? "message_id" : "event_id";
     const keyValue = messageId ?? eventId;

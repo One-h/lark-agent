@@ -8,6 +8,16 @@ External routing applies to human direct messages, group mentions of the agent,
 and enrolled topic follow-ups. Owner assistance, bot mentions, spontaneous
 replies, and the enforced group privacy workflow retain the existing path.
 
+## Switch the group model in chat
+
+The configured execution approver can directly mention the bot with a standalone text command:
+`/model agy gemini-4-hydrogen-medium`, `/model codex default`, or `切到 Hydrogen` (AGY's `gemini-4-hydrogen`).
+`/model <model-id>` uses the current group engine unless the model is the Hydrogen alias.
+Only a verified listener event can change the setting. Commands do not launch a model or expose a management token.
+The receipt confirms the **group setting**, not upstream model availability. Topic overrides still take precedence.
+Already queued or running messages keep their original selection; new messages use the new setting.
+The Forge/API busy check is unchanged.
+
 ## Enable a native ACP engine
 
 By default no external engine is registered. To opt in on a local runtime:

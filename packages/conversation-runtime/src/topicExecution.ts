@@ -67,7 +67,27 @@ function saveRoute(key: string, previous: StoredRoute | null, route: ExecutionEn
   }) : "");
 }
 
-export function updateConversationExecutionSettings(chatId: string, route: ExecutionEngineRoute | null): "ok" | "busy" | "unavailable" | "missing" {
+export function updateConversationExecutionSettings(chatId: string, route: ExecutionEngineRoute | null) {
+  return changeConversationRoute(chatId, route, false);
+}
+
+export function selectGroupModelForNewMessages(chatId: string, route: ExecutionEngineRoute) {
+  return changeConversationRoute(chatId, route, true);
+}
+
+type GroupSnapshot = { route: StoredRoute | null; codexModel: string };
+function pinnedGroupSettings(row?: Pick<LarkMessageRow, "id" | "chat_type">): GroupSnapshot | null {
+  if (!db?.open || row?.chat_type !== "group" || !Number.isSafeInteger(row.id)) return null;
+  // A switch can arrive while an async dispatch still holds an older row object.
+  const value = db.prepare("SELECT group_model_snapshot FROM lark_messages WHERE id=?").pluck().get(row.id);
+  return typeof value === "string" ? JSON.parse(value) as GroupSnapshot : null;
+}
+
+export function codexModelForMessage(row?: LarkMessageRow): string {
+  return pinnedGroupSettings(row)?.codexModel ?? conversationCodexModelSettings(row?.chat_id).effectiveModel;
+}
+
+function changeConversationRoute(chatId: string, route: ExecutionEngineRoute | null, pinActive: boolean): "ok" | "busy" | "unavailable" | "missing" {
   const latest = db.prepare("SELECT MAX(id) AS id FROM lark_messages WHERE chat_id=? AND chat_type IN ('group','p2p') AND direction='inbound'")
     .get(chatId) as { id: number | null };
   if (latest.id === null && !db.prepare("SELECT 1 FROM lark_managed_chats WHERE chat_id=?").get(chatId)) return "missing";
@@ -75,8 +95,13 @@ export function updateConversationExecutionSettings(chatId: string, route: Execu
   const previous = conversationExecutionRoute(chatId);
   if (external && !available(external)) return "unavailable";
   if (external && previous?.engineId === external.engineId && previous.model === external.model) return "ok";
-  if ((previous || external) && db.prepare("SELECT 1 FROM lark_messages WHERE chat_id=? AND codex_status IN ('queued','running') LIMIT 1").get(chatId)) return "busy";
+  if (!pinActive && (previous || external) && db.prepare("SELECT 1 FROM lark_messages WHERE chat_id=? AND codex_status IN ('queued','running') LIMIT 1").get(chatId)) return "busy";
   db.transaction(() => {
+    if (pinActive) {
+      const snapshot: GroupSnapshot = { route: previous, codexModel: conversationCodexModelSettings(chatId).effectiveModel };
+      db.prepare(`UPDATE lark_messages SET group_model_snapshot=? WHERE chat_id=? AND chat_type='group'
+        AND codex_status IN ('queued','running') AND group_model_snapshot IS NULL`).run(JSON.stringify(snapshot), chatId);
+    }
     if (external) {
       // Each engine keeps its own native conversation when switching away and back.
       const bindingId = JSON.stringify(["conversation", chatId, external.engineId, external.model === null]);
@@ -113,7 +138,8 @@ export function externalExecutionForMessage(message: LarkMessageRow): ExternalEx
     const topic = topicExecutionRoute(message.chat_id, message.thread_id);
     if (topic) return topic.engineId === "codex" ? null : topic;
   } else if (message.chat_type !== "p2p" || message.reply_trigger !== "p2p") return null;
-  const route = conversationExecutionRoute(message.chat_id);
+  const pinned = pinnedGroupSettings(message);
+  const route = pinned ? pinned.route : conversationExecutionRoute(message.chat_id);
   return route ? { ...route, conversation: true } : null;
 }
 

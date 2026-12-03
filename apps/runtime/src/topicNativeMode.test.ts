@@ -104,6 +104,96 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 }
 const mention = [{ id: { open_id: "ou_bot" } }];
 
+test("verified group model commands bypass the old engine and preserve in-flight routes", async () => {
+  const { startMigratedMessageListener, stopLarkMessageWorker, getConversationExecutionSettings,
+    externalExecutionForMessage, updateTopicExecutionSettings, getTopicExecutionSettings } = await import("@lark-agent/conversation-runtime");
+  const models: (string | null)[] = [];
+  let release: (() => void) | undefined;
+  const f = fixture([{ descriptor: { id: "agy", label: "Fixture", models: [] }, supportsPolicy: () => true,
+    async open({ model }) {
+      models.push(model);
+      if (model === "broken") throw Error("unavailable fixture model");
+      return { id: "fixture-session", close() {}, async run(text) {
+        if (text.includes("hold fixture")) await new Promise<void>(resolve => { release = resolve; });
+        return { status: "completed", text: "answer from " + model };
+      }, async steer() { assert.fail("a new model must not steer the previous model"); } };
+    } }]);
+  const stream = path.join(f.root, "events.jsonl");
+  const selected = () => getConversationExecutionSettings("oc_fixture").effective;
+  const event = (id: string, content: string, sender = "ou_owner") => ({ event_id: "evt_" + id, message_id: id,
+    chat_id: "oc_fixture", chat_type: "group", message_type: "text", sender_type: "user", sender_id: sender,
+    mentions: [{ ...mention[0], name: "Fixture Bot", key: "@_user_1" }], content });
+  const emit = async (e: ReturnType<typeof event>) => {
+    fs.appendFileSync(stream, JSON.stringify(e) + "\n");
+    await until(() => f.row(e.message_id)?.reply_status === "sent");
+    return f.row(e.message_id);
+  };
+  try {
+    // Only the disposable CLI and fake ps participate in listener lifecycle.
+    fs.writeFileSync(path.join(f.root, "ps"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    fs.writeFileSync(stream, "");
+    fs.writeFileSync(path.join(f.root, "lark-cli"), `#!${process.execPath}
+const fs=require('node:fs');
+if(process.argv.includes('consume')){
+ let cursor=0;setInterval(()=>{const data=fs.readFileSync(${JSON.stringify(stream)},'utf8');process.stdout.write(data.slice(cursor));cursor=data.length;},15);
+}else console.log(JSON.stringify({ok:true,data:{messages:[]},identities:{bot:{openId:'ou_bot'}}}));`);
+    startMigratedMessageListener();
+    await f.message({ thread_id: "omt_independent", content: "fixture anchor" });
+    assert.equal(updateTopicExecutionSettings("oc_fixture", "omt_independent", { engineId: "agy", model: "topic-only" }), "ok");
+    const first = event("om_switch", "@Fixture Bot /model agy broken");
+    await f.message(first);
+    assert.equal(selected().engineId, "codex");
+    assert.match((await emit(first)).reply_delivery_text, /agy \/ broken/);
+    const broken = await f.message({ mentions: mention }); await until(() => broken.row().codex_status === "failed");
+    const denied = await emit(event("om_denied", "@_user_1 切到 Hydrogen", "ou_member"));
+    assert.match(denied.reply_delivery_text, /只有/);
+    assert.equal(selected().model, "broken");
+    await emit(event("om_recover", "@Fixture Bot 切换成 **gemini-4-hydrogen** 模型"));
+    const old = await f.message({ mentions: mention, content: "hold fixture" }); await until(() => !!release);
+    await emit(event("om_change", "@Fixture Bot /model agy gemini-4-hydrogen-medium"));
+    assert.equal(externalExecutionForMessage(old.row())?.model, "gemini-4-hydrogen");
+    fs.appendFileSync(stream, JSON.stringify(first) + "\n");
+    await emit(event("om_help", "@_user_1 /model"));
+    assert.equal(selected().model, "gemini-4-hydrogen-medium");
+    const next = await f.message({ mentions: mention });
+    release!();
+    await until(() => old.row().reply_status === "sent" && next.row().reply_status === "sent");
+    assert.equal(old.row().codex_reply, "answer from gemini-4-hydrogen");
+    assert.equal(next.row().codex_reply, "answer from gemini-4-hydrogen-medium");
+    assert.deepEqual(models, ["broken", "gemini-4-hydrogen", "gemini-4-hydrogen-medium"]);
+    assert.equal(getConversationExecutionSettings("oc_unrelated").effective.engineId, "codex");
+    assert.deepEqual(getTopicExecutionSettings("oc_fixture", "omt_independent").effective, { engineId: "agy", model: "topic-only" });
+  } finally { release?.(); stopLarkMessageWorker(); await f.close(); }
+});
+
+test("queued Codex messages keep their first selection across group switches and restart", async () => {
+  const { selectGroupModelForNewMessages, scheduleLarkCodexReply } =
+    await import("@lark-agent/conversation-runtime");
+  const f = fixture();
+  try {
+    const chat = "oc_fixture";
+    const old = await f.message();
+    assert.equal(selectGroupModelForNewMessages(chat, { engineId: "codex", model: "old" }), "ok");
+    // Admit the fixture without starting its dispatch until after the switch.
+    f.runtime().store.db.prepare("UPDATE lark_messages SET mentioned=1,reply_trigger='mention' WHERE id=?").run(old.row().id);
+    assert(claimLarkCodexReply(old.row().id));
+    assert.equal(selectGroupModelForNewMessages(chat, { engineId: "codex", model: "intermediate" }), "ok");
+    assert.equal(selectGroupModelForNewMessages(chat, { engineId: "codex", model: "new" }), "ok");
+    await f.restart();
+    scheduleLarkCodexReply(old.row().id);
+    await old.started();
+    assert.equal(f.calls().filter(c => c.method === "turn/start").at(-1).params.model, "old");
+    const next = await f.message({ mentions: mention });
+    await f.complete(old.id);
+    scheduleLarkCodexReply(next.row().id);
+    await next.started();
+    assert.equal(f.calls().filter(c => c.method === "turn/start").at(-1).params.model, "new");
+    assert(!f.calls().some(c => c.method === "turn/steer"));
+    await f.complete(next.id);
+
+  } finally { await f.close(); }
+});
+
 test("ACP admission records the failed boundary without disclosing input or resubmitting a lost receipt", async t => {
   const dir = fs.mkdtempSync("/tmp/lark-admission-"), socketPath = path.join(dir, "host.sock");
   const engine: ExecutionEngine = { descriptor: { id: "fixture", label: "Fixture", models: [] },

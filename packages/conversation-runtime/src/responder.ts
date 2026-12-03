@@ -40,11 +40,11 @@ import { applyPlanAuthorization, approvalPlanSummary, approvalPlanToolName, clea
 import { larkPromptTime, shortLarkTime } from "./promptTime.js";
 import { isNativeTopicConversation } from "./topicNativeMode.js";
 import { engineImageBytes, larkExecutionPolicy, type EngineImage, type ExecutionEngineEvent, type ExecutionEngineSession, type ExecutionNativeApproval, type ExecutionTurnResult, type ExecutionWorkStage } from "./executionEngines.js";
-import { externalExecutionForMessage, loadTopicExecutionSession, recordTopicExecution, resolveTopicExecutionEngine, saveTopicExecutionSession, topicEngineSessionKey, type ExternalExecutionRoute } from "./topicExecution.js";
+import { codexModelForMessage, externalExecutionForMessage, loadTopicExecutionSession, recordTopicExecution, resolveTopicExecutionEngine, saveTopicExecutionSession, topicEngineSessionKey, type ExternalExecutionRoute } from "./topicExecution.js";
 import { isLarkModelCapacityError, larkCapacityRetryDelayMs } from "./capacityRecovery.js";
 import { isNativeThreadArchived, isNativeThreadLoaded, isNativeThreadMissingError, nativeThreadArchiveSafety, nativeThreadNeedsUnarchive } from "./nativeThreadState.js";
 import { captureLarkExecutionConfig, recordLarkExecutionConfig, type LarkExecutionConfig } from "./executionConfig.js";
-import { conversationCodexModelSettings, larkWorkerOwnsReply } from "./context.js";
+import { larkWorkerOwnsReply } from "./context.js";
 import { readNativeTurnState } from "./nativeTurnState.js";
 import { queueLarkCompletionReactions, retryPendingLarkCompletionReactions } from "./completionReactions.js";
 import { quarantineLarkExecution, readCompleteTurnItems, reconcileInterruptedNativeTurns, reconcileLarkCrash, uncertainDelivery } from "./crashRecovery.js";
@@ -858,7 +858,7 @@ export function buildLarkCodexThreadParams(trustedSender: boolean, lifecycle: "n
   };
 }
 
-export function buildLarkCodexTurnParams(prepared: Pick<PreparedLarkCodexMessage, "input" | "messageId" | "trustedSender"> & Partial<Pick<PreparedLarkCodexMessage,"row">>, threadId: string, model = conversationCodexModelSettings(prepared.row?.chat_id).effectiveModel): Record<string, unknown> {
+export function buildLarkCodexTurnParams(prepared: Pick<PreparedLarkCodexMessage, "input" | "messageId" | "trustedSender"> & Partial<Pick<PreparedLarkCodexMessage,"row">>, threadId: string, model = codexModelForMessage(prepared.row)): Record<string, unknown> {
   const ownerAssist = prepared.row?.reply_trigger === "owner_mention";
   const { cwd, approvalPolicy } = larkExecutionPolicy(config.workspaceRoot, prepared.trustedSender && !ownerAssist);
   return {
@@ -1179,6 +1179,12 @@ export function retryPendingLarkTextReplies(limit = 10): number {
   `).all(nowIso(), limit) as Array<{ id: number }>;
   for (const row of rows) deliverQueuedLarkTextReply(row.id);
   return rows.length + retryLarkMediaFailureNotices(limit);
+}
+
+export function stageGroupModelCommandReply(source: LarkMessageRow, text: string): () => void {
+  if (source.reply_trigger !== "model_command" || !source.message_id) throw new Error("Expected model command");
+  queueLarkTextReply(source, text, larkReplyIdempotencyKey("modelcommand", source.message_id), undefined, true);
+  return () => deliverStagedLarkReply(source.id, []);
 }
 
 export function publishApprovedOwnerAssistDraft(source: LarkMessageRow, text: string, key: string): void {
@@ -1915,7 +1921,7 @@ function canDispatchLarkReply(larkMessageId: number): LarkMessageRow | undefined
     return;
   }
   const target = db.prepare("SELECT * FROM lark_messages WHERE id=?").get(larkMessageId) as LarkMessageRow | undefined;
-  if (!target?.message_id || target.direction !== "inbound") return;
+  if (!target?.message_id || target.direction !== "inbound" || target.reply_trigger === "model_command") return;
   if (target?.chat_type === "group" && target.sender_type === "bot"
     && !(target.reply_trigger === "mention" && target.mentioned === 1)
     && (target.reply_trigger !== "owner_mention" || !ownerAssistSourceAllowed(target.sender_type, target.sender_id))) return;
@@ -2013,7 +2019,7 @@ function writeSessionArtifact(
     promptMode: prepared.promptMode,
     stableInstructions: prepared.promptInstructions ? (prepared.promptInstructions.included ? "included" : "reused") : "pending",
     stableInstructionFingerprint: prepared.promptInstructions?.fingerprint ?? null,
-    configuredModel: prepared.executionConfig?.model ?? conversationCodexModelSettings(prepared.row.chat_id).effectiveModel,
+    configuredModel: prepared.executionConfig?.model ?? codexModelForMessage(prepared.row),
     appliedModel: prepared.executionConfig?.model ?? null,
     reasoningEffort: prepared.executionConfig?.reasoningEffort ?? null,
     modelPolicy: prepared.executionConfig ? "accepted-turn-parameters" : "pending-thread-resolution"
@@ -4381,7 +4387,7 @@ async function startPreparedTurn(prepared: PreparedLarkCodexMessage): Promise<vo
   prepared.conversationStyle = captureConversationStyle(prepared.row.chat_id);
   prepared.promptMode = null;
   const previousSession = larkCodexSessionForMessage(prepared.row, prepared.trustedSender);
-  const model = conversationCodexModelSettings(prepared.row.chat_id).effectiveModel;
+  const model = codexModelForMessage(prepared.row);
   const resumeParams = buildLarkCodexThreadParams(prepared.trustedSender && prepared.row.reply_trigger !== "owner_mention", "resume", model);
   let createdThread = false;
   // A legacy binding has no reliable evidence of which model created its thread.
@@ -4669,6 +4675,7 @@ function skipDisabledTopicContinuation(message: LarkMessageRow): boolean {
 }
 
 type ExternalTopicTurn = {
+  model: string | null;
   source: LarkMessageRow;
   id: string;
   session: ExecutionEngineSession;
@@ -5169,7 +5176,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
   }
   trace.stage = "steer";
   const active = externalTopicTurns.get(key);
-  if (active?.accepting && !active.controller.signal.aborted && active.session.steer) {
+  if (active?.accepting && active.model === route.model && !active.controller.signal.aborted && active.session.steer) {
     const running = active;
     const nextToken = running.mcp ? crypto.randomBytes(24).toString("base64url") : undefined;
     const input = nextToken ? `${text}\n\n${externalLarkMcpInstructions(message, nextToken, trusted)}` : text;
@@ -5249,7 +5256,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     throw error;
   } finally { externalTopicStarts.delete(controller); }
   const run: ExternalTopicTurn = { source: message, id: progressId, session, controller, members: new Map([[message.id, message]]), steering: new Set(),
-    accepting: true, nativeApproval: Boolean(authorizeNative), ...(mcpToken ? { mcp: { token: mcpToken, source: message, trusted } } : {}), done: Promise.resolve() };
+    accepting: true, model: route.model, nativeApproval: Boolean(authorizeNative), ...(mcpToken ? { mcp: { token: mcpToken, source: message, trusted } } : {}), done: Promise.resolve() };
   externalTopicTurns.set(key, run);
   const showProgress = (eventId: string, text: string) => {
     if (run.accepting && !controller.signal.aborted)
@@ -5359,6 +5366,10 @@ async function routeLarkCodexReply(larkMessageId: number): Promise<void> {
     }
     const sessionKey = preparedSessionKey(message, trustedSender);
     let activeRun = activeLarkCodexRuns.get(sessionKey);
+    if (activeRun && codexModelForMessage(message) !== codexModelForMessage(latestRunMember(activeRun).row)) {
+      db.prepare("UPDATE lark_messages SET codex_dispatch_phase='queued' WHERE id=?").run(message.id);
+      return;
+    }
     if (larkCodexSocket && db.prepare(`SELECT 1 FROM lark_native_socket_turns r JOIN lark_messages m ON m.id=r.message_id
       WHERE m.chat_id IS ? AND m.thread_id IS ? AND m.codex_status='running' LIMIT 1`).get(message.chat_id, message.thread_id)) {
       // Only follow-ups from the same requester can steer an attached, tracked turn.
