@@ -572,7 +572,10 @@ createInterface({input:process.stdin}).on('line',line=>{
   respond(rpc,{...(method==='session/new'?{sessionId:id}:{}),configOptions:config('default')});
  }else if(method==='session/set_config_option'){
   if(params.sessionId!==id||params.configId!==selector.id)throw Error('Wrong model selector');
-  respond(rpc,{configOptions:config(params.value==="unconfirmed-model"?"default":params.value)});
+  if(params.value.startsWith('fixture-hydrogen-')){
+    respond(rpc,{configOptions:[...config('fixture-hydrogen'),{id:'thought_level',name:'Thinking',type:'select',
+      currentValue:'medium',options:[{value:'medium',name:'Medium'}]}]});
+  }else respond(rpc,{configOptions:config(params.value==="unconfirmed-model"?"default":params.value)});
  }else if(method==='session/prompt'){
   const text=params.prompt[0].text;
   if(params.sessionId!==id)throw Error('Prompt addressed to wrong session');
@@ -693,6 +696,15 @@ createInterface({input:process.stdin}).on('line',line=>{
         const quoted = await f.message({ content: "quoted fixture" });
         await until(() => quoted.row().reply_status === "sent");
         assert.equal(quoted.row().codex_status, "answered");
+        for (const [level, expected] of [["medium", "answered"], ["high", "failed"]]) {
+          assert.equal((await f.runtime().app.inject({ method: "PUT", url: topic, headers,
+            payload: { override: { engineId: id, model: "fixture-hydrogen-" + level } } })).statusCode, 200);
+          const count: number = methods(id).filter(row => row.method === "session/prompt").length;
+          const compound = await f.message({ content: "short fixture" });
+          await until(() => compound.row().reply_status === "sent");
+          assert.equal(compound.row().codex_status, expected);
+          assert.equal(methods(id).filter(row => row.method === "session/prompt").length, count + Number(expected === "answered"));
+        }
         const before = methods(id).filter(row => row.method === "session/prompt").length;
         assert.equal((await f.runtime().app.inject({ method: "PUT", url: topic, headers,
           payload: { override: { engineId: id, model: "unconfirmed-model" } } })).statusCode, 200);

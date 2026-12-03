@@ -21,6 +21,15 @@ function unsafeMode(options: ConfigOptions | null | undefined) {
   const modes = selectors(options, "mode");
   return modes.length > 1 || modes.some(mode => mode.type !== "select" || mode.currentValue !== "default");
 }
+function confirmedModel(engine: NativeAcpEngineId, requested: string, actual: string, options: ConfigOptions): boolean {
+  if (actual === requested) return true;
+  if (engine !== "agy" || !actual) return false;
+  // AGY normalizes a compound selection into two independent config values.
+  const levels = options.filter(option => option.id === "thought_level");
+  const level = levels[0];
+  return levels.length === 1 && level?.type === "select" && !!level.currentValue
+    && requested === actual + "-" + level.currentValue;
+}
 const profiles = {
   claude: { label: "Claude Code", args: [], env: ["CLAUDE_CONFIG_DIR"] },
   dsh: { label: "DeepSeek Harness", args: ["--profile", "acp"], env: ["DSH_HOME"] },
@@ -248,7 +257,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
           const confirmed = selectors(result.configOptions, "model");
           const selected = confirmed[0];
           if (confirmed.length !== 1 || selected?.id !== option.id || result.configOptions.filter(item => item.id === option.id).length !== 1
-            || selected.type !== "select" || selected.currentValue !== model)
+            || selected.type !== "select" || !confirmedModel(engineId, model, selected.currentValue, result.configOptions))
             throw new AcpExecutionError({ stage, code: "model" });
         }
         const steering = !restricted && engineId === "claude" && supportsOwnedClaudeSteering(hello.agentInfo?.version)
