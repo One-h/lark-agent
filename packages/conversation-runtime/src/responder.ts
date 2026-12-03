@@ -20,6 +20,7 @@ import { AcpDispatchDiagnostic, DispatchRefusal } from "./acpDispatchDiagnostic.
 import { AcpExecutionError, formatAcpFailure, type AcpFailure } from "./acpFailure.js";
 import type { RetainedHostConfig } from "./retainedExecutionClient.js";
 import { larkMcpToolsInstruction } from "./retainedForegroundMcp.js";
+import { conversationExecutionToolName, conversationExecutionInputSchema, conversationExecutionDescription } from "./conversationExecutionMcp.js";
 export { larkTaskDispatchGuidance, retainedForegroundMcpBearer, retainedForegroundMcpPrompt } from "./retainedForegroundMcp.js";
 import { loadApprovalTaskContext, formatApprovalTaskContext } from "./approvalTaskContext.js";
 import { postHostJson } from "./hostHttp.js";
@@ -140,7 +141,7 @@ export const approvalStatusToolName = "lark_approval_status";
 
 function larkMcpHostCapabilities(): Map<string, LarkHostCapability> {
   const capabilities = new Map<string, LarkHostCapability>();
-  const duplicates = new Set<string>([approvalPlanToolName, approvalStatusToolName]);
+  const duplicates = new Set<string>([approvalPlanToolName, approvalStatusToolName, conversationExecutionToolName]);
   for (const capability of registeredLarkHostCapabilities()) {
     const name = larkHostDynamicToolName(capability.id);
     if (capabilities.has(name)) duplicates.add(name);
@@ -157,6 +158,8 @@ export function listLarkMcpTools(includeHostCapabilities: boolean) {
     { name: approvalStatusToolName, description: "读取当前飞书回合的实际审批结果，区分超时、人工拒绝、策略拦截和失效；不授予权限。",
       inputSchema: inputSchema({ type: "object", properties: {}, additionalProperties: false }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } },
+    { name: conversationExecutionToolName, description: conversationExecutionDescription,
+      inputSchema: inputSchema(conversationExecutionInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
     ...(includeHostCapabilities ? [...larkMcpHostCapabilities()].map(([name, capability]) => ({
       name, title: capability.title, description: capability.description, inputSchema: inputSchema(capability.inputSchema),
       annotations: { readOnlyHint: capability.risk === "read", destructiveHint: capability.risk === "external-write", openWorldHint: true }
@@ -3819,7 +3822,7 @@ function handleLarkMcpConfirmation(request: CodexAppServerRequest): boolean {
   const meta = params._meta;
   const tool = meta?.tool_params as { context_token?: unknown; input?: unknown } | null | undefined;
   if (params.mode !== "form" || meta?.codex_approval_kind !== "mcp_tool_call" || typeof meta.tool_name !== "string"
-    || !(larkMcpHostCapabilityId(meta.tool_name) || meta.tool_name === "lark_task_orchestration") || !tool || typeof tool !== "object" || Array.isArray(tool)
+    || !(larkMcpHostCapabilityId(meta.tool_name) || meta.tool_name === "lark_task_orchestration" || meta.tool_name === conversationExecutionToolName) || !tool || typeof tool !== "object" || Array.isArray(tool)
     || Object.keys(tool).some(key => !["context_token", "input"].includes(key)) || !("input" in tool)
     || typeof tool.context_token !== "string" || !config.larkAgentRuntimeUrl || !config.larkAgentMcpToken
     || typeof params.threadId !== "string" || typeof params.turnId !== "string") {

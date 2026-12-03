@@ -65,6 +65,12 @@ async function handle({id, method, params}) {
     const call = (input, context_token = context) => tools.callTool({ name:"lark_task_orchestration", arguments:{context_token, input} });
     assert.equal((await call({action:"list"}, "X".repeat(32))).isError, true);
     assert.deepEqual(JSON.parse((await call({action:"list"})).content[0].text), []);
+    const configCall = input => tools.callTool({name:"lark_conversation_execution", arguments:{context_token:context, input}});
+    assert((await tools.listTools()).tools.some(tool => tool.name === "lark_conversation_execution"));
+    assert.equal((await configCall({action:"set",chatId:"oc_other",engineId:"codex"})).isError,true);
+    const switched = await configCall({action:"set",engineId:"codex",model:"next-model"});
+    assert.notEqual(switched.isError,true,JSON.stringify(switched.content));
+    assert.deepEqual(JSON.parse(switched.content[0].text).effective,{engineId:"codex",model:"next-model"});
     fs.writeFileSync(${JSON.stringify(marker("ready"))}, "ready");
     await wait(${JSON.stringify(marker("continue"))});
     const result = await call({action:"dispatch", goal:"Research the isolated fixture", worker:{engine:"dsh"}});
@@ -88,7 +94,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
 
   const engine = createNativeAcpExecutionEngine("dsh", { launcher, models: [] });
   const setup = (port?: number) => createRuntime({ databasePath: path.join(root, "runtime.sqlite"), mode: "active", workspaceRoot: root,
-    trustedSenderIds: ["ou_fixture"], runtimeToken: "fixture-runtime-token", executionEngines: [engine], retainedEngineHost, port,
+    approverId: "ou_fixture", trustedSenderIds: ["ou_fixture"], runtimeToken: "fixture-runtime-token", executionEngines: [engine], retainedEngineHost, port,
     taskOrchestrationEnabled: true, taskOrchestrationChatIds: ["oc_fixture"],
     taskEngineHost: { supports: id => id === "dsh", async call<T>(request: Record<string, unknown>) {
       if (request.method === "status") return { generation: "fixture-only", workspace: root,
@@ -110,7 +116,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
     host = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("./engineHost.ts", import.meta.url))], {
       env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, PORT: String(port), LARK_AGENT_RUNTIME_URL: runtimeUrl,
         LARK_AGENT_ENGINE_HOST_SOCKET: socketPath, LARK_AGENT_ENGINE_HOST_TOKEN: token, LARK_AGENT_WORKSPACE_ROOT: root,
-        LARK_AGENT_DSH_ACP_NATIVE_LAUNCHER: launcher, LARK_AGENT_TASK_ORCHESTRATION: "1" }, stdio: "ignore"
+        LARK_AGENT_DSH_ACP_NATIVE_LAUNCHER: launcher }, stdio: "ignore"
     });
     await until(() => { assert.equal(host?.exitCode, null); return fs.existsSync(socketPath); }, "host startup");
     const hostStatus = await client.call<{ generation: string }>({ method: "status" });

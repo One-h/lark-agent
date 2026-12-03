@@ -18,7 +18,7 @@ export function retainedForegroundMcpContextToken(controlKey: string, generation
 
 export function larkMcpToolsInstruction(token?: string, trusted = false): string {
   if (!token) return "";
-  const outcome = trusted ? "" : "工具仅返回 declined 或「用户拒绝」而没有明确来源时，用 lark_approval_status（input={}）核实结果。超时没有人工决定；可交付已完成的部分。仅在确认人工拒绝时称为人工拒绝。";
+  const outcome = trusted ? "用户要求调整会话引擎或模型时，用 lark_conversation_execution 查询和设置，以工具读回的配置为准。" : "工具仅返回 declined 或「用户拒绝」而没有明确来源时，用 lark_approval_status（input={}）核实结果。超时没有人工决定；可交付已完成的部分。仅在确认人工拒绝时称为人工拒绝。";
   return `发布、PR 评审、Issue 分析、待办、飞书消息等能力通过 lark_tools MCP 直接调用。工具参数使用本轮 context_token=${token}，业务参数放在 input 内；令牌不可对外展示，不使用历史令牌。任务计划只用于安排工作，不是工具调用的前置步骤。按实际工具结果继续，不把未执行说成已完成。${outcome}\n若有 lark_task_orchestration：${larkTaskDispatchGuidance}`;
 }
 

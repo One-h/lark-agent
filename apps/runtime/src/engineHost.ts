@@ -51,7 +51,7 @@ function foregroundRuntimeUrl(value: string | undefined): string | undefined {
   throw new Error("Retained foreground tools require a loopback runtime URL");
 }
 
-const runtimeUrl = tasksEnabled ? foregroundRuntimeUrl(process.env.LARK_AGENT_RUNTIME_URL) : undefined;
+const runtimeUrl = foregroundRuntimeUrl(process.env.LARK_AGENT_RUNTIME_URL);
 const foregroundMcpServer = runtimeUrl ? {
   name: "lark_tools", command: process.execPath,
   args: [fileURLToPath(new URL("../../../node_modules/tsx/dist/cli.mjs", import.meta.url)),

@@ -95,7 +95,7 @@ test("the original Codex MCP client discovers the new catalog after a Lark resta
   const setup = (enabled: boolean, port?: number) => createRuntime({
     databasePath: path.join(root, "test.sqlite"), workspaceRoot: root, mode: "active", codexSocket, port,
     hostBaseUrl: `http://127.0.0.1:${address.port}`, hostToken: "fixture-host-token",
-    trustedSenderIds: ["ou_fixture"], runtimeToken, taskOrchestrationEnabled: enabled,
+    trustedSenderIds: ["ou_fixture"], approverId: "ou_fixture", runtimeToken, taskOrchestrationEnabled: enabled,
     taskOrchestrationChatIds: ["oc_fixture"],
     taskEngineHost: { supports: engine => engine === "dsh", async call<T>(request: Record<string, unknown>) {
       switch (request.method) {
@@ -138,6 +138,7 @@ test("the original Codex MCP client discovers the new catalog after a Lark resta
         (id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,mentioned,reply_trigger,reply_status,codex_status,content,raw_json,received_at,created_at)
         VALUES(?,?,?,'p2p','ou_fixture','user','text',1,'p2p','pending','skipped','fixture question','{}',?,?)`)
         .run(id, "om_fixture_" + id, chatId, now, now);
+      runtime.store.db.prepare("UPDATE lark_messages SET listener_verified=1 WHERE id=?").run(id);
       assert(enqueueLarkCodexReply(id));
       const token = await until(() => tokens[turnIndex]);
       await until(() => runtime.store.db.prepare("SELECT 1 FROM lark_native_socket_turns WHERE message_id=?").get(id));
@@ -160,6 +161,11 @@ test("the original Codex MCP client discovers the new catalog after a Lark resta
     assert((await mcp.listTools()).tools.some(t => t.name === "lark_task_orchestration"));
     const newToken = await request(101, "oc_unlisted");
     assert.notEqual(newToken, oldToken);
+    const setRoute = { action: "set", engineId: "codex", model: "socket-next" };
+    assert.equal((await call("lark_conversation_execution", oldToken, setRoute)).isError, true);
+    const selection = await call("lark_conversation_execution", newToken, setRoute);
+    assert.notEqual(selection.isError, true, JSON.stringify(selection.content));
+    assert.match(JSON.stringify(selection.content), /socket-next/);
     const switchGlobal = async (enabled: boolean) => {
       const response = await runtime.app.inject({ method: "PATCH", url: "/v1/settings",
         headers: { authorization: "Bearer " + runtimeToken }, payload: { taskOrchestrationGlobalEnabled: enabled } });

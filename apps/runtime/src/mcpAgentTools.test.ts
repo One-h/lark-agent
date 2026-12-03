@@ -100,7 +100,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await app.app.inject({ method: "POST", url: "/v1/capabilities/register", headers: auth,
       payload: { capabilities: catalog } })).statusCode, 200);
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ["lark_approval_status", "lark__message__send", "lark__chat__create", "lark__chat__list_managed", "lark__group__ask", "lark__group__ask_reply",
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ["lark_approval_status", "lark_conversation_execution", "lark__message__send", "lark__chat__create", "lark__chat__list_managed", "lark__group__ask", "lark__group__ask_reply",
       ...capableIds.map(id => id.replaceAll(".", "__"))].sort());
     const inspectTool = tools.find(t => t.name === "forge__deploy__inspect");
     assert.deepEqual(inspectTool?.inputSchema.properties?.input, catalog[0].inputSchema);
@@ -193,6 +193,8 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     await waitFor(() => ownerRow().codex_turn_id === "fixture-owner-turn");
     const ownerToken = fs.readFileSync(path.join(ownerRow().codex_task_dir, "prompt.md"), "utf8").match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
     assert(ownerToken);
+    const configure = (input: Record<string, unknown>, token = ownerToken) => call("lark_conversation_execution", input, token);
+    assert.equal((await configure({ action: "get" })).isError, true, "listener identity is required");
     assert.equal((await call("lark__chat__create", groupInput, ownerToken)).isError, true, "an unverified local event is not a Feishu owner message");
     app.store.db.prepare("UPDATE lark_messages SET listener_verified=1 WHERE id=?").run(ownerId);
     await app.app.inject({ method: "POST", url: "/v1/messages", payload: {
@@ -212,6 +214,24 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.match(JSON.stringify((await call("lark__chat__list_managed", {}, ownerToken)).content), /oc_newgroup/);
     assert.notEqual((await call("lark__chat__create", groupInput, ownerToken)).isError, true);
     assert.equal(groupCreates, 1);
+    const setTarget = { action: "set", chatId: "oc_newgroup", engineId: "codex", model: "fixture-next" };
+    await confirm("confirm-route", { turnId: "fixture-owner-turn", _meta: { codex_approval_kind: "mcp_tool_call",
+      tool_name: "lark_conversation_execution", tool_params: { context_token: ownerToken, input: setTarget } } });
+    assert.deepEqual((await waitFor(() => confirmations().find(r => r.id === "confirm-route"))).result, { action: "accept", content: {} });
+    assert(!JSON.stringify((await configure({ action: "get", chatId: "oc_newgroup" })).content).includes("fixture-next"));
+    const result = await configure(setTarget);
+    assert.notEqual(result.isError, true, JSON.stringify(result.content));
+    assert.match(JSON.stringify(result.content), /fixture-next/);
+    assert.match(JSON.stringify((await configure({ action: "get", chatId: "oc_newgroup" })).content), /fixture-next/);
+    assert.equal((await configure({ action: "set", chatId: "oc_missing", model: "other" })).isError, true);
+    assert.equal((await configure({ action: "set", engineId: "unknown" })).isError, true);
+    assert.equal((await configure({ action: "reset", senderId: "ou_owner" })).isError, true);
+    const reset = await configure({ action: "reset", chatId: "oc_newgroup" });
+    assert.notEqual(reset.isError, true);
+    assert(!JSON.stringify(reset.content).includes("fixture-next"));
+    const sameChat = await configure({ action: "set", model: "p2p-next" });
+    assert.notEqual(sameChat.isError, true);
+    assert.match(String(app.store.db.prepare("SELECT group_model_snapshot FROM lark_messages WHERE id=?").pluck().get(ownerId)), /codexModel/);
     const message = { recipient: "Example", text: "hello" };
     await confirm("confirm-owner", { turnId: "fixture-owner-turn",
       _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "lark__message__send", tool_params: { context_token: ownerToken, input: message } } });
@@ -247,6 +267,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal(revoked.isError, true);
     assert.match(JSON.stringify(revoked.content), /Capability trust scope|Capability identity/);
     assert.equal(sends, 0);
+    assert.equal((await configure({ action: "reset" })).isError, true);
     await codexAppServer.request("fixture/finish", {});
     await waitFor(() => ownerRow().codex_status === "answered");
     assert.equal((await call("lark__chat__list_managed", {}, ownerToken)).isError, true);

@@ -8,15 +8,26 @@ External routing applies to human direct messages, group mentions of the agent,
 and enrolled topic follow-ups. Owner assistance, bot mentions, spontaneous
 replies, and the enforced group privacy workflow retain the existing path.
 
-## Switch the group model in chat
+## Configure conversations through MCP
 
-The configured execution approver can directly mention the bot with a standalone text command:
-`/model agy gemini-4-hydrogen-medium`, `/model codex default`, or `切到 Hydrogen` (AGY's `gemini-4-hydrogen`).
-`/model <model-id>` uses the current group engine unless the model is the Hydrogen alias.
-Only a verified listener event can change the setting. Commands do not launch a model or expose a management token.
-The receipt confirms the **group setting**, not upstream model availability. Topic overrides still take precedence.
-Already queued or running messages keep their original selection; new messages use the new setting.
-The Forge/API busy check is unchanged.
+Natural-language requests are interpreted by the foreground agent. The shared
+`lark_tools` MCP tool `lark_conversation_execution` takes the usual turn-bound
+`context_token` and an `input` object. It does not require the management token.
+Examples of `input`:
+
+- `{"action":"get"}`: read the current chat route and registered engines with their model suggestions.
+- `{"action":"set","engineId":"agy","model":"gemini-4-hydrogen-medium"}`: set the engine and model for new messages.
+- `{"action":"set","model":null}`: use the selected engine's default model.
+- `{"action":"reset","chatId":"oc_example"}`: clear the specified chat override.
+
+Only the configured owner in a trusted, listener-verified live foreground turn can use this tool.
+In a group, it is scoped to that group; from the owner's private chat, an explicit `chatId` can target another known group or DM.
+The receipt is a readback of configuration, not confirmation of upstream model availability.
+Model suggestions are not an allowlist. Topic overrides remain independent. Queued and running messages
+keep their original selection. Forge/API busy checks remain unchanged.
+
+If the current engine cannot even start, the owner can still directly mention the bot in a group
+with the explicit recovery command `/model <engine> <model-id|default>`. Ordinary text is not parsed as a switch command.
 
 ## Enable a native ACP engine
 

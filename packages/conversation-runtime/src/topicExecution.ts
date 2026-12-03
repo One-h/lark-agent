@@ -71,13 +71,16 @@ export function updateConversationExecutionSettings(chatId: string, route: Execu
   return changeConversationRoute(chatId, route, false);
 }
 
-export function selectGroupModelForNewMessages(chatId: string, route: ExecutionEngineRoute) {
+export function selectConversationRouteForNewMessages(chatId: string, route: ExecutionEngineRoute | null) {
   return changeConversationRoute(chatId, route, true);
 }
 
+/** @deprecated Use selectConversationRouteForNewMessages for groups and private chats. */
+export const selectGroupModelForNewMessages = selectConversationRouteForNewMessages;
+
 type GroupSnapshot = { route: StoredRoute | null; codexModel: string };
 function pinnedGroupSettings(row?: Pick<LarkMessageRow, "id" | "chat_type">): GroupSnapshot | null {
-  if (!db?.open || row?.chat_type !== "group" || !Number.isSafeInteger(row.id)) return null;
+  if (!db?.open || !row || !["group", "p2p"].includes(row.chat_type ?? "") || !Number.isSafeInteger(row.id)) return null;
   // A switch can arrive while an async dispatch still holds an older row object.
   const value = db.prepare("SELECT group_model_snapshot FROM lark_messages WHERE id=?").pluck().get(row.id);
   return typeof value === "string" ? JSON.parse(value) as GroupSnapshot : null;
@@ -95,11 +98,12 @@ function changeConversationRoute(chatId: string, route: ExecutionEngineRoute | n
   const previous = conversationExecutionRoute(chatId);
   if (external && !available(external)) return "unavailable";
   if (external && previous?.engineId === external.engineId && previous.model === external.model) return "ok";
+  if (!previous && !external && conversationCodexModelSettings(chatId).override === (route?.model ?? null)) return "ok";
   if (!pinActive && (previous || external) && db.prepare("SELECT 1 FROM lark_messages WHERE chat_id=? AND codex_status IN ('queued','running') LIMIT 1").get(chatId)) return "busy";
   db.transaction(() => {
     if (pinActive) {
       const snapshot: GroupSnapshot = { route: previous, codexModel: conversationCodexModelSettings(chatId).effectiveModel };
-      db.prepare(`UPDATE lark_messages SET group_model_snapshot=? WHERE chat_id=? AND chat_type='group'
+      db.prepare(`UPDATE lark_messages SET group_model_snapshot=? WHERE chat_id=? AND chat_type IN ('group','p2p')
         AND codex_status IN ('queued','running') AND group_model_snapshot IS NULL`).run(JSON.stringify(snapshot), chatId);
     }
     if (external) {

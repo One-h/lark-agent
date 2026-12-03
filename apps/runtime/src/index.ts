@@ -27,6 +27,7 @@ import { createManagedLarkChat, type ManagedChatCreator } from "@lark-agent/adap
 import { registerPersonaRoutes } from "./personaRoutes.js";
 import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
 import { registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
+import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
 import { configuredNativeAcpEngines, configureTopicExecutionEngines, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine } from "@lark-agent/conversation-runtime";
 import { registerApprovalHistoryRoutes } from "./approvalHistory.js";
 import { mountStickerLibraryPlugin } from "./plugins/stickerLibraryPlugin.js";
@@ -1291,7 +1292,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       return reply.code(400).send({ error: "invalid MCP tool request" });
     }
     const token = payload.contextToken;
-    if (retained && (prepare || !["lark_task_orchestration", approvalStatusToolName].includes(payload.tool))) {
+    if (retained && (prepare || !["lark_task_orchestration", approvalStatusToolName, conversationExecutionToolName].includes(payload.tool))) {
       return reply.code(403).send({ error: "Tool is not available for this retained MCP connection" });
     }
     const readCurrentContext = () => viaCodexSocket ? getCodexSocketMcpToolContext(token) : getLarkMcpToolContext(token);
@@ -1304,6 +1305,28 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (!context.native || typeof payload.threadId !== "string" || payload.threadId !== row.codex_session_id || payload.turnId !== context.turnId) {
         return reply.code(409).send({ error: "MCP 确认与当前原生回合不匹配。" });
       }
+    }
+    if (payload.tool === conversationExecutionToolName) {
+      const parsed = conversationExecutionCommand.safeParse(payload.input);
+      if (!parsed.success) return reply.code(400).send({ error: "无效的会话配置参数。" });
+      const input = parsed.data, target = input.chatId ?? context.chatId;
+      const allowed = () => {
+        const live = readCurrentContext();
+        if (config.mode !== "active" || runtimeClosing.signal.aborted || !approverId || context.senderId !== approverId
+          || live?.larkMessageId !== context.larkMessageId || live.turnId !== context.turnId || live.chatId !== context.chatId
+          || live.senderId !== approverId || live.trustScope !== "trusted" || !isTrustedLarkSender(approverId)) return false;
+        return Boolean(store.db.prepare(`SELECT 1 FROM lark_messages WHERE id=? AND chat_id=? AND sender_id=?
+          AND direction='inbound' AND sender_type='user' AND listener_verified=1 AND codex_status='running' AND codex_turn_id=?
+          AND ((chat_type='p2p' AND reply_trigger='p2p') OR (chat_type='group' AND reply_trigger IN ('mention','topic') AND ?=1))`)
+          .get(context.larkMessageId, context.chatId, approverId, context.turnId, Number(!groupPrivacy.enabled() && target === context.chatId)));
+      };
+      if (!allowed()) return reply.code(403).send({ error: "需要所有者的已验证飞书回合；跨会话配置请从所有者私聊发起。" });
+      return withToolConnection(request, reply, async signal => {
+        const confirmed = retained ? await confirmRetainedLarkMcpTurn(context.larkMessageId, context.turnId, token)
+          : await confirmTurn(context.larkMessageId, context.turnId);
+        if (signal.aborted || !confirmed || !allowed()) throw new Error("原请求已失效，未修改配置。");
+        return runConversationExecutionCommand(input, target, prepare);
+      });
     }
     if (payload.tool === approvalPlanToolName) {
       if (prepare) return reply.code(409).send({ error: "该工具不支持预审" });

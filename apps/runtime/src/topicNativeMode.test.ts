@@ -140,15 +140,17 @@ if(process.argv.includes('consume')){
     startMigratedMessageListener();
     await f.message({ thread_id: "omt_independent", content: "fixture anchor" });
     assert.equal(updateTopicExecutionSettings("oc_fixture", "omt_independent", { engineId: "agy", model: "topic-only" }), "ok");
+    const { parseGroupModelCommand } = await import("../../../packages/conversation-runtime/src/groupModelCommand.js");
+    assert.equal(parseGroupModelCommand("@Fixture Bot 切到 Hydrogen", { name: "Fixture Bot" }), null);
     const first = event("om_switch", "@Fixture Bot /model agy broken");
     await f.message(first);
     assert.equal(selected().engineId, "codex");
     assert.match((await emit(first)).reply_delivery_text, /agy \/ broken/);
     const broken = await f.message({ mentions: mention }); await until(() => broken.row().codex_status === "failed");
-    const denied = await emit(event("om_denied", "@_user_1 切到 Hydrogen", "ou_member"));
+    const denied = await emit(event("om_denied", "@_user_1 /model agy gemini-4-hydrogen", "ou_member"));
     assert.match(denied.reply_delivery_text, /只有/);
     assert.equal(selected().model, "broken");
-    await emit(event("om_recover", "@Fixture Bot 切换成 **gemini-4-hydrogen** 模型"));
+    await emit(event("om_recover", "@Fixture Bot /model agy gemini-4-hydrogen"));
     const old = await f.message({ mentions: mention, content: "hold fixture" }); await until(() => !!release);
     await emit(event("om_change", "@Fixture Bot /model agy gemini-4-hydrogen-medium"));
     assert.equal(externalExecutionForMessage(old.row())?.model, "gemini-4-hydrogen");
@@ -167,18 +169,18 @@ if(process.argv.includes('consume')){
 });
 
 test("queued Codex messages keep their first selection across group switches and restart", async () => {
-  const { selectGroupModelForNewMessages, scheduleLarkCodexReply } =
+  const { selectConversationRouteForNewMessages, scheduleLarkCodexReply } =
     await import("@lark-agent/conversation-runtime");
   const f = fixture();
   try {
     const chat = "oc_fixture";
     const old = await f.message();
-    assert.equal(selectGroupModelForNewMessages(chat, { engineId: "codex", model: "old" }), "ok");
+    assert.equal(selectConversationRouteForNewMessages(chat, { engineId: "codex", model: "old" }), "ok");
     // Admit the fixture without starting its dispatch until after the switch.
     f.runtime().store.db.prepare("UPDATE lark_messages SET mentioned=1,reply_trigger='mention' WHERE id=?").run(old.row().id);
     assert(claimLarkCodexReply(old.row().id));
-    assert.equal(selectGroupModelForNewMessages(chat, { engineId: "codex", model: "intermediate" }), "ok");
-    assert.equal(selectGroupModelForNewMessages(chat, { engineId: "codex", model: "new" }), "ok");
+    assert.equal(selectConversationRouteForNewMessages(chat, { engineId: "codex", model: "intermediate" }), "ok");
+    assert.equal(selectConversationRouteForNewMessages(chat, { engineId: "codex", model: "new" }), "ok");
     await f.restart();
     scheduleLarkCodexReply(old.row().id);
     await old.started();
