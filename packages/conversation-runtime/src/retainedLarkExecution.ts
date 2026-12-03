@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { acpDiagnostic, type AcpFailure } from "./acpFailure.js";
+import { AcpDispatchDiagnostic, DispatchRefusal } from "./acpDispatchDiagnostic.js";
 import type Database from "better-sqlite3";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
 import { unavailableEngineImages, type EngineImage, type ExecutionNativeApproval, type ExecutionTurnResult, type ExecutionWorkStage } from "./executionEngines.js";
@@ -124,21 +125,25 @@ export class RetainedLarkExecution {
     return this.client.foregroundMcpContextToken(binding.generation, binding.turn_id);
   }
 
-  async start(input: Source & { prompt: string; images?: EngineImage[]; model: string | null; sessionId: string | null; larkTools?: boolean }): Promise<void> {
+  async start(input: Source & { prompt: string; images?: EngineImage[]; model: string | null; sessionId: string | null; larkTools?: boolean }, trace: AcpDispatchDiagnostic): Promise<void> {
+    trace.stage = "host_status";
     const host = await this.client.call<RetainedHostStatus>({ method: "status" }, this.lifetime.signal);
-    if (host.workspace !== this.hooks.workspace()) throw new Error("Retained engine workspace mismatch");
+    if (host.workspace !== this.hooks.workspace()) throw new DispatchRefusal("workspace_mismatch");
     this.lifetime.signal.throwIfAborted();
     const foreground = input.larkTools && host.engines?.some(engine => engine.id === input.engineId && engine.foregroundLarkTools === true);
     const acceptsImages = host.engines?.some(e => e.id === input.engineId && e.imageInput);
     const text = input.images?.length && !acceptsImages ? unicodeSafePrefix(input.prompt, 24_000 - unavailableEngineImages.length) + unavailableEngineImages : input.prompt;
     const turnId = randomUUID();
     const deadline = new Date(Date.now() + (input.trusted ? 180_000 : 600_000)).toISOString();
+    trace.stage = "admission";
     this.db.transaction(() => {
-      if (!this.hooks.admit(input) || this.busySession(input.sessionKey)) throw new Error("Retained execution context is no longer current");
+      if (!this.hooks.admit(input)) throw new DispatchRefusal("context_changed");
+      if (this.busySession(input.sessionKey)) throw new DispatchRefusal("session_busy");
+      trace.stage = "binding";
       if (!this.db.prepare(`UPDATE lark_messages SET codex_status='running',codex_turn_id=?,codex_session_id=NULL,
         codex_dispatch_phase='submitted',codex_started_at=?,codex_last_heartbeat_at=? WHERE id=?
         AND codex_status='queued' AND codex_dispatch_phase='preparing'`).run(turnId, new Date().toISOString(),
-        new Date().toISOString(), input.messageId).changes) throw new Error("Execution admission is no longer current");
+        new Date().toISOString(), input.messageId).changes) throw new DispatchRefusal("admission_changed");
       this.db.prepare(`INSERT INTO lark_retained_turns(message_id,turn_id,generation,session_key,engine_id,trusted,deadline)
         VALUES(?,?,?,?,?,?,?)`).run(input.messageId, turnId, host.generation, input.sessionKey, input.engineId, Number(input.trusted), deadline);
     })();
@@ -146,7 +151,9 @@ export class RetainedLarkExecution {
       await this.client.call({ method: "start", generation: host.generation, id: turnId, engineId: input.engineId,
         text, ...(acceptsImages && input.images?.length && { images: input.images }), sessionId: input.sessionId, model: input.model, trusted: input.trusted, deadline,
         ...(foreground ? { lane: "foreground" } : {}) }, this.lifetime.signal);
-    } catch {
+    } catch (error) {
+      trace.stage = "start_receipt";
+      trace.record(error, turnId);
       // Even a lost response can mean the engine accepted this exact request.
       // Only attach is allowed after the commit above; never resubmit.
     }

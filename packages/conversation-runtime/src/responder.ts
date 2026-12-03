@@ -16,6 +16,7 @@ import { PromptInstructionCache, type PromptInstructionSnapshot } from "./prompt
 import { sanitizeLarkReply } from "./replySanitization.js";
 import { hasLarkManualTurnApproval, LarkApprovalError, larkNativeSocketReconnecting, notifyLarkNativeTurnDetached, notifyLarkTurnEnded } from "./approvalLifecycle.js";
 import { RetainedLarkExecution } from "./retainedLarkExecution.js";
+import { AcpDispatchDiagnostic, DispatchRefusal } from "./acpDispatchDiagnostic.js";
 import { AcpExecutionError, formatAcpFailure, type AcpFailure } from "./acpFailure.js";
 import type { RetainedHostConfig } from "./retainedExecutionClient.js";
 import { larkMcpToolsInstruction } from "./retainedForegroundMcp.js";
@@ -5114,13 +5115,13 @@ async function prepareForegroundInput(row: LarkMessageRow, taskDir: string, inli
 async function prepareExternalPrompt(message: LarkMessageRow, route: ExternalExecutionRoute, trusted: boolean, text: string): Promise<string> {
   const persona = route.conversation ? captureConversationStyle(message.chat_id).effectiveInstructions : "";
   const prompt = persona ? `${persona}\n\n当前飞书消息：\n${text}` : text;
-  if (prompt.length > 24_000) throw new Error("Conversation instructions and message exceed the external engine input budget");
+  if (prompt.length > 24_000) throw new DispatchRefusal("prompt_too_large");
   const extra = await preparePluginContext(message, route.engineId, trusted);
   const prepared = prompt.length + extra.length <= 24_000 ? prompt + extra : prompt;
   return chartReplyGuidance.length + 2 + prepared.length <= 24_000 ? chartReplyGuidance + "\n\n" + prepared : prepared;
 }
 
-async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalExecutionRoute, trusted: boolean): Promise<void> {
+async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalExecutionRoute, trusted: boolean, trace: AcpDispatchDiagnostic): Promise<void> {
   if (message.id <= route.afterMessageId) {
     finishExternalTopicMessage(message, "no_reply", "");
     return;
@@ -5132,7 +5133,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     return;
   }
   const engine = resolveTopicExecutionEngine(route);
-  if (!engine) throw new Error("Selected engine or model is unavailable");
+  if (!engine) throw new DispatchRefusal("engine_unavailable");
   const policy = larkExecutionPolicy(config.workspaceRoot, trusted);
   const nativeApprover = !trusted && engine.supportsNativeApproval ? externalNativeApprovalHandler : undefined;
   if (!engine.supportsPolicy(policy) || !trusted && engine.supportsNativeApproval && !nativeApprover) {
@@ -5144,23 +5145,29 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     db.prepare("UPDATE lark_messages SET codex_dispatch_phase='queued' WHERE id=? AND codex_dispatch_phase='preparing'").run(message.id);
     return;
   }
+  trace.stage = "workspace";
   const { taskDir } = larkCodexTaskPaths(message, trusted);
   fs.mkdirSync(taskDir, { recursive: true });
+  trace.stage = "input";
   const supportsImages = engine.supportsImageInput === true;
   const { text, images } = externalForegroundInput(await prepareForegroundInput(message, taskDir, supportsImages), supportsImages);
+  trace.stage = "context";
   const current = canDispatchLarkReply(message.id);
   if (!current || current.codex_dispatch_phase !== "preparing" || current.codex_dispatch_context !== dispatchContext(current)) {
     finishExternalTopicMessage(message, "no_reply", "");
     return;
   }
   if (retainedLark?.supports(route.engineId)) {
+    trace.stage = "prompt";
     const prompt = await prepareExternalPrompt(message, route, trusted, text);
+    trace.stage = "context";
     await retainedLark.start({ messageId: message.id, sessionKey: key, engineId: route.engineId, trusted,
       prompt, images, model: route.model, sessionId: loadTopicExecutionSession(key),
       larkTools: Boolean(engine.supportsLarkMcp && config.larkAgentRuntimeUrl && config.larkAgentMcpToken
-        && message.chat_id && message.sender_id && larkMcpSourceAllowed(message)) });
+        && message.chat_id && message.sender_id && larkMcpSourceAllowed(message)) }, trace);
     return;
   }
+  trace.stage = "steer";
   const active = externalTopicTurns.get(key);
   if (active?.accepting && !active.controller.signal.aborted && active.session.steer) {
     const running = active;
@@ -5199,9 +5206,11 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     finishExternalTopicMessage(message, "no_reply", "");
     return;
   }
+  trace.stage = "prompt";
   const prompt = await prepareExternalPrompt(message, route, trusted, text);
   const controller = new AbortController();
   const progressId = crypto.randomUUID();
+  trace.stage = "tools";
   const mcpServer = engine.supportsLarkMcp ? larkAgentToolsMcpServer() : undefined;
   const stickerServer = mcpServer && larkExternalStickerMcpServer();
   const mcpServers = [mcpServer, stickerServer].filter(server => server !== undefined);
@@ -5217,6 +5226,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
   let session: ExecutionEngineSession | undefined;
   externalTopicStarts.set(controller, message);
   try {
+    trace.stage = "open";
     session = await engine.open({ sessionId: loadTopicExecutionSession(key), model: route.model, policy, signal: controller.signal,
       ...(mcpServers.length ? { mcpServers } : {}), authorizeNative });
     controller.signal.throwIfAborted();
@@ -5225,6 +5235,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
       finishExternalTopicMessage(message, "no_reply", "");
       return;
     }
+    trace.stage = "binding";
     saveTopicExecutionSession(key, session.id);
     recordTopicExecution(message.id, route, session.id, progressId);
     updateCodexState(message.id, { status: "running", startedAt: nowIso(), heartbeatAt: nowIso(),
@@ -5337,11 +5348,12 @@ async function routeLarkCodexReply(larkMessageId: number): Promise<void> {
     const trustedSender = isTrustedSender(message.sender_id);
     const external = externalExecutionForMessage(message);
     if (external) {
-      try { await dispatchExternalMessage(message, external, trustedSender); }
+      const trace = new AcpDispatchDiagnostic(message.id, external.engineId);
+      try { await dispatchExternalMessage(message, external, trustedSender, trace); }
       catch (error) {
         const diagnostic = error instanceof AcpExecutionError ? error.diagnostic : undefined;
-        finishExternalTopicMessage(message, "failed", diagnostic ? formatAcpFailure(diagnostic) : "外部引擎无法启动或未确认接收消息，没有自动切换或重跑。",
-          diagnostic ? `ACP ${diagnostic.stage}:${diagnostic.code}` : "External engine dispatch not confirmed");
+        const failure = diagnostic ? { reply: formatAcpFailure(diagnostic), error: `ACP ${diagnostic.stage}:${diagnostic.code}` } : trace.record(error);
+        finishExternalTopicMessage(message, "failed", failure.reply, failure.error);
       }
       return;
     }

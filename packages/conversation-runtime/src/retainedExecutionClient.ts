@@ -51,7 +51,7 @@ export class RetainedExecutionClient {
           catch (error) { reject(error); }
         });
       });
-      request.setTimeout(4_000, () => request.destroy(new Error("Engine host request timed out")));
+      request.setTimeout(4_000, () => request.destroy(Object.assign(new Error("Engine host request timed out"), { code: "ETIMEDOUT" })));
       request.on("error", reject);
       request.end(payload);
     });

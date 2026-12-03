@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import path from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import test from "node:test";
 import { claimLarkCodexReply, config, isNativeTopicConversation, larkCodexAppServerStatus, recordOutboundLarkMessage, saveConversationPersona, setAppSettingValue, setExternalMessageHandler } from "@lark-agent/conversation-runtime";
 import { codexAppServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
-import { createRuntime, type RuntimeConfig } from "./index.js";
+import { createRuntime } from "./index.js";
 import { configuredNativeAcpEngines, createNativeAcpExecutionEngine, larkExecutionPolicy, onLarkTurnObservation, reconcileLarkProgressCards, type ExecutionEngine, type ExecutionTurnResult, type LarkExecutionPolicy, type LarkTurnObservation } from "@lark-agent/conversation-runtime";
 
 const originalCodexExecutable = process.env.CODEX_EXECUTABLE;
@@ -22,7 +24,8 @@ async function until(check: () => boolean, timeoutMs = 8000) {
   while (!check()) { assert(performance.now() < deadline, "topic fixture timed out"); await immediate(); }
 }
 
-function fixture(executionEngines: ExecutionEngine[] = [], overrides: Partial<RuntimeConfig> = {}) {
+type FixtureConfig = Parameters<typeof createRuntime>[0];
+function fixture(executionEngines: ExecutionEngine[] = [], overrides: Partial<FixtureConfig> = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-native-topic-"));
   const log = path.join(root, "rpc.jsonl"), executable = path.join(root, "codex.mjs"), lookupGate = path.join(root, "hold-lookup");
   fs.writeFileSync(executable, `#!${process.execPath}
@@ -49,7 +52,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   fs.chmodSync(cli, 0o755);
   const oldPath = process.env.PATH, oldCodex = process.env.CODEX_EXECUTABLE;
   process.env.PATH = `${root}:${oldPath ?? ""}`; process.env.CODEX_EXECUTABLE = executable;
-  const options: RuntimeConfig = { databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root, executionEngines,
+  const options: FixtureConfig = { databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root, executionEngines,
     trustedSenderIds: ["ou_owner"], approverId: "ou_owner", runtimeToken: "fixture-token",
     progressSender: async () => ({ ok: true as const, messageId: "om_fixture_progress", chatId: "oc_fixture", messageAt: null, messageType: "interactive" }),
     progressUpdater: async () => ({ ok: true as const }),
@@ -100,6 +103,81 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   };
 }
 const mention = [{ id: { open_id: "ou_bot" } }];
+
+test("ACP admission records the failed boundary without disclosing input or resubmitting a lost receipt", async t => {
+  const dir = fs.mkdtempSync("/tmp/lark-admission-"), socketPath = path.join(dir, "host.sock");
+  const engine: ExecutionEngine = { descriptor: { id: "fixture", label: "Fixture", models: [] },
+    supportsPolicy: () => true, async open() { throw Error("unexpected direct open"); } };
+  const warnings = t.mock.method(console, "warn", () => {});
+  let starts = 0, turnId = "";
+  const f = fixture([engine], { retainedEngineHost: { socketPath, token: "x".repeat(32), engineIds: ["fixture"] } });
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const call = JSON.parse(Buffer.concat(chunks).toString());
+    if (call.method === "status") res.end(JSON.stringify({ generation: "fixture-gen", workspace: f.root }));
+    else if (call.method === "start") {
+      starts++; turnId = call.id;
+      res.writeHead(503).end("sensitive fixture detail");
+    } else if (call.method === "attach" && call.id === turnId)
+      res.end(JSON.stringify({ engineId: "fixture", sequence: 1, status: { state: "finished", sessionId: "session",
+        result: { status: "completed", text: "confirmed original result" } } }));
+    else res.end(JSON.stringify({ acknowledged: true }));
+  });
+  try {
+    await f.message();
+    assert.equal((await f.runtime().app.inject({ method: "PUT", url: "/v1/chats/oc_fixture/execution",
+      headers: { authorization: "Bearer fixture-token" }, payload: { override: { engineId: "fixture", model: null } } })).statusCode, 200);
+    const missing = await f.message({ mentions: mention, content: "sensitive fixture detail" });
+    await until(() => missing.row().reply_status === "sent");
+    assert.equal(missing.row().codex_error, "ACP dispatch:host_status:ENOENT");
+    assert.match(missing.row().codex_reply, /检查引擎宿主/);
+    assert(missing.row().codex_reply.includes("#" + missing.row().id));
+    assert(!missing.row().codex_reply.includes(socketPath));
+    server.listen(socketPath); await once(server, "listening");
+    const db = f.runtime().store.db;
+    db.exec("CREATE TEMP TRIGGER fail_binding BEFORE INSERT ON lark_retained_turns BEGIN SELECT RAISE(ABORT, 'sensitive fixture detail'); END");
+    const failed = await f.message({ mentions: mention });
+    await until(() => failed.row().reply_status === "sent");
+    assert.equal(failed.row().codex_error, "ACP dispatch:binding:SQLITE_CONSTRAINT_TRIGGER");
+    assert.equal(failed.row().codex_turn_id, null);
+    assert.equal(starts, 0);
+    db.exec("DROP TRIGGER fail_binding");
+    const original = await f.message({ mentions: mention });
+    await until(() => original.row().reply_status === "sent");
+    assert.equal(original.row().codex_status, "answered");
+    assert.equal(original.row().codex_reply, "confirmed original result");
+    assert.equal(starts, 1);
+    const diagnostics = warnings.mock.calls.filter(c => c.arguments[0] === "lark_acp_dispatch_diagnostic").map(c => c.arguments[1]);
+    assert.deepEqual(diagnostics, [
+      { messageId: missing.row().id, engineId: "fixture", stage: "host_status", reason: "ENOENT" },
+      { messageId: failed.row().id, engineId: "fixture", stage: "binding", reason: "SQLITE_CONSTRAINT_TRIGGER" },
+      { messageId: original.row().id, engineId: "fixture", turnId, stage: "start_receipt", reason: "host_http_503" }
+    ]);
+  } finally {
+    await f.close();
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("direct ACP startup keeps unrecognized errors local to their stage without exposing the cause text", async t => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const f = fixture([{ descriptor: { id: "fixture", label: "Fixture", models: [] }, supportsPolicy: () => true,
+    async open() { throw Object.assign(new Error("secret prompt and path"), { code: "sensitive-provider-value" }); } }]);
+  try {
+    await f.message();
+    assert.equal((await f.runtime().app.inject({ method: "PUT", url: "/v1/chats/oc_fixture/execution",
+      headers: { authorization: "Bearer fixture-token" }, payload: { override: { engineId: "fixture", model: null } } })).statusCode, 200);
+    const failed = await f.message({ mentions: mention });
+    await until(() => failed.row().reply_status === "sent");
+    assert.equal(failed.row().codex_error, "ACP dispatch:open:unknown");
+    assert.match(failed.row().codex_reply, /打开引擎会话/);
+    assert.doesNotMatch(failed.row().codex_reply, /secret|sensitive-provider/);
+    assert.deepEqual(warnings.mock.calls.filter(c => c.arguments[0] === "lark_acp_dispatch_diagnostic").map(c => c.arguments[1]),
+      [{ messageId: failed.row().id, engineId: "fixture", stage: "open", reason: "unknown" }]);
+  } finally { await f.close(); }
+});
 
 test("external foreground receives current file text, direct quote and quoted image bytes", async () => {
   let received: { text: string; images?: { mimeType: string; data: string }[] } | undefined;
