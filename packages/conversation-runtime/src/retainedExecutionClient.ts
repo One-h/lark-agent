@@ -25,7 +25,19 @@ export class RetainedExecutionClient {
     return retainedForegroundMcpContextToken(this.config.token, generation, turnId);
   }
 
-  call<T>(input: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  async call<T>(input: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    if (input.method !== "status") return this.request<T>(input, signal);
+    try {
+      return await this.request<T>(input, signal);
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      if (signal?.aborted || (code !== "EPIPE" && code !== "ECONNRESET")) throw error;
+      // Status is read-only. A lost response to start (or an approval) is never replayed.
+      return this.request<T>({ method: "status" }, signal);
+    }
+  }
+
+  private request<T>(input: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const dir = lstatSync(path.dirname(this.config.socketPath));
       const socket = lstatSync(this.config.socketPath);
@@ -34,6 +46,7 @@ export class RetainedExecutionClient {
         || !socket.isSocket() || socket.uid !== uid) throw new Error("Engine host socket is not private");
       const payload = JSON.stringify(input);
       const request = http.request({ socketPath: this.config.socketPath, method: "POST", path: "/turns", signal,
+        ...(input.method === "status" || input.method === "start" ? { agent: false as const } : {}),
         headers: { authorization: `Bearer ${this.config.token}`, "content-type": "application/json",
           ...(Array.isArray(input.images) ? { "x-lark-input-images": "1" } : {}), "content-length": Buffer.byteLength(payload) } }, response => {
         const chunks: Buffer[] = [];
