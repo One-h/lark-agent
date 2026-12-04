@@ -541,7 +541,11 @@ const next=()=>{
  if(step!==3)update({sessionUpdate:"tool_call",toolCallId:callId,
   title:provider==="dsh"?toolName:"Write a fixture file",
   ...(provider==="claude"?{_meta:{claudeCode:{toolName}}}:provider!=="dsh"?{name:toolName}:{}),
-  kind:"edit",status:"in_progress",rawInput:{file_path:file,content:"fixture"}});
+  kind:"edit",status:"in_progress",rawInput:provider==="claude"?{}:{file_path:file,content:"fixture"}});
+ if(provider==="claude"&&step!==3){
+  update({sessionUpdate:"tool_call_update",toolCallId:callId,name:toolName,rawInput:{file_path:file}});
+  update({sessionUpdate:"tool_call_update",toolCallId:callId,rawInput:{file_path:file,content:"fixture"}});
+ }
  decisions.set(id,step);
  request(id,callId,step===0?{file_path:"changed",content:"fixture"}:provider==="dsh"?undefined:{file_path:file,content:"fixture"});
 };

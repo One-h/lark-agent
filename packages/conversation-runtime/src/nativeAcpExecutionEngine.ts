@@ -74,7 +74,8 @@ function orderedJson(value: unknown): unknown {
 
 function permissionOperation(engineId: NativeAcpEngineId, tool: PermissionTool, knownName?: string): { name: string; text: string } | undefined {
   const meta = tool._meta?.claudeCode as { toolName?: unknown } | undefined;
-  const name = tool.name ?? (engineId === "claude" && typeof meta?.toolName === "string" ? meta.toolName : (engineId === "opencode" ? knownName : undefined) ?? tool.title);
+  const streamedName = engineId === "claude" || engineId === "opencode" ? knownName : undefined;
+  const name = tool.name ?? (engineId === "claude" && typeof meta?.toolName === "string" ? meta.toolName : streamedName ?? tool.title);
   if (!name || !/^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(name) || !tool.rawInput
     || typeof tool.rawInput !== "object" || Array.isArray(tool.rawInput)) return;
   try {
@@ -115,6 +116,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
         pendingNames: Map<string, string>; permissionTools: Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>; requestedPermissions: Set<string>;
         emit?: (event: ExecutionEngineEvent) => void } | null = null;
       let turnPermissionSignal: AbortSignal | null = null;
+      const streamsToolInput = engineId === "opencode" || engineId === "claude";
       const isOpenCodeChild = (meta?: Record<string, unknown> | null) =>
         engineId === "opencode" && Boolean(meta?.["opencode/child-session"]);
       const connection = client()
@@ -170,11 +172,12 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
               output.permissionTools.delete(update.toolCallId);
             }
             const initial = update.sessionUpdate === "tool_call" && !output.tools.has(update.toolCallId);
-            if (engineId === "opencode" && initial && !finished && update.rawInput === undefined && output.pendingNames.size < 256) {
-              const name = update.name ?? update.title;
+            if (streamsToolInput && initial && !finished && update.rawInput === undefined && output.pendingNames.size < 256) {
+              const claudeName = (update._meta?.claudeCode as { toolName?: unknown } | undefined)?.toolName;
+              const name = update.name ?? (engineId === "claude" && typeof claudeName === "string" ? claudeName : update.title);
               if (name && /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(name)) output.pendingNames.set(update.toolCallId, name);
             }
-            const streamed = engineId === "opencode" && update.sessionUpdate === "tool_call_update"
+            const streamed = streamsToolInput && update.sessionUpdate === "tool_call_update"
               && output.tools.has(update.toolCallId) && !!knownName && operation?.name === knownName && changed;
             if (finished || update.rawInput !== undefined) output.pendingNames.delete(update.toolCallId);
             if ((initial || streamed) && !finished && !output.requestedPermissions.has(update.toolCallId)
