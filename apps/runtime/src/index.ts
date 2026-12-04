@@ -39,7 +39,7 @@ import { configuredTrustedExecutionEnabled, isTrustedLarkSender } from "@lark-ag
 import { configuredLarkStickerUsageMode, groupMessageReactionChatIds, groupSpontaneousChatIds, groupSpontaneousReplyCooldownMs, groupSpontaneousReplyRate } from "@lark-agent/conversation-runtime";
 import { type LarkProgressSender, type LarkProgressUpdater } from "@lark-agent/conversation-runtime";
 import { runLarkAttachmentMcpTool, runRetainedLarkMediaTool } from "@lark-agent/conversation-runtime";
-import { approvalPlanToolName, confirmExternalLarkMcpTurn, confirmExternalLarkNativeTurn, getLarkMcpToolContext, larkMcpHostCapabilityId,
+import { approvalPlanToolName, confirmExternalLarkMcpTurn, confirmExternalLarkNativeTurn, getLocalLarkMcpToolContext, larkMcpHostCapabilityId,
   boundedReadApprovalPlan, listLarkMcpTools, setExternalNativeApprovalHandler, setWholeTurnNativeApprovalHandler, submitLarkMcpApprovalPlan,
   approvalStatusToolName, readLarkMcpApprovalStatus, supplementalReadScope, wholeTurnScope } from "@lark-agent/conversation-runtime";
 import { McpApprovalBridge, mcpApprovalKey } from "./mcpApprovalBridge.js";
@@ -48,8 +48,8 @@ import { TaskOrchestration, taskCommand, taskInputSchema, type TaskEngineHost, t
 import { registerTaskOrchestrationReadRoutes } from "./plugins/taskOrchestrationReadRoutes.js";
 import { TaskArtifacts } from "./plugins/taskArtifacts.js";
 import { RetainedExecutionClient } from "@lark-agent/conversation-runtime";
-import { codexForegroundMcpBearer, confirmRetainedLarkMcpTurn, getCodexSocketMcpToolContext, hasRetainedLarkForegroundBinding, larkTaskDispatchGuidance,
-  resolveLarkMcpToolContext, retainedForegroundMcpBearer } from "@lark-agent/conversation-runtime";
+import { codexForegroundMcpBearer, confirmRetainedLarkMcpTurn, getCodexSocketMcpToolContext, getRetainedLarkMcpToolContext, larkTaskDispatchGuidance,
+  resolveRetainedLarkMcpToolContext, retainedForegroundMcpBearer } from "@lark-agent/conversation-runtime";
 import { readLarkReplyReceipt, sendLarkFileReply, uploadLarkReplyFile } from "@lark-agent/adapter-lark-cli";
 import { configureOwnerMentionAssist, reconcileOwnerMentionAssists, retryOwnerAssistNotifications, runLarkOwnerAssistMcpTool, ownerAssistMayExecute,
   onOwnerAssistContextChanged, refreshOwnerAssistPolicies, cancelOwnerAssistPendingApprovals, drainOwnerAssistNotifications, activeOwnerAssistRequests, ownerMentionAssistSettings } from "@lark-agent/conversation-runtime";
@@ -737,7 +737,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const executeCapabilityInternal = async (id: string, input: unknown,
     context: { larkMessageId?: unknown; chatId?: unknown; trustScope?: unknown; turnId?: unknown; callId?: unknown; hostReceiptKey?: string },
     requestSignal?: AbortSignal, contextStillCurrent?: () => boolean,
-    beforeExecution?: (signal: AbortSignal) => Promise<void>): Promise<unknown> => {
+    beforeExecution?: (signal: AbortSignal) => Promise<void>, confirmContext?: () => Promise<boolean>): Promise<unknown> => {
     const capability = capabilities().find((entry) => entry.id === id);
     if (!capability) throw new Error("Capability is not registered");
     const larkMessageId = Number(context.larkMessageId);
@@ -755,19 +755,27 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       && message.listener_verified === 1 && message.chat_type === "p2p" && message.reply_trigger === "p2p");
     if (managedChat && !ownerCanManage()) throw new Error("建群工具仅限机器人所有者在飞书私聊中使用。");
     const turnId = typeof context.turnId === "string" && context.turnId ? context.turnId : message.codex_turn_id ?? `capability:${id}`;
+    const confirmActive = confirmContext ?? (() => confirmTurn(larkMessageId, turnId));
     const groupQuestion = id === groupAskCapability || id === groupReplyCapability;
+    const questionThread = (() => {
+      if (!groupQuestion || !message.codex_session_id || !contextStillCurrent) return;
+      const external = store.db.prepare("SELECT engine_id FROM lark_topic_engine_runs WHERE lark_message_id=? AND turn_id=? AND session_id=?")
+        .get(larkMessageId, turnId, message.codex_session_id) as { engine_id: string } | undefined;
+      // ACP session IDs are opaque and only unique within their engine.
+      if (external) return "acp:" + createHash("sha256").update(JSON.stringify([external.engine_id, message.codex_session_id])).digest("hex");
+      if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(message.codex_session_id)) return message.codex_session_id;
+    })();
     const questionApprover = approverId;
     const checkQuestionOrigin = () => {
       if (!agentMessaging || !questionTarget || id === groupAskCapability && (!questionApprover || approverId !== questionApprover)
         || groupPrivacy.enabled() || !contextStillCurrent?.() || !requestSignal || requestSignal.aborted || runtimeClosing.signal.aborted
         || !liveTurn(larkMessageId, turnId) || message.sender_type !== "user" || message.direction !== "inbound"
         || message.listener_verified !== 1 || !["p2p", "mention"].includes(message.reply_trigger ?? "")
-        || !message.sender_id || !isTrustedLarkSender(message.sender_id) || !message.codex_session_id
-        || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(message.codex_session_id)
+        || !message.sender_id || !isTrustedLarkSender(message.sender_id) || !questionThread
         || message.chat_id === questionTarget.chatId) throw new Error("跨群提问仅限可信用户发起的原生飞书回合，且目标须与来源群不同、群隐私模式须关闭。");
     };
     if (groupQuestion) checkQuestionOrigin();
-    const questionSource = () => ({ senderId: message.sender_id!, chatId: message.chat_id!, threadId: message.codex_session_id! });
+    const questionSource = () => ({ senderId: message.sender_id!, chatId: message.chat_id!, threadId: questionThread! });
     const questionInput = (input && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
     const questionText = typeof questionInput.text === "string" ? questionInput.text.trim() : "";
     if (id === groupAskCapability && (!questionText || questionText.length > 1000 || Object.keys(questionInput).length !== 1))
@@ -780,7 +788,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         throw new Error("请提供发送回执中的 requestId，等待时间须为 0–90 秒的整数。");
       const signal = AbortSignal.any([requestSignal!, runtimeClosing.signal]);
       if (beforeExecution) await beforeExecution(signal);
-      if (!await confirmTurn(larkMessageId, turnId)) throw new Error("原回合已结束。");
+      if (!await confirmActive()) throw new Error("原回合已结束。");
       return agentMessaging!.readGroupReply(requestId, questionSource(), questionTarget!, waitSeconds, signal, () => {
         signal.throwIfAborted();
         checkQuestionOrigin();
@@ -870,12 +878,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const { hostReceiptKey, ...hostContext } = context;
       const durable = Boolean(forgeReceipts && hostReceiptKey && id.startsWith("forge.") && await forgeReceipts.supported());
       assertActive();
-      if (!await confirmTurn(larkMessageId, turnId)) throw new Error("无法确认原生 turn 仍有效，未执行操作。");
+      if (!await confirmActive()) throw new Error("无法确认原生 turn 仍有效，未执行操作。");
       assertActive();
       if (beforeExecution) {
         await beforeExecution(signal);
         assertActive();
-        if (!await confirmTurn(larkMessageId, turnId)) throw new Error("MCP 审批对应回合已结束，未执行操作。");
+        if (!await confirmActive()) throw new Error("MCP 审批对应回合已结束，未执行操作。");
         assertActive();
       }
       if ((beforeExecution || durable) && (reviewApprover !== approverId || plan !== currentApprovalPlan(store.db, approvalInput)))
@@ -1266,7 +1274,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     && ["127.0.0.1", "::1"].includes(request.ip);
   app.get("/v1/internal/mcp/tools", async (request, reply) => {
     if (!authenticatedMcp(request) && !codexSocketMcp(request)) return reply.code(403).send({ error: "local MCP token required" });
-    return { tools: [...listLarkMcpTools(Boolean(config.runtimeToken) && !retainedMcp(request)), ...(taskOrchestration ? [{
+    return { tools: [...listLarkMcpTools(Boolean(config.runtimeToken)), ...(taskOrchestration ? [{
       name: "lark_task_orchestration", description: larkTaskDispatchGuidance + " " +
         "Dispatch records the goal, constraints, deliverables, resources and Worker; the existing skill controls worktree use. " +
         "Read list for the current revision before an update. Follow up with the original Worker; reserve rework for an explicit agent decision " +
@@ -1293,14 +1301,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       return reply.code(400).send({ error: "invalid MCP tool request" });
     }
     const token = payload.contextToken;
-    if (retained && (prepare || !["lark_task_orchestration", approvalStatusToolName, conversationExecutionToolName].includes(payload.tool))) {
-      return reply.code(403).send({ error: "Tool is not available for this retained MCP connection" });
-    }
-    const readCurrentContext = () => viaCodexSocket ? getCodexSocketMcpToolContext(token) : getLarkMcpToolContext(token);
-    const context = retained ? await resolveLarkMcpToolContext(token) : readCurrentContext();
+    if (retained && prepare) return reply.code(403).send({ error: "MCP preflight requires the runtime's native confirmation channel" });
+    const readCurrentContext = () => retained ? getRetainedLarkMcpToolContext(token)
+      : viaCodexSocket ? getCodexSocketMcpToolContext(token) : getLocalLarkMcpToolContext(token);
+    const context = retained ? await resolveRetainedLarkMcpToolContext(token) : readCurrentContext();
     if (!context || !liveTurn(context.larkMessageId, context.turnId)) return reply.code(409).send({ error: "当前回合的工具令牌不可用。" });
-    if (retained && !hasRetainedLarkForegroundBinding(context.larkMessageId, context.turnId))
-      return reply.code(409).send({ error: "Retained MCP token does not match the original engine run" });
+    const confirmContext = () => retained ? confirmRetainedLarkMcpTurn(context.larkMessageId, context.turnId, token)
+      : confirmTurn(context.larkMessageId, context.turnId);
     if (prepare) {
       const row = store.db.prepare("SELECT codex_session_id FROM lark_messages WHERE id=?").get(context.larkMessageId) as { codex_session_id: string | null };
       if (!context.native || typeof payload.threadId !== "string" || payload.threadId !== row.codex_session_id || payload.turnId !== context.turnId) {
@@ -1323,8 +1330,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       };
       if (!allowed()) return reply.code(403).send({ error: "需要所有者的已验证飞书回合；跨会话配置请从所有者私聊发起。" });
       return withToolConnection(request, reply, async signal => {
-        const confirmed = retained ? await confirmRetainedLarkMcpTurn(context.larkMessageId, context.turnId, token)
-          : await confirmTurn(context.larkMessageId, context.turnId);
+        const confirmed = await confirmContext();
         if (signal.aborted || !confirmed || !allowed()) throw new Error("原请求已失效，未修改配置。");
         return runConversationExecutionCommand(input, target, prepare);
       });
@@ -1357,9 +1363,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         const key = mcpApprovalKey(token, payload.tool as string, payload.input);
         const run = async (signal: AbortSignal, beforeCommit?: (signal: AbortSignal) => Promise<void>) => {
           const lifetime = AbortSignal.any([signal, runtimeClosing.signal]);
-          const active = async () => !lifetime.aborted && current() && (retained
-            ? await confirmRetainedLarkMcpTurn(origin.messageId, context.turnId, token)
-            : await confirmTurn(origin.messageId, context.turnId)) && current();
+          const active = async () => !lifetime.aborted && current() && await confirmContext() && current();
           if (!await active()) throw new Error("The original task request is no longer active");
           const result = await taskOrchestration.command(origin, parsed, async intent => {
             if (origin.trusted) return "approved";
@@ -1389,8 +1393,6 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     }
     const capabilityId = config.runtimeToken ? larkMcpHostCapabilityId(payload.tool) : undefined;
     if (!capabilityId) return reply.code(404).send({ error: "MCP host capability unavailable" });
-    if ((capabilityId === groupAskCapability || capabilityId === groupReplyCapability) && !context.native)
-      return reply.code(409).send({ error: "跨群提问仅支持飞书中的原生 Codex 会话。" });
     const { native: _native, ...bound } = context;
     const stillCurrent = () => {
       const live = readCurrentContext();
@@ -1399,13 +1401,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     };
     const input = payload.input ?? {};
     const key = mcpApprovalKey(token, payload.tool, payload.input);
-    const boundCall = { ...bound, callId: payload.callId ?? null, hostReceiptKey: viaCodexSocket ? key : undefined };
+    const boundCall = { ...bound, callId: payload.callId ?? null, hostReceiptKey: key };
     if (prepare) return withToolConnection(request, reply, async signal => ({
       approved: await mcpApprovals.prepare(key, signal, (lifetime, beforeExecution) =>
-        executeCapability(capabilityId, input, boundCall, lifetime, stillCurrent, beforeExecution))
+        executeCapability(capabilityId, input, boundCall, lifetime, stillCurrent, beforeExecution, confirmContext))
     }));
     return withToolConnection(request, reply, async signal => {
-      const result = await (mcpApprovals.take(key, signal) ?? executeCapability(capabilityId, input, boundCall, signal, stillCurrent));
+      const result = await (mcpApprovals.take(key, signal) ?? executeCapability(capabilityId, input, boundCall, signal, stillCurrent, undefined, confirmContext));
       const visible = result && typeof result === "object" && !Array.isArray(result)
         ? Object.fromEntries(Object.entries(result).filter(([key]) => key !== "_receipt")) : result;
       return { success: true, text: JSON.stringify(visible ?? null) };

@@ -69,7 +69,8 @@ export class AgentMessaging {
     const str = (key: string) => typeof body[key] === "string" ? (body[key] as string).trim() : "";
     const sourceThreadId = str("sourceThreadId"), sourceCwd = str("sourceCwd"), sourceLabel = str("sourceLabel"), requestKey = str("requestKey");
     const recipientId = str("recipientId"), chatId = str("chatId"), identity = str("identity") || "bot", text = str("text");
-    if (!/^[0-9a-f-]{36}$/i.test(sourceThreadId) || !path.isAbsolute(sourceCwd) || !sourceLabel || sourceLabel.length > 160
+    const validSource = /^[0-9a-f-]{36}$/i.test(sourceThreadId) || Boolean(turn && /^acp:[0-9a-f]{64}$/.test(sourceThreadId));
+    if (!validSource || !path.isAbsolute(sourceCwd) || !sourceLabel || sourceLabel.length > 160
       || !/^[A-Za-z0-9_-]{8,80}$/.test(requestKey) || !/^ou_[A-Za-z0-9]+$/.test(recipientId)
       || (chatId && !/^oc_[A-Za-z0-9]+$/.test(chatId)) || !["bot","user"].includes(identity) || !text || text.length > 4000) throw new Error("请提供来源会话、绝对工作目录、任务名称、唯一 requestKey、同事 open_id 和消息正文。");
     const existing = this.store.db.prepare("SELECT * FROM agent_outreach WHERE requestKey=?").get(requestKey) as Outreach | undefined;

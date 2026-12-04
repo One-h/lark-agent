@@ -9,6 +9,11 @@ host runtime credential still expose current approval status, not host calls.
 The old `lark_approval_plan` call remains compatible but is not listed or
 required before tool execution.
 
+Codex and retained ACP foreground sessions use the same tool catalog and
+capability handlers. Each connection verifies its own live turn; changing
+engines does not create a separate tool allowlist or change actor, scope, or
+approval requirements. Background workers do not inherit foreground access.
+
 | Runtime capability | MCP tool | Existing behavior |
 | --- | --- | --- |
 | Approval outcome | `lark_approval_status` | Reads the current turn's approval outcomes, never grants access |
@@ -40,9 +45,9 @@ Feishu group creation scope (`im:chat:create`). The bot becomes a group admin;
 the configured user becomes the owner. This operation does not send a message.
 
 The separate `lark_stickers` server provides stickers, attachments, history
-images and owner assistance for Codex. External engines get a search/select-only
-instance authenticated by the process-local MCP credential, not the runtime
-credential. Both paths share the conversation's sticker mode, selection logic,
+images. Codex also uses it for owner assistance. Retained ACP foreground
+sessions share the media tools; legacy process-local external adapters get a
+search/select-only instance. Both paths share the conversation's sticker mode, selection logic,
 library and delivery queue. A selection belongs to the live message and turn;
 it is queued after a successful final response and sent only after the final
 text is delivered. Cancelling, declining to reply or disabling stickers

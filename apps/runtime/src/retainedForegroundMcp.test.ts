@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -22,7 +23,7 @@ async function until<T>(get: () => T | undefined | false, label: string): Promis
   }
 }
 
-test("retained ACP uses scoped Feishu context and delivers staged media after restart", { timeout: 30_000 }, async () => {
+test("retained ACP shares foreground tools and recovers the original Forge receipt and staged media after restart", { timeout: 30_000 }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-foreground-"));
   const socketRoot = fs.mkdtempSync("/tmp/lark-fg-");
   const socketPath = path.join(socketRoot, "e.sock");
@@ -100,8 +101,16 @@ async function handle({id, method, params}) {
     const stickers = await mediaCall("search",{query:"fixture sticker"});
     const sticker = JSON.parse(stickers.content[0].text).candidates[0].id;
     assert.equal((await mediaCall("select",{sticker_id:sticker})).isError,false);
+    const hostCall = (name,input,context_token=context) => tools.callTool({name,arguments:{context_token,input}});
+    assert.equal((await hostCall("lark__chat__list_managed",{})).isError,true);
+    assert.equal((await hostCall("forge__deploy__production",{},"X".repeat(32))).isError,true);
+    const inFlight = hostCall("forge__deploy__production",{revision:"fixture-only"});
+    void inFlight.catch(() => {});
     fs.writeFileSync(${JSON.stringify(marker("ready"))}, "ready");
     await wait(${JSON.stringify(marker("continue"))});
+    const recovered = await inFlight;
+    assert.notEqual(recovered.isError,true,JSON.stringify(recovered.content));
+    assert.deepEqual(JSON.parse(recovered.content[0].text),{result:"original fixture receipt"});
     const result = await call({action:"dispatch", goal:"Research the isolated fixture", worker:{engine:"dsh"}});
     fs.writeFileSync(${JSON.stringify(marker("result.tmp"))}, JSON.stringify(result));
     fs.renameSync(${JSON.stringify(marker("result.tmp"))}, ${JSON.stringify(marker("result"))});
@@ -127,6 +136,8 @@ readline.createInterface({input:process.stdin}).on("line", line => {
 `, { mode: 0o700 });
 
   const oldPath = process.env.PATH;
+  const oldQuestionTarget = process.env.LARK_AGENT_GROUP_QUESTION_TARGET;
+  process.env.LARK_AGENT_GROUP_QUESTION_TARGET = "oc_destination,ou_responder";
   const bin = path.join(root, "bin"); fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "lark-cli"), `#!${process.execPath}
 const fs=require("node:fs"),args=process.argv.slice(2);
@@ -137,9 +148,44 @@ if(args.includes("+messages-resources-download")){
 `, { mode: 0o700 });
   process.env.PATH = bin + path.delimiter + (oldPath ?? "");
   const sent: string[] = [];
+  const questionCards: number[] = [];
+  let questionsSent = 0;
   const engine = createNativeAcpExecutionEngine("dsh", { launcher, models: [] });
+  const submissions: string[] = [];
+  let hostFinished = false;
+  const forge = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer fixture-host-token");
+    if (req.url === "/api/lark-agent/requests/protocol") return res.end('{"version":1}');
+    if (req.method === "POST") {
+      assert.equal(req.url, "/api/lark-agent/capabilities/forge.deploy.production");
+      const requestId = req.headers["x-lark-request-id"];
+      assert.equal(typeof requestId, "string");
+      req.resume();
+      req.once("end", () => {
+        submissions.push(String(requestId));
+        res.writeHead(202).end('{"state":"running"}');
+      });
+      return;
+    }
+    assert.equal(req.url, `/api/lark-agent/requests/${submissions[0]}`);
+    res.end(JSON.stringify(hostFinished ? { state: "finished", httpStatus: 200,
+      body: { result: "original fixture receipt", _receipt: { internal: true } } } : { state: "running" }));
+  });
+  forge.listen(0, "127.0.0.1");
+  await once(forge, "listening");
+  const forgeAddress = forge.address();
+  assert(forgeAddress && typeof forgeAddress !== "string");
   const setup = (port?: number) => createRuntime({ databasePath: path.join(root, "runtime.sqlite"), mode: "active", workspaceRoot: root,
     approverId: "ou_fixture", trustedSenderIds: ["ou_fixture"], runtimeToken: "fixture-runtime-token", executionEngines: [engine], retainedEngineHost, port,
+    hostBaseUrl: `http://127.0.0.1:${forgeAddress.port}`, hostToken: "fixture-host-token",
+    groupQuestionCli: async args => {
+      if (args[1] === "chats") return { data: { chat_mode: "group" } };
+      assert.equal(args[args.indexOf("--chat-id") + 1], "oc_destination");
+      questionsSent++;
+      return { data: { message_id: "om_fixturequestion", chat_id: "oc_destination" } };
+    },
+    approvalCardSender: (_id, card) => { questionCards.push(card.approvalId); return { ok: true, messageId: "om_fixture_card" }; },
+    approvalCardUpdater: () => {},
     taskOrchestrationEnabled: true, taskOrchestrationChatIds: ["oc_fixture"],
     taskEngineHost: { supports: id => id === "dsh", async call<T>(request: Record<string, unknown>) {
       if (request.method === "status") return { generation: "fixture-only", workspace: root,
@@ -159,6 +205,16 @@ if(args.includes("+messages-resources-download")){
     const runtimeUrl = await runtime.app.listen({ host: "127.0.0.1", port: 0 });
     const port = Number(new URL(runtimeUrl).port);
     conversationConfig.larkAgentRuntimeUrl = runtimeUrl;
+    runtime.store.registerCapabilities([{ id: "forge.deploy.production", title: "Fixture operation", description: "Isolated fake host",
+      inputSchema: { type: "object" }, risk: "external-write" }]);
+    const list = (key: string) => runtime.app.inject({ method: "GET", url: "/v1/internal/mcp/tools",
+      headers: { authorization: `Bearer ${key}` } });
+    const mcpBearer = retainedForegroundMcpBearer(token);
+    const [regularCatalog, retainedCatalog] = await Promise.all([list(conversationConfig.larkAgentMcpToken!), list(mcpBearer)]);
+    assert.equal(retainedCatalog.statusCode, 200);
+    assert.equal(regularCatalog.statusCode, 200);
+    assert.deepEqual(retainedCatalog.json(), regularCatalog.json());
+    assert(retainedCatalog.json().tools.some((tool: { name: string }) => tool.name === "forge__deploy__production"));
     host = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("./engineHost.ts", import.meta.url))], {
       env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, PORT: String(port), LARK_AGENT_RUNTIME_URL: runtimeUrl,
         LARK_AGENT_ENGINE_HOST_SOCKET: socketPath, LARK_AGENT_ENGINE_HOST_TOKEN: token, LARK_AGENT_WORKSPACE_ROOT: root,
@@ -200,14 +256,18 @@ if(args.includes("+messages-resources-download")){
     assert.equal(original.codex_session_id, "original-native-session");
     assert.equal(original.codex_status, "running");
     const contextToken = client.foregroundMcpContextToken(hostStatus.generation, original.codex_turn_id);
+    await until(() => submissions[0], "the original Forge submission");
     await closeRuntime();
     runtime = setup(port);
     await runtime.app.listen({ host: "127.0.0.1", port });
+    hostFinished = true;
     fs.writeFileSync(marker("continue"), "continue");
     await until(() => { checkFixture(); return fs.existsSync(marker("result")); }, "the call after runtime restart");
     const result = JSON.parse(fs.readFileSync(marker("result"), "utf8"));
     assert.notEqual(result.isError, true, result.content[0].text);
     assert.equal(JSON.parse(result.content[0].text).status, "approved");
+    assert.equal(submissions.length, 1);
+    assert.equal(runtime.store.db.prepare("SELECT host_request_id FROM lark_capability_invocations WHERE lark_message_id=10").pluck().get(), submissions[0]);
     assert.deepEqual(runtime.store.db.prepare("SELECT message_id,sender_id,chat_id,trusted FROM lark_orchestration_tasks").all(),
       [{ message_id: 10, sender_id: "ou_fixture", chat_id: "oc_fixture", trusted: 1 }]);
     assert.deepEqual(source(), original);
@@ -215,11 +275,27 @@ if(args.includes("+messages-resources-download")){
 
     const invoke = (key: string, payload: Record<string, unknown> = {}) => runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call",
       headers: { authorization: `Bearer ${key}` }, payload: { tool: "lark_task_orchestration", contextToken, input: { action: "list" }, ...payload } });
-    const mcpBearer = retainedForegroundMcpBearer(token);
     assert.equal((await invoke(token)).statusCode, 403);
+    assert.equal((await invoke(conversationConfig.larkAgentMcpToken!)).statusCode, 409);
     assert.equal((await invoke(mcpBearer, { turnId: original.codex_turn_id, messageId: 2 })).statusCode, 400);
     assert.equal((await invoke(mcpBearer)).statusCode, 200);
     assert.equal(getLarkMcpToolContext(contextToken)?.turnId, original.codex_turn_id);
+    const question = { tool: "lark__group__ask", input: { text: "Fixture question" } };
+    assert.equal((await invoke(mcpBearer, { ...question, input: { ...question.input, chatId: "oc_other" } })).statusCode, 409);
+    const ask = invoke(mcpBearer, question);
+    const card = await until(() => questionCards[0], "manual approval for the configured destination");
+    const approve = (action: string) => runtime.app.inject({ method: "POST", url: `/v1/approvals/${card}/${action}`,
+      headers: { authorization: "Bearer fixture-runtime-token" } });
+    assert.equal((await approve("approve-turn")).statusCode, 409);
+    assert.equal(questionsSent, 0);
+    assert.equal((await approve("approve")).statusCode, 200);
+    const asked = await ask;
+    assert.equal(asked.statusCode, 200, asked.body);
+    assert.equal(questionsSent, 1);
+    const { requestId } = JSON.parse(asked.json().text);
+    const response = await invoke(mcpBearer, { tool: "lark__group__ask_reply", input: { requestId, waitSeconds: 0 } });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(JSON.parse(response.json().text).status, "open");
     conversationConfig.groupPrivacyEnforced = true;
     const historyCall = () => runtime.app.inject({ method: "POST", url: "/v1/internal/history-images/search",
       headers: { authorization: `Bearer ${mcpBearer}` }, payload: { contextToken, input: {} } });
@@ -245,6 +321,9 @@ if(args.includes("+messages-resources-download")){
       try { await exited; } finally { clearTimeout(kill); }
     }
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    if (oldQuestionTarget === undefined) delete process.env.LARK_AGENT_GROUP_QUESTION_TARGET;
+    else process.env.LARK_AGENT_GROUP_QUESTION_TARGET = oldQuestionTarget;
+    await new Promise<void>(resolve => forge.close(() => resolve()));
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(socketRoot, { recursive: true, force: true });
   }

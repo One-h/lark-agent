@@ -124,9 +124,9 @@ An in-flight tool call itself is not replayed. Legacy per-operation cards and
 Lark MCP calls without receipt support are not reattached. The engine host
 itself cannot be hot restarted.
 
-Forge host operations on the independent Codex connection, using its stable
-MCP bearer and an updated Lark MCP helper, can recover
-their original result across a Lark runtime restart. Forge claims a request ID
+Forge host operations from independent Codex and retained ACP foreground
+sessions can recover their original result across a Lark runtime restart when
+using an updated Lark MCP helper. Forge claims a request ID
 before executing and retains its response; Lark persists that ID before the only
 submission. A disconnected helper reads the same receipt instead of submitting
 again. An unknown result is not success and will not re-execute the operation.

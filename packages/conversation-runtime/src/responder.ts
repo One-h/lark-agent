@@ -3656,7 +3656,7 @@ function toolContext(message: LarkMessageRow, turnId: string, trusted: boolean, 
   return { larkMessageId: message.id, senderId: message.sender_id, chatId: message.chat_id, turnId, trustScope, native };
 }
 
-function getLocalLarkMcpToolContext(contextToken: string) {
+export function getLocalLarkMcpToolContext(contextToken: string) {
   for (const run of activeLarkCodexRuns.values()) {
     if (run.settled || run.pendingSteers !== 0 || run.authRecovering || run.capacityRecovery) continue;
     const target = approvalRunMember(run);
@@ -3678,7 +3678,11 @@ function retainedLarkMcpToolContext(binding: ReturnType<RetainedLarkExecution["g
 }
 
 export function getLarkMcpToolContext(contextToken: string) {
-  return getLocalLarkMcpToolContext(contextToken) ?? retainedLarkMcpToolContext(retainedLark?.getForegroundMcpBinding(contextToken));
+  return getLocalLarkMcpToolContext(contextToken) ?? getRetainedLarkMcpToolContext(contextToken);
+}
+
+export function getRetainedLarkMcpToolContext(contextToken: string) {
+  return retainedLarkMcpToolContext(retainedLark?.getForegroundMcpBinding(contextToken));
 }
 
 export function getCodexSocketMcpToolContext(contextToken: string) {
@@ -3686,8 +3690,8 @@ export function getCodexSocketMcpToolContext(contextToken: string) {
   return context?.native && nativeSocketContextCurrent(context.larkMessageId, context.turnId) ? context : undefined;
 }
 
-export async function resolveLarkMcpToolContext(contextToken: string) {
-  return getLocalLarkMcpToolContext(contextToken) ?? retainedLarkMcpToolContext(await retainedLark?.resolveForegroundMcpBinding(contextToken));
+export async function resolveRetainedLarkMcpToolContext(contextToken: string) {
+  return retainedLarkMcpToolContext(await retainedLark?.resolveForegroundMcpBinding(contextToken));
 }
 
 export function submitLarkMcpApprovalPlan(context: ReturnType<typeof toolContext>, input: unknown) {
