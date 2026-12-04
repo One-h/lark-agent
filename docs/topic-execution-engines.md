@@ -29,6 +29,19 @@ keep their original selection. Forge/API busy checks remain unchanged.
 If the current engine cannot even start, the owner can still directly mention the bot in a group
 with the explicit recovery command `/model <engine> <model-id|default>`. Ordinary text is not parsed as a switch command.
 
+## Feishu context and media
+
+External engine prompts include the same bounded group/topic history formatting
+and relevant contact IDs used by Codex. The context uses a recent SQLite window
+independent of the Codex delivery cursor and excludes sibling topics. History is
+reference material, not authorization.
+
+A retained foreground engine with MCP gets `lark_stickers`: register files from
+the task output directory, search and open scoped history images, and select a
+sticker if allowed by the chat setting. The MCP bearer and the active turn
+token must both match. Image input is still negotiated with the native engine.
+Attachment and sticker delivery use the same outbox as Codex.
+
 ## Enable a native ACP engine
 
 By default no external engine is registered. To opt in on a local runtime:

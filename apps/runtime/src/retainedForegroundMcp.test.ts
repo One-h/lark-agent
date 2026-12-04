@@ -9,7 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { config as conversationConfig, createNativeAcpExecutionEngine, enqueueLarkCodexReply, getLarkMcpToolContext, retainedForegroundMcpBearer,
-  RetainedExecutionClient, RetainedHostError, updateConversationExecutionSettings } from "@lark-agent/conversation-runtime";
+  RetainedExecutionClient, RetainedHostError, updateConversationExecutionSettings, uploadLarkStickers } from "@lark-agent/conversation-runtime";
 import { createRuntime } from "./index.js";
 
 async function until<T>(get: () => T | undefined | false, label: string): Promise<T> {
@@ -22,7 +22,7 @@ async function until<T>(get: () => T | undefined | false, label: string): Promis
   }
 }
 
-test("the original retained ACP prompt calls authenticated lark_tools after runtime restart", { timeout: 30_000 }, async () => {
+test("retained ACP uses scoped Feishu context and delivers staged media after restart", { timeout: 30_000 }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-foreground-"));
   const socketRoot = fs.mkdtempSync("/tmp/lark-fg-");
   const socketPath = path.join(socketRoot, "e.sock");
@@ -31,6 +31,7 @@ test("the original retained ACP prompt calls authenticated lark_tools after runt
   const client = new RetainedExecutionClient(retainedEngineHost);
   const launcher = path.join(root, "fixture.mjs");
   const marker = (name: string) => path.join(root, name);
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/OioAAAAASUVORK5CYII=";
   fs.writeFileSync(launcher, `#!${process.execPath}
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -41,17 +42,22 @@ import { StdioClientTransport } from ${JSON.stringify(import.meta.resolve("@mode
 assert(!process.env.LARK_AGENT_ENGINE_HOST_TOKEN && !process.env.LARK_AGENT_RUNTIME_TOKEN && !process.env.LARK_AGENT_MCP_TOKEN);
 const send = value => console.log(JSON.stringify({jsonrpc:"2.0", ...value}));
 const respond = (id, result) => send({id, result});
-let tools;
+let tools, media;
 const wait = async name => { while (!fs.existsSync(name)) await delay(20); };
 async function handle({id, method, params}) {
   if (method === "initialize") return respond(id, {protocolVersion:1});
   if (method === "session/new") {
-    assert.deepEqual(params.mcpServers.map(server => server.name), ["lark_tools"]);
+    assert.deepEqual(params.mcpServers.map(server => server.name), ["lark_tools", "lark_stickers"]);
     const [server] = params.mcpServers;
     const env = Object.fromEntries(server.env.map(({name, value}) => [name, value]));
     assert.deepEqual(Object.keys(env).sort(), ["LARK_AGENT_MCP_TOKEN", "LARK_AGENT_RUNTIME_URL"]);
     tools = new Client({name:"retained-acp-fixture", version:"1"});
     await tools.connect(new StdioClientTransport({command:server.command, args:server.args, env}));
+    const mediaServer = params.mcpServers[1];
+    const mediaEnv = Object.fromEntries(mediaServer.env.map(({name, value}) => [name, value]));
+    assert.deepEqual(Object.keys(mediaEnv).sort(), ["LARK_AGENT_MCP_TOKEN", "LARK_AGENT_RUNTIME_URL"]);
+    media = new Client({name:"fixture-media", version:"1"});
+    await media.connect(new StdioClientTransport({command:mediaServer.command, args:mediaServer.args, env:mediaEnv}));
     return respond(id, {sessionId:"original-native-session"});
   }
   if (method === "session/prompt") {
@@ -71,14 +77,42 @@ async function handle({id, method, params}) {
     const switched = await configCall({action:"set",engineId:"codex",model:"next-model"});
     assert.notEqual(switched.isError,true,JSON.stringify(switched.content));
     assert.deepEqual(JSON.parse(switched.content[0].text).effective,{engineId:"codex",model:"next-model"});
+    const prompt = params.prompt[0].text;
+    assert.match(prompt, /Topic fixture history/);
+    assert.match(prompt, /Fixture Member = ou_member/);
+    assert.match(prompt, /<at user_id=/);
+    assert.doesNotMatch(prompt, /Other topic private fixture|Other chat private fixture/);
+    const output = prompt.match(/attach_files 登记 (.+) 内的交付文件/)?.[1];
+    assert(output);
+    fs.writeFileSync(output + "/proof.txt", "fixture attachment");
+    fs.writeFileSync(output + "/proof.png", Buffer.from(${JSON.stringify(png)}, "base64"));
+    const mediaCall = (name,input,context_token=context) => media.callTool({name,arguments:{context_token,...input}});
+    assert.deepEqual((await media.listTools()).tools.map(x=>x.name).sort(),["attach_files","history_images_open","history_images_search","search","select"]);
+    assert.equal((await mediaCall("attach_files",{files:[{path:"proof.txt"}]},"X".repeat(32))).isError,true);
+    assert.equal((await mediaCall("attach_files",{files:[{path:"../secret"}]})).isError,true);
+    const staged = await mediaCall("attach_files",{files:[{path:"proof.txt"},{path:"proof.png"}]});
+    assert.equal(JSON.parse(staged.content[0].text).sent,false);
+    const images = await mediaCall("history_images_search",{});
+    assert.deepEqual(JSON.parse(images.content[0].text).images.map(x=>x.localId),[1]);
+    assert.equal((await mediaCall("history_images_open",{local_id:3,image_index:1})).isError,true);
+    const image = await mediaCall("history_images_open",{local_id:1,image_index:1});
+    assert(image.content.some(x=>x.type==="image" && x.data===${JSON.stringify(png)}));
+    const stickers = await mediaCall("search",{query:"fixture sticker"});
+    const sticker = JSON.parse(stickers.content[0].text).candidates[0].id;
+    assert.equal((await mediaCall("select",{sticker_id:sticker})).isError,false);
     fs.writeFileSync(${JSON.stringify(marker("ready"))}, "ready");
     await wait(${JSON.stringify(marker("continue"))});
     const result = await call({action:"dispatch", goal:"Research the isolated fixture", worker:{engine:"dsh"}});
     fs.writeFileSync(${JSON.stringify(marker("result.tmp"))}, JSON.stringify(result));
     fs.renameSync(${JSON.stringify(marker("result.tmp"))}, ${JSON.stringify(marker("result"))});
     await wait(${JSON.stringify(marker("finish"))});
+    const resumedImage = await mediaCall("history_images_open",{local_id:1,image_index:1});
+    assert(resumedImage.content.some(x=>x.type==="image"));
+    send({method:"session/update",params:{sessionId:"original-native-session",update:{sessionUpdate:"agent_message_chunk",
+      content:{type:"text",text:'<at user_id="ou_member"></at> Fixture answer'}}}});
+    await media.close();
     await tools.close();
-    return respond(id, {stopReason:"cancelled"});
+    return respond(id, {stopReason:"end_turn"});
   }
   if (method !== "session/cancel") throw new Error("Unexpected fixture request " + method);
 }
@@ -86,12 +120,23 @@ readline.createInterface({input:process.stdin}).on("line", line => {
   void handle(JSON.parse(line)).catch(error => {
     fs.writeFileSync(${JSON.stringify(marker("fixture-error"))}, error.message);
     process.exitCode = 1;
-    void tools?.close().finally(() => process.exit(1));
+    void Promise.all([tools?.close(), media?.close()]).finally(() => process.exit(1));
     if (!tools) process.exit(1);
   });
 });
 `, { mode: 0o700 });
 
+  const oldPath = process.env.PATH;
+  const bin = path.join(root, "bin"); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "lark-cli"), `#!${process.execPath}
+const fs=require("node:fs"),args=process.argv.slice(2);
+if(args.includes("+messages-resources-download")){
+  fs.writeFileSync(args[args.indexOf("--output")+1],Buffer.from(${JSON.stringify(png)},"base64"));
+  console.log("{}");
+} else {\n  const key=args.includes("--file")?"file":args.includes("--image")?"sticker":"image_post";\n  console.log(JSON.stringify({data:{image_key:"img_fixture_upload",message_id:"om_"+key}}));\n}
+`, { mode: 0o700 });
+  process.env.PATH = bin + path.delimiter + (oldPath ?? "");
+  const sent: string[] = [];
   const engine = createNativeAcpExecutionEngine("dsh", { launcher, models: [] });
   const setup = (port?: number) => createRuntime({ databasePath: path.join(root, "runtime.sqlite"), mode: "active", workspaceRoot: root,
     approverId: "ou_fixture", trustedSenderIds: ["ou_fixture"], runtimeToken: "fixture-runtime-token", executionEngines: [engine], retainedEngineHost, port,
@@ -101,7 +146,8 @@ readline.createInterface({input:process.stdin}).on("line", line => {
         engines: [{ id: "dsh", models: [], trusted: true, restricted: false }] } as T;
       return null as T;
     } },
-    textReplySender: () => ({ ok: true, messageId: "om_fixture_out", chatId: "oc_fixture", messageAt: null, messageType: "text" }),
+    textReplySender: (_id, text) => { sent.push(text); return { ok: true, messageId: "om_fixture_out", chatId: "oc_fixture", messageAt: null, messageType: "text" }; },
+
     progressSender: async () => ({ ok: true, messageId: "om_fixture_progress", chatId: "oc_fixture", messageAt: null, messageType: "interactive" }),
     progressUpdater: async () => ({ ok: true }), reactionSender: () => ({ ok: true }) });
   let runtime = setup();
@@ -130,16 +176,26 @@ readline.createInterface({input:process.stdin}).on("line", line => {
       VALUES(?,?,'oc_fixture','group','omt_fixture','ou_fixture','user','text','Explicitly delegate fixture research',1,'mention',1,'pending',?,'{}',?,?)`);
     const now = new Date().toISOString();
     insert.run(1, "om_seed", "answered", now, now);
+    insert.run(2, "om_other_chat", "answered", now, now);
+    insert.run(3, "om_other_topic", "answered", now, now);
+    const seed = runtime.store.db.prepare("UPDATE lark_messages SET message_type='post',content=?,chat_id=?,thread_id=?,sender_id='ou_member' WHERE id=?");
+    seed.run("Topic fixture history ![Image](img_fixture)", "oc_fixture", "omt_fixture", 1);
+    seed.run("Other chat private fixture ![Image](img_fixture)", "oc_other", "omt_fixture", 2);
+    seed.run("Other topic private fixture ![Image](img_fixture)", "oc_fixture", "omt_other", 3);
+    runtime.store.db.prepare("INSERT INTO contacts(open_id,name,created_at,updated_at) VALUES('ou_member','Fixture Member',?,?)").run(now, now);
+    uploadLarkStickers([{ fileName: "fixture.png", name: "fixture sticker", mimeType: "image/png", dataBase64: png }]);
     assert.equal(updateConversationExecutionSettings("oc_fixture", { engineId: "dsh", model: null }), "ok");
-    insert.run(2, "om_foreground", "skipped", now, now);
-    assert(enqueueLarkCodexReply(2));
-    const source = () => runtime.store.db.prepare("SELECT codex_turn_id,codex_session_id,codex_status FROM lark_messages WHERE id=2").get() as
+    insert.run(10, "om_foreground", "skipped", now, now);
+    assert(enqueueLarkCodexReply(10));
+    const source = () => runtime.store.db.prepare("SELECT codex_turn_id,codex_session_id,codex_status FROM lark_messages WHERE id=10").get() as
       { codex_turn_id: string; codex_session_id: string; codex_status: string };
     await until(() => {
       checkFixture();
       assert.notEqual(source().codex_status, "failed", "The foreground engine did not start");
       return fs.existsSync(marker("ready"));
     }, "the initial authenticated call");
+    assert.deepEqual(sent, []);
+    assert.equal(runtime.store.db.prepare("SELECT count(*) FROM lark_delivery_outbox").pluck().get(), 0);
     const original = source();
     assert.equal(original.codex_session_id, "original-native-session");
     assert.equal(original.codex_status, "running");
@@ -153,7 +209,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
     assert.notEqual(result.isError, true, result.content[0].text);
     assert.equal(JSON.parse(result.content[0].text).status, "approved");
     assert.deepEqual(runtime.store.db.prepare("SELECT message_id,sender_id,chat_id,trusted FROM lark_orchestration_tasks").all(),
-      [{ message_id: 2, sender_id: "ou_fixture", chat_id: "oc_fixture", trusted: 1 }]);
+      [{ message_id: 10, sender_id: "ou_fixture", chat_id: "oc_fixture", trusted: 1 }]);
     assert.deepEqual(source(), original);
     assert.equal(fs.readFileSync(marker("prompts"), "utf8"), "prompt\n");
 
@@ -165,11 +221,20 @@ readline.createInterface({input:process.stdin}).on("line", line => {
     assert.equal((await invoke(mcpBearer)).statusCode, 200);
     assert.equal(getLarkMcpToolContext(contextToken)?.turnId, original.codex_turn_id);
     conversationConfig.groupPrivacyEnforced = true;
-    try { assert.equal(getLarkMcpToolContext(contextToken), undefined); }
-    finally { conversationConfig.groupPrivacyEnforced = false; }
-    assert.deepEqual(await client.call({ method: "cancel", generation: hostStatus.generation, id: original.codex_turn_id }), { cancelled: true });
-    assert.equal(source().codex_status, "running");
+    const historyCall = () => runtime.app.inject({ method: "POST", url: "/v1/internal/history-images/search",
+      headers: { authorization: `Bearer ${mcpBearer}` }, payload: { contextToken, input: {} } });
+    try {
+      assert.equal(getLarkMcpToolContext(contextToken), undefined);
+      assert.equal((await historyCall()).statusCode, 409);
+    } finally { conversationConfig.groupPrivacyEnforced = false; }
+    fs.writeFileSync(marker("finish"), "finish");
+    const deliveries = () => runtime.store.db.prepare("SELECT kind,status FROM lark_delivery_outbox WHERE lark_message_id=10 ORDER BY id").all() as {kind:string;status:string}[];
+    await until(() => deliveries().filter(item => item.status === "sent").length === 3, "three original deliveries");
+    assert.deepEqual(deliveries(), [{kind:"image-post",status:"sent"},{kind:"media",status:"sent"},{kind:"media",status:"sent"}]);
+    assert.match(sent[0]!, /ou_member.*Fixture answer/);
+    assert.equal(sent.length, 1);
     assert.equal((await invoke(mcpBearer)).statusCode, 409);
+    assert.equal((await historyCall()).statusCode, 409);
   } finally {
     fs.writeFileSync(marker("finish"), "finish");
     await closeRuntime();
@@ -179,6 +244,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
       const kill = setTimeout(() => host?.kill("SIGKILL"), 7_000);
       try { await exited; } finally { clearTimeout(kill); }
     }
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(socketRoot, { recursive: true, force: true });
   }

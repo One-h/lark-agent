@@ -115,9 +115,14 @@ acceptance after an acknowledgement or native input observation, and checks
 native input IDs to reconstruct the final reply's target after reconnect.
 An ambiguous steer is never resubmitted or turned into a fresh prompt.
 Independent requests, detached turns, and hosted ACP still serialize input.
-Transient attachment or sticker state, legacy per-operation cards, and Lark MCP
-calls without receipt support are not reattached. The engine host itself cannot
-be hot restarted.
+Retained ACP foreground sessions can use the scoped `lark_stickers` MCP alongside
+`lark_tools`. History-image search and open stay within the source chat/topic.
+Registered output files and sticker selections are saved with the original
+turn, so they survive a Lark runtime restart. Files are revalidated and queued
+only on a normal final result; stickers also require a delivered text reply.
+An in-flight tool call itself is not replayed. Legacy per-operation cards and
+Lark MCP calls without receipt support are not reattached. The engine host
+itself cannot be hot restarted.
 
 Forge host operations on the independent Codex connection, using its stable
 MCP bearer and an updated Lark MCP helper, can recover

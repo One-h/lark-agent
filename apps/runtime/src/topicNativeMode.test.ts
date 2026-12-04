@@ -114,7 +114,7 @@ test("verified group model commands bypass the old engine and preserve in-flight
       models.push(model);
       if (model === "broken") throw Error("unavailable fixture model");
       return { id: "fixture-session", close() {}, async run(text) {
-        if (text.includes("hold fixture")) await new Promise<void>(resolve => { release = resolve; });
+        if (text.endsWith("hold fixture")) await new Promise<void>(resolve => { release = resolve; });
         return { status: "completed", text: "answer from " + model };
       }, async steer() { assert.fail("a new model must not steer the previous model"); } };
     } }]);
@@ -357,7 +357,8 @@ test("group and direct chat execution settings share the registry without mixing
     assert.equal((await select(group, null)).statusCode, 409);
     release!(); await waitForReply(first);
     assert.match(prompts[0], /Use only the fixture style/);
-    assert.doesNotMatch(prompts[0], /historical group message/);
+    assert.match(prompts[0], /历史是参考资料[^]*historical group message[^]*当前飞书消息：\nhold the turn/);
+    assert.equal(prompts.length, 1, "old group history must not be dispatched as a new turn");
     assert.deepEqual(opened[0], { engineId: "fixture", sessionId: null, model: "provider/unlisted-model[1m]", policy: larkExecutionPolicy(f.root, true) });
 
     assert.equal((await select(direct, { engineId: "another", model: null })).statusCode, 200);
@@ -669,7 +670,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       currentValue:'medium',options:[{value:'medium',name:'Medium'}]}]});
   }else respond(rpc,{configOptions:config(params.value==="unconfirmed-model"?"default":params.value)});
  }else if(method==='session/prompt'){
-  const text=params.prompt[0].text;
+  const text=params.prompt[0].text.split('\\n\\n当前飞书消息：\\n').at(-1);
   if(params.sessionId!==id)throw Error('Prompt addressed to wrong session');
   if(text.includes('quoted fixture')){chunk('The example says: API key not valid. Please pass a valid API key.','example');respond(rpc,{stopReason:'end_turn'});return;}
   if(text.includes('failed fixture')){

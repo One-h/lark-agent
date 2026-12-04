@@ -59,6 +59,7 @@ export async function listenRetainedExecutionHost(options: {
   socketPath: string; token: string; workspace: string; engines: readonly ExecutionEngine[];
   mcpServers?: Parameters<ExecutionEngine["open"]>[0]["mcpServers"];
   foregroundMcpServer?: NonNullable<Parameters<ExecutionEngine["open"]>[0]["mcpServers"]>[number];
+  foregroundMediaMcpServer?: NonNullable<Parameters<ExecutionEngine["open"]>[0]["mcpServers"]>[number];
   taskWorkspaces?: readonly string[];
   taskWorkspaceEngineIds?: readonly string[];
 }) {
@@ -117,7 +118,8 @@ export async function listenRetainedExecutionHost(options: {
         const fixedAvailable = pinnedWorkspace(options.workspace, fixedWorkspace);
         const fixed = capabilities(fixedAvailable && options.workspace, false);
         return send(200, { generation: hostGeneration, workspace: options.workspace,
-          engines: fixed.map(engine => fixedAvailable && supportsForegroundMcp(engine.id) ? { ...engine, foregroundLarkTools: true } : engine),
+          engines: fixed.map(engine => fixedAvailable && supportsForegroundMcp(engine.id)
+            ? { ...engine, foregroundLarkTools: true, foregroundMediaTools: Boolean(options.foregroundMediaMcpServer) } : engine),
           taskWorkspaces: [{ cwd: options.workspace, engines: fixed }, ...[...taskWorkspaces].flatMap(([cwd, identity]) => {
             const resolved = pinnedWorkspace(cwd, identity);
             return resolved ? [{ cwd, engines: capabilities(resolved, true) }] : [];
@@ -174,7 +176,8 @@ export async function listenRetainedExecutionHost(options: {
       const duration = call.deadline ? Date.parse(call.deadline) - Date.now() : undefined;
       if (duration !== undefined && (duration <= 0 || duration > 600_000)) return send(422, { error: "invalid execution deadline" });
       const start = { model: call.model, sessionId: call.sessionId, policy,
-        mcpServers: foregroundServer ? [foregroundServer] : task ? undefined : options.mcpServers,
+        mcpServers: foregroundServer ? [foregroundServer, ...(options.foregroundMediaMcpServer ? [options.foregroundMediaMcpServer] : [])]
+          : task ? undefined : options.mcpServers,
         retainedDispatch: {
           key: `lark-task:${hostGeneration}/${call.id}`,
           recordNativeIdentity: (identity: { sessionId: string; turnId: string | null }) => nativeIdentities.set(call.id, identity)

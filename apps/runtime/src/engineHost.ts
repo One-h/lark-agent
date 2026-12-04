@@ -59,8 +59,10 @@ const foregroundMcpServer = runtimeUrl ? {
   env: [{ name: "LARK_AGENT_RUNTIME_URL", value: runtimeUrl },
     { name: "LARK_AGENT_MCP_TOKEN", value: retainedForegroundMcpBearer(token) }]
 } : undefined;
+const foregroundMediaMcpServer = foregroundMcpServer && { ...foregroundMcpServer, name: "lark_stickers",
+  args: [foregroundMcpServer.args[0]!, fileURLToPath(new URL("../../../packages/mcp-stickers/src/index.ts", import.meta.url)), "--retained-foreground"] };
 const host = await listenRetainedExecutionHost({ socketPath, token, workspace, engines, taskWorkspaces,
-  taskWorkspaceEngineIds: tasksEnabled ? engines.map(engine => engine.descriptor.id) : [], foregroundMcpServer });
+  taskWorkspaceEngineIds: tasksEnabled ? engines.map(engine => engine.descriptor.id) : [], foregroundMcpServer, foregroundMediaMcpServer });
 let closing = false;
 function close() {
   if (closing) return;

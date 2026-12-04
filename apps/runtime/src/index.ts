@@ -38,7 +38,7 @@ import { parseLarkExecutionConfigs } from "@lark-agent/conversation-runtime";
 import { configuredTrustedExecutionEnabled, isTrustedLarkSender } from "@lark-agent/conversation-runtime";
 import { configuredLarkStickerUsageMode, groupMessageReactionChatIds, groupSpontaneousChatIds, groupSpontaneousReplyCooldownMs, groupSpontaneousReplyRate } from "@lark-agent/conversation-runtime";
 import { type LarkProgressSender, type LarkProgressUpdater } from "@lark-agent/conversation-runtime";
-import { runLarkAttachmentMcpTool } from "@lark-agent/conversation-runtime";
+import { runLarkAttachmentMcpTool, runRetainedLarkMediaTool } from "@lark-agent/conversation-runtime";
 import { approvalPlanToolName, confirmExternalLarkMcpTurn, confirmExternalLarkNativeTurn, getLarkMcpToolContext, larkMcpHostCapabilityId,
   boundedReadApprovalPlan, listLarkMcpTools, setExternalNativeApprovalHandler, setWholeTurnNativeApprovalHandler, submitLarkMcpApprovalPlan,
   approvalStatusToolName, readLarkMcpApprovalStatus, supplementalReadScope, wholeTurnScope } from "@lark-agent/conversation-runtime";
@@ -1261,6 +1261,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const codexBearer = config.codexSocket ? codexForegroundMcpBearer(config.runtimeToken) : undefined;
   const codexSocketMcp = (request: FastifyRequest) => Boolean(codexBearer && request.headers.authorization === `Bearer ${codexBearer}`)
     && ["127.0.0.1", "::1"].includes(request.ip);
+  const localRetainedMcp = (request: FastifyRequest) => retainedMcp(request) && ["127.0.0.1", "::1"].includes(request.ip);
   const authenticatedMcp = (request: FastifyRequest) => (request.headers.authorization === `Bearer ${mcpToken}` || retainedMcp(request))
     && ["127.0.0.1", "::1"].includes(request.ip);
   app.get("/v1/internal/mcp/tools", async (request, reply) => {
@@ -1437,12 +1438,14 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     return reply.code(result.success ? 200 : 409).send(result);
   });
   app.post("/v1/internal/attachments/register", async (request, reply) => {
-    if (request.headers.authorization !== `Bearer ${attachmentRuntimeToken}` || !["127.0.0.1", "::1"].includes(request.ip)) return reply.code(403).send({ error: "local runtime token required" });
+    const retained = localRetainedMcp(request);
+    if (!retained && (request.headers.authorization !== `Bearer ${attachmentRuntimeToken}` || !["127.0.0.1", "::1"].includes(request.ip))) return reply.code(403).send({ error: "local runtime token required" });
     const payload = request.body as { contextToken?: unknown; input?: unknown } | null;
     if (!payload || Object.keys(payload).some(key => !["contextToken", "input"].includes(key))
       || typeof payload.contextToken !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(payload.contextToken)
       || !payload.input || typeof payload.input !== "object" || Array.isArray(payload.input)) return reply.code(400).send({ error: "invalid attachment MCP request" });
-    const result = runLarkAttachmentMcpTool(payload.contextToken, payload.input as Record<string, unknown>);
+    const input = payload.input as Record<string, unknown>;
+    const result = retained ? await runRetainedLarkMediaTool(payload.contextToken, "attach", input) : runLarkAttachmentMcpTool(payload.contextToken, input);
     return reply.code(result.success ? 200 : 409).send(result);
   });
   app.post("/v1/internal/stickers/:tool", async (request, reply) => {
@@ -1453,16 +1456,21 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if ((tool !== "search" && tool !== "select") || typeof payload?.contextToken !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(payload.contextToken) || !payload.input || typeof payload.input !== "object" || Array.isArray(payload.input)) {
       return reply.code(400).send({ error: "invalid sticker MCP request" });
     }
-    const result = runLarkStickerMcpTool(payload.contextToken, tool, payload.input as Record<string, unknown>, external);
+    const input = payload.input as Record<string, unknown>;
+    const result = localRetainedMcp(request) ? await runRetainedLarkMediaTool(payload.contextToken, tool === "search" ? "sticker_search" : "sticker_select", input)
+      : runLarkStickerMcpTool(payload.contextToken, tool, input, external);
     return reply.code(result.success ? 200 : 409).send(result);
   });
   app.post("/v1/internal/history-images/:tool", async (request, reply) => {
-    if (!config.runtimeToken || !authenticated(request) || !["127.0.0.1", "::1"].includes(request.ip)) return reply.code(403).send({ error: "local runtime token required" });
+    const retained = localRetainedMcp(request);
+    if (!retained && (!config.runtimeToken || !authenticated(request) || !["127.0.0.1", "::1"].includes(request.ip))) return reply.code(403).send({ error: "local runtime token required" });
     const tool = (request.params as { tool?: unknown }).tool;
     const payload = request.body as { contextToken?: unknown; input?: unknown } | null;
     if ((tool !== "search" && tool !== "open") || typeof payload?.contextToken !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(payload.contextToken)
       || !payload.input || typeof payload.input !== "object" || Array.isArray(payload.input)) return reply.code(400).send({ error: "invalid history image MCP request" });
-    const result = await runLarkHistoryImageMcpTool(payload.contextToken, tool, payload.input as Record<string, unknown>);
+    const input = payload.input as Record<string, unknown>;
+    const result = retained ? await runRetainedLarkMediaTool(payload.contextToken, tool === "search" ? "history_search" : "history_open", input)
+      : await runLarkHistoryImageMcpTool(payload.contextToken, tool, input);
     return reply.code(result.success ? 200 : 409).send(result);
   });
   app.get("/v1/events", async (request) => { const afterId = Number((request.query as { after_id?: string }).after_id) || 0; return { messages: store.db.prepare("SELECT id, message_id, chat_id, codex_status, reply_status, codex_last_heartbeat_at, codex_finished_at FROM lark_messages WHERE id>? ORDER BY id LIMIT 200").all(afterId), receipts: store.db.prepare("SELECT id, lark_message_id, turn_id, status, delivery_status, delivery_error, created_at, updated_at FROM lark_execution_receipts WHERE id>? ORDER BY id LIMIT 200").all(afterId), deliveries: store.db.prepare("SELECT id, lark_message_id, kind, status, attempts, next_attempt_at, last_error, sent_at, created_at FROM lark_delivery_outbox WHERE id>? ORDER BY id LIMIT 200").all(afterId) }; });

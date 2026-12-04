@@ -125,14 +125,17 @@ export class RetainedLarkExecution {
     return this.client.foregroundMcpContextToken(binding.generation, binding.turn_id);
   }
 
-  async start(input: Source & { prompt: string; images?: EngineImage[]; model: string | null; sessionId: string | null; larkTools?: boolean }, trace: AcpDispatchDiagnostic): Promise<void> {
+  async start(input: Source & { prompt: string; images?: EngineImage[]; model: string | null; sessionId: string | null; larkTools?: boolean;
+    mediaInstructions?: () => string }, trace: AcpDispatchDiagnostic): Promise<void> {
     trace.stage = "host_status";
     const host = await this.client.call<RetainedHostStatus>({ method: "status" }, this.lifetime.signal);
     if (host.workspace !== this.hooks.workspace()) throw new DispatchRefusal("workspace_mismatch");
     this.lifetime.signal.throwIfAborted();
     const foreground = input.larkTools && host.engines?.some(engine => engine.id === input.engineId && engine.foregroundLarkTools === true);
     const acceptsImages = host.engines?.some(e => e.id === input.engineId && e.imageInput);
-    const text = input.images?.length && !acceptsImages ? unicodeSafePrefix(input.prompt, 24_000 - unavailableEngineImages.length) + unavailableEngineImages : input.prompt;
+    const media = foreground && host.engines?.some(e => e.id === input.engineId && e.foregroundMediaTools) ? input.mediaInstructions?.() ?? "" : "";
+    const suffix = (input.images?.length && !acceptsImages ? unavailableEngineImages : "") + (media ? "\n\n" + media : "");
+    const text = unicodeSafePrefix(input.prompt, 24_000 - suffix.length) + suffix;
     const turnId = randomUUID();
     const deadline = new Date(Date.now() + (input.trusted ? 180_000 : 600_000)).toISOString();
     trace.stage = "admission";

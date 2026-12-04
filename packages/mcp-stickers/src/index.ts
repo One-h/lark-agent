@@ -10,8 +10,9 @@ if (!["127.0.0.1", "localhost", "::1"].includes(runtimeUrl.hostname) || runtimeU
   throw new Error("Lark sticker MCP requires a loopback HTTP runtime URL");
 }
 const stickersOnly = process.argv.includes("--stickers-only");
-const runtimeToken = (stickersOnly ? process.env.LARK_AGENT_MCP_TOKEN : process.env.LARK_AGENT_RUNTIME_TOKEN)?.trim() ?? "";
-if (stickersOnly && !runtimeToken) throw new Error("External sticker MCP requires a local MCP token");
+const retained = process.argv.includes("--retained-foreground");
+const runtimeToken = (stickersOnly || retained ? process.env.LARK_AGENT_MCP_TOKEN : process.env.LARK_AGENT_RUNTIME_TOKEN)?.trim() ?? "";
+if ((stickersOnly || retained) && !runtimeToken) throw new Error("External sticker MCP requires a local MCP token");
 
 function mcpContent(items: RuntimeContentItem[]): CallToolResult["content"] {
   const content: CallToolResult["content"] = [];
@@ -43,7 +44,7 @@ async function callRuntime(route: string, contextToken: string, input: Record<st
 }
 
 const server = new McpServer({ name: "lark-stickers", version: "0.1.0" });
-if (!stickersOnly) server.registerTool("owner_assist_decision", {
+if (!stickersOnly && !retained) server.registerTool("owner_assist_decision", {
   title: "判断群内协同回复及核对本人新增发言",
   description: "仅用于真正 @ 指定对象的当前群消息。先提交 handle/owner_required/ignore；最终草稿准备好后再次提交 handle 和 reply。若返回 owner_context_updated，保留草稿并结合本人发言重新判断，不能直接取消。ready 才能公开；owner_required 仅私下草稿，不批准执行。",
   inputSchema: z.object({ context_token: z.string().regex(/^[A-Za-z0-9_-]{32}$/),

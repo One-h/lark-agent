@@ -8,7 +8,8 @@ export { retainedForegroundMcpBearer, retainedForegroundMcpPrompt } from "./reta
 
 export type RetainedHostConfig = { socketPath: string; token: string; engineIds: readonly string[] };
 export type RetainedTurnSnapshot = NonNullable<ReturnType<RetainedExecutionTurns["attach"]>> & { foregroundLarkToolsActive?: boolean };
-export type RetainedHostStatus = { generation: string; workspace: string; engines?: readonly { id: string; foregroundLarkTools?: boolean; imageInput?: boolean }[] };
+export type RetainedHostStatus = { generation: string; workspace: string; engines?: readonly { id: string; foregroundLarkTools?: boolean;
+  foregroundMediaTools?: boolean; imageInput?: boolean }[] };
 
 export class RetainedHostError extends Error {
   constructor(readonly status: number) { super(`Retained engine host returned HTTP ${status}`); }
