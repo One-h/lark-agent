@@ -1,20 +1,43 @@
 import { randomUUID } from "node:crypto";
-import { appSettingValue, config, conversationCodexModelSettings, db, setAppSettingValue, setConversationCodexModel, type LarkMessageRow } from "./context.js";
-import { ExecutionEngineRegistry, type ExecutionEngine, type ExecutionEngineRoute, type LarkExecutionPolicy } from "./executionEngines.js";
+import { appSettingValue, config, configuredLarkCodexModel, conversationCodexModelSettings, db, setAppSettingValue, setConversationCodexModel, validLarkCodexModel, type LarkMessageRow } from "./context.js";
+import { ExecutionEngineRegistry, adapterCapabilities, type EngineCatalogEntry, type ExecutionEngine, type ExecutionEngineRoute, type LarkExecutionPolicy } from "./executionEngines.js";
 
 export type StoredTopicExecutionRoute = ExecutionEngineRoute & { bindingId: string; afterMessageId: number };
 type StoredRoute = StoredTopicExecutionRoute;
 export type ExternalExecutionRoute = StoredRoute & { conversation?: true };
-let registry = new ExecutionEngineRegistry();
 
-export function configureTopicExecutionEngines(engines: readonly ExecutionEngine[]): void {
+let registry = new ExecutionEngineRegistry();
+let bootDefaultExecution: ExecutionEngineRoute | undefined;
+let defaultAfterMessageId = 0;
+
+export const validExternalExecutionModel = (model: string) => /^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,119}$/.test(model);
+
+export function configureTopicExecutionEngines(engines: readonly ExecutionEngine[], globalDefault?: ExecutionEngineRoute): void {
   const next = new ExecutionEngineRegistry();
   for (const engine of engines) next.register(engine);
   registry = next;
+  bootDefaultExecution = globalDefault?.engineId === "codex" ? undefined : globalDefault;
+  defaultAfterMessageId = 0;
+}
+
+export function anchorDefaultExecutionRoute(): void {
+  if (!db?.open) return;
+  const active = activeDefaultExternalExecution();
+  if (!active) return;
+  // Capture before starting the listener or recovering queued work. Inherited
+  // routing only handles new admissions, including after rollback or restart.
+  defaultAfterMessageId = (db.prepare("SELECT MAX(id) AS id FROM lark_messages WHERE direction='inbound'")
+    .get() as { id: number | null }).id ?? 0;
 }
 
 const routeKey = (chatId: string, threadId: string) => `topicExecution:${JSON.stringify([chatId, threadId])}`;
 const conversationRouteKey = (chatId: string) => `conversation.execution:${chatId}`;
+const pinCodexKey = (chatId: string) => `conversation.pinCodex:${chatId}`;
+const defaultEngineKey = "execution.defaultEngine";
+const defaultModelKey = "execution.defaultModel";
+const defaultAfterKey = "execution.defaultAfterMessageId";
+const approvalReviewerEngineKey = "execution.approvalReviewerEngine";
+const approvalReviewerModelKey = "execution.approvalReviewerModel";
 export const topicEngineSessionKey = (route: ExternalExecutionRoute, policy: LarkExecutionPolicy, threadId: string | null) =>
   `topicExecutionSession:${JSON.stringify([route.bindingId, policy.trustScope, policy.cwd, ...(route.conversation ? [threadId] : [])])}`;
 
@@ -27,12 +50,102 @@ function readRoute(key: string): StoredRoute | null {
   return data;
 }
 
+function activeDefaultExternalExecution(): (ExecutionEngineRoute & { afterMessageId: number }) | undefined {
+  if (db?.open) {
+    const storedEngine = appSettingValue(defaultEngineKey)?.trim() ?? "";
+    if (storedEngine) {
+      if (storedEngine === "codex") return undefined;
+      const storedModel = appSettingValue(defaultModelKey)?.trim() || null;
+      const after = Number(appSettingValue(defaultAfterKey) || "0");
+      return { engineId: storedEngine, model: storedModel, afterMessageId: Number.isSafeInteger(after) ? after : 0 };
+    }
+  }
+  return bootDefaultExecution ? { ...bootDefaultExecution, afterMessageId: defaultAfterMessageId } : undefined;
+}
+
+export function getGlobalDefaultExecutionRoute(): ExecutionEngineRoute {
+  const external = activeDefaultExternalExecution();
+  if (external) return { engineId: external.engineId, model: external.model };
+  return { engineId: "codex", model: configuredLarkCodexModel() };
+}
+
+export function getApprovalReviewerExecutionRoute(): ExecutionEngineRoute {
+  if (db?.open) {
+    const storedEngine = appSettingValue(approvalReviewerEngineKey)?.trim() ?? "";
+    const storedModel = appSettingValue(approvalReviewerModelKey)?.trim() || null;
+    if (storedEngine) return { engineId: storedEngine, model: storedModel };
+  }
+  const envEngine = process.env.LARK_AGENT_APPROVAL_REVIEWER_ENGINE?.trim();
+  const envModel = process.env.LARK_AGENT_APPROVAL_REVIEWER_MODEL?.trim() || null;
+  if (envEngine) return { engineId: envEngine, model: envModel };
+  return { engineId: "codex", model: appSettingValue("turnAutoApprovalModel")?.trim() || "gpt-6.1-sol" };
+}
+
+export function updateGlobalDefaultExecutionRoute(route: ExecutionEngineRoute): "ok" | "unavailable" | "invalid" {
+  if (route.engineId !== "codex" && !registry.resolve(route)) return "unavailable";
+  if (route.model !== null && (route.engineId === "codex" ? !validLarkCodexModel(route.model) : !validExternalExecutionModel(route.model))) {
+    return "invalid";
+  }
+  const latest = (db.prepare("SELECT MAX(id) AS id FROM lark_messages WHERE direction='inbound'").get() as { id: number | null }).id ?? 0;
+  db.transaction(() => {
+    setAppSettingValue(defaultEngineKey, route.engineId);
+    setAppSettingValue(defaultModelKey, route.model ?? "");
+    setAppSettingValue(defaultAfterKey, String(latest));
+    if (route.engineId === "codex" && route.model) {
+      setAppSettingValue("codexModel", route.model);
+    }
+  })();
+  defaultAfterMessageId = latest;
+  return "ok";
+}
+
+export function updateApprovalReviewerExecutionRoute(route: ExecutionEngineRoute): "ok" | "unavailable" | "unsupported" | "invalid" {
+  if (route.engineId !== "codex") {
+    const engine = registry.resolve(route);
+    if (!engine) return "unavailable";
+    if (!adapterCapabilities(engine).structuredOutput) return "unsupported";
+  }
+  if (route.model !== null && (route.engineId === "codex" ? !validLarkCodexModel(route.model) : !validExternalExecutionModel(route.model))) {
+    return "invalid";
+  }
+  db.transaction(() => {
+    setAppSettingValue(approvalReviewerEngineKey, route.engineId);
+    setAppSettingValue(approvalReviewerModelKey, route.model ?? "");
+    if (route.engineId === "codex" && route.model) {
+      setAppSettingValue("turnAutoApprovalModel", route.model);
+    }
+  })();
+  return "ok";
+}
+
+export function listRegisteredEngineCatalog(): EngineCatalogEntry[] {
+  return registry.inspect();
+}
+
+export function listRegisteredEngines(): ExecutionEngine[] {
+  return registry.entries();
+}
+
 export function topicExecutionRoute(chatId: string | null, threadId: string | null): StoredRoute | null {
   return chatId && threadId ? readRoute(routeKey(chatId, threadId)) : null;
 }
 
 function conversationExecutionRoute(chatId: string | null): StoredRoute | null {
   return chatId ? readRoute(conversationRouteKey(chatId)) : null;
+}
+
+function externalConversationRoute(chatId: string | null): StoredRoute | null {
+  if (!chatId) return null;
+  const stored = conversationExecutionRoute(chatId);
+  if (stored) return stored;
+  const fallback = activeDefaultExternalExecution();
+  if (!fallback || conversationCodexModelSettings(chatId).override || appSettingValue(pinCodexKey(chatId)) === "true") return null;
+  return {
+    engineId: fallback.engineId,
+    model: fallback.model,
+    bindingId: JSON.stringify(["default", chatId, fallback.engineId, fallback.model]),
+    afterMessageId: fallback.afterMessageId
+  };
 }
 
 const selection = (route: ExecutionEngineRoute | null) =>
@@ -42,8 +155,13 @@ const available = (route: ExecutionEngineRoute) => route.engineId === "codex" ||
 export function getConversationExecutionSettings(chatId: string) {
   const external = selection(conversationExecutionRoute(chatId));
   const codexModel = conversationCodexModelSettings(chatId);
-  const override = external ?? (codexModel.override ? { engineId: "codex", model: codexModel.override } : null);
-  const effective = external ?? { engineId: "codex", model: codexModel.effectiveModel };
+  const pinnedCodex = Boolean(chatId && appSettingValue(pinCodexKey(chatId)) === "true");
+  const override = external ?? (codexModel.override || pinnedCodex ? { engineId: "codex", model: codexModel.override } : null);
+  const defaultExternal = activeDefaultExternalExecution();
+  const effective = override?.engineId === "codex"
+    ? { engineId: "codex", model: override.model ?? codexModel.globalModel }
+    : override
+      ?? (defaultExternal ? { engineId: defaultExternal.engineId, model: defaultExternal.model } : { engineId: "codex", model: codexModel.effectiveModel });
   return { override, effective, available: available(effective), engines: registry.list(), codexModel };
 }
 
@@ -98,8 +216,10 @@ function changeConversationRoute(chatId: string, route: ExecutionEngineRoute | n
   const previous = conversationExecutionRoute(chatId);
   if (external && !available(external)) return "unavailable";
   if (external && previous?.engineId === external.engineId && previous.model === external.model) return "ok";
-  if (!previous && !external && conversationCodexModelSettings(chatId).override === (route?.model ?? null)) return "ok";
-  if (!pinActive && (previous || external) && db.prepare("SELECT 1 FROM lark_messages WHERE chat_id=? AND codex_status IN ('queued','running') LIMIT 1").get(chatId)) return "busy";
+  const wasPinnedCodex = appSettingValue(pinCodexKey(chatId)) === "true";
+  if (!previous && !external && !wasPinnedCodex && !activeDefaultExternalExecution() && conversationCodexModelSettings(chatId).override === (route?.model ?? null)) return "ok";
+  if (!pinActive && (previous || external || externalConversationRoute(chatId) || !route && activeDefaultExternalExecution())
+    && db.prepare("SELECT 1 FROM lark_messages WHERE chat_id=? AND codex_status IN ('queued','running') LIMIT 1").get(chatId)) return "busy";
   db.transaction(() => {
     if (pinActive) {
       const snapshot: GroupSnapshot = { route: previous, codexModel: conversationCodexModelSettings(chatId).effectiveModel };
@@ -110,8 +230,12 @@ function changeConversationRoute(chatId: string, route: ExecutionEngineRoute | n
       // Each engine keeps its own native conversation when switching away and back.
       const bindingId = JSON.stringify(["conversation", chatId, external.engineId, external.model === null]);
       setAppSettingValue(conversationRouteKey(chatId), JSON.stringify({ ...external, bindingId, afterMessageId: latest.id ?? 0 }));
+      if (wasPinnedCodex) setAppSettingValue(pinCodexKey(chatId), "");
     } else {
       if (previous) setAppSettingValue(conversationRouteKey(chatId), "");
+      // Older runtimes ignore this marker and continue to route the chat to Codex.
+      if (route?.engineId === "codex" && route.model === null) setAppSettingValue(pinCodexKey(chatId), "true");
+      else if (wasPinnedCodex) setAppSettingValue(pinCodexKey(chatId), "");
       setConversationCodexModel(chatId, route?.model ?? null);
     }
   })();

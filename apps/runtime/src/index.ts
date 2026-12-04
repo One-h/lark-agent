@@ -28,7 +28,7 @@ import { registerPersonaRoutes } from "./personaRoutes.js";
 import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
 import { registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
 import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
-import { configuredNativeAcpEngines, configureTopicExecutionEngines, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine } from "@lark-agent/conversation-runtime";
+import { anchorDefaultExecutionRoute, configuredClaudeNativeEngines, configuredNativeAcpEngines, configureTopicExecutionEngines, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
 import { registerApprovalHistoryRoutes } from "./approvalHistory.js";
 import { mountStickerLibraryPlugin } from "./plugins/stickerLibraryPlugin.js";
 import { createLarkAuthProbe, createLarkCliProbe } from "./health.js";
@@ -1560,9 +1560,13 @@ if (process.argv[1]?.endsWith("index.ts")) {
     engineIds: (process.env.LARK_AGENT_ENGINE_HOST_ENGINES ?? "").split(",").map(id => id.trim()).filter(Boolean)
   } : undefined;
   delete process.env.LARK_AGENT_ENGINE_HOST_TOKEN;
-  // The old pilot launcher must never be promoted to native workspace access implicitly.
-  const executionEngines = configuredNativeAcpEngines(process.env, id =>
-    console.warn(`Native ACP engine ${id} is unavailable: check the configured launcher`));
+  // Native first-class CLI drivers take precedence over ACP bridges if sharing an ID.
+  const nativeClaudeEngines = configuredClaudeNativeEngines(process.env, id =>
+    console.warn(`Native Claude engine ${id} is unavailable: check the configured launcher`));
+  const nativeIds = new Set(nativeClaudeEngines.map(engine => engine.descriptor.id));
+  const acpEngines = configuredNativeAcpEngines(process.env, id =>
+    console.warn(`Native ACP engine ${id} is unavailable: check the configured launcher`)).filter(engine => !nativeIds.has(engine.descriptor.id));
+  const executionEngines = [...nativeClaudeEngines, ...acpEngines];
   const configuredPayload = process.env.LARK_AGENT_CODEX_SOCKET_MAX_PAYLOAD_MIB;
   const runtime = createRuntime({ executionEngines, retainedEngineHost, codexSocket: process.env.LARK_AGENT_CODEX_APP_SERVER_SOCKET,
     taskOrchestrationEnabled: process.env.LARK_AGENT_TASK_ORCHESTRATION === "1",

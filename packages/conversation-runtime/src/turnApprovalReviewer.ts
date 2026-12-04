@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { CodexAppServerClient, unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
 import type { ApprovalPrecedent, ModelApprovalDecision, TurnApprovalInput } from "./turnAutoApproval.js";
+import { adapterCapabilities, type ExecutionEngine } from "./executionEngines.js";
+import { runStructuredOutputWithEngine } from "./universalCapabilities.js";
 import { redactReplyValues } from "./replySanitization.js";
 import { maxReviewedOperationChars } from "./approvalPlan.js";
 
@@ -143,4 +145,37 @@ export async function reviewTurnWithCodex(input: TurnApprovalInput, history: App
     client.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }
+}
+
+/**
+ * Engine-agnostic approval review entrypoint powered by L2 universal structured output:
+ * uses native `--json-schema` when supported by the L1 driver and falls back to strict
+ * JSON-schema prompting + validation + 1-shot repair retry on every other CLI.
+ */
+export async function reviewTurnWithEngine(
+  engine: ExecutionEngine,
+  input: TurnApprovalInput,
+  history: ApprovalPrecedent[],
+  signal: AbortSignal,
+  model: string | null = null,
+  prompt = defaultTurnApprovalPrompt
+): Promise<ModelApprovalDecision> {
+  if (signal.aborted) throw new Error("Approval review cancelled");
+  if (!adapterCapabilities(engine).structuredOutput) {
+    throw new Error(`Engine ${engine.descriptor.id} does not declare structuredOutput capability`);
+  }
+  const instructions = turnApprovalThreadInstructions(prompt, input.wholeTask);
+  const reviewPrompt = [
+    instructions.baseInstructions,
+    instructions.developerInstructions,
+    `输入 JSON：\n${turnApprovalModelPrompt(input, history)}`
+  ].join("\n\n");
+  return await runStructuredOutputWithEngine(engine, {
+    prompt: reviewPrompt,
+    schema: outputSchema,
+    parse: parseTurnApprovalDecision,
+    signal,
+    model,
+    reasoningEffort: "low"
+  });
 }

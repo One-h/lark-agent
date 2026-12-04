@@ -5,9 +5,9 @@ import { AcpExecutionError, agyFailureNotice, classifyAcpError, type AcpFailure 
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type LoadSessionResponse, type NewSessionResponse, type PromptResponse, type ResumeSessionResponse, type SetSessionConfigOptionResponse, type ToolKind } from "@agentclientprotocol/sdk";
 import { maxReviewedOperationChars } from "./approvalPlan.js";
-import type { ExecutionEngine, ExecutionEngineEvent, ExecutionWorkStage, LarkExecutionPolicy } from "./executionEngines.js";
-
-import { unavailableEngineImages, type EngineImage } from "./executionEngines.js";
+import { builtinAcpDialects, createGenericAcpDialect, type AcpDialect } from "./acpDialects.js";
+import { unavailableEngineImages, type AdapterCapabilities, type AdapterCapabilityModes, type EngineImage, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionReasoningEffort, type ExecutionWorkStage, type LarkExecutionPolicy } from "./executionEngines.js";
+import { normalizeReasoningEffort, reasoningEffortPromptDirective, stageUniversalImages } from "./universalCapabilities.js";
 
 export function acpPromptContent(text: string, images: EngineImage[] = [], acceptsImages = false) {
   return [{ type: "text" as const, text: text + (images.length && !acceptsImages ? unavailableEngineImages : "") },
@@ -21,7 +21,7 @@ function unsafeMode(options: ConfigOptions | null | undefined) {
   const modes = selectors(options, "mode");
   return modes.length > 1 || modes.some(mode => mode.type !== "select" || mode.currentValue !== "default");
 }
-function confirmedModel(engine: NativeAcpEngineId, requested: string, actual: string, options: ConfigOptions): boolean {
+function confirmedModel(engine: string, requested: string, actual: string, options: ConfigOptions): boolean {
   if (actual === requested) return true;
   if (engine !== "agy" || !actual) return false;
   // AGY normalizes a compound selection into two independent config values.
@@ -72,7 +72,7 @@ function orderedJson(value: unknown): unknown {
   return value;
 }
 
-function permissionOperation(engineId: NativeAcpEngineId, tool: PermissionTool, knownName?: string): { name: string; text: string } | undefined {
+function permissionOperation(engineId: string, tool: PermissionTool, knownName?: string): { name: string; text: string } | undefined {
   const meta = tool._meta?.claudeCode as { toolName?: unknown } | undefined;
   const streamedName = engineId === "claude" || engineId === "opencode" ? knownName : undefined;
   const name = tool.name ?? (engineId === "claude" && typeof meta?.toolName === "string" ? meta.toolName : streamedName ?? tool.title);
@@ -84,30 +84,70 @@ function permissionOperation(engineId: NativeAcpEngineId, tool: PermissionTool, 
   } catch { return; }
 }
 
-export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, options: { launcher: string; models: string[]; restrictedLauncher?: string }): ExecutionEngine {
-  const profile = profiles[engineId];
+export function createAcpExecutionEngine(
+  dialect: AcpDialect,
+  options: { launcher: string; models: string[]; restrictedLauncher?: string }
+): ExecutionEngine {
+  const engineId = dialect.id;
+  const profile = { label: dialect.label, args: dialect.baseArgs, env: dialect.envPassthrough };
   const launcher = executable(options.launcher);
   const restrictedLauncher = options.restrictedLauncher ? executable(options.restrictedLauncher) : undefined;
   if (restrictedLauncher === launcher) throw new Error("Restricted ACP requires a distinct operator-managed executable");
   const supportsPolicy = (policy: LarkExecutionPolicy) => supportsNativeAcpPolicy(policy)
     || Boolean(restrictedLauncher && policy.trustScope === "untrusted" && policy.sandbox === "read-only" && policy.approvalPolicy === "on-request");
+  const hasRestricted = Boolean(restrictedLauncher);
+  const capabilities: AdapterCapabilities = {
+    imageInput: true,
+    mcpServers: true,
+    sameTurnSteer: true,
+    nativeApproval: hasRestricted,
+    restrictedSandbox: hasRestricted,
+    reasoningEffort: true,
+    sessionResume: dialect.capabilities?.sessionResume ?? true,
+    structuredOutput: true
+  };
+  const capabilityModes: AdapterCapabilityModes = {
+    imageInput: "native",
+    mcpServers: "native",
+    sameTurnSteer: dialect.capabilities?.sameTurnSteer ? "native" : "l2-universal",
+    nativeApproval: "native",
+    restrictedSandbox: "native",
+    reasoningEffort: dialect.capabilities?.reasoningEffort ? "native" : "l2-universal",
+    sessionResume: "native",
+    structuredOutput: "l2-universal"
+  };
   return {
     descriptor: { id: engineId, label: profile.label, models: [...new Set(options.models)] },
+    driverKind: "acp",
+    dialect: engineId,
+    capabilities,
+    capabilityModes,
     supportsLarkMcp: true,
     supportsImageInput: true,
-    supportsNativeApproval: Boolean(restrictedLauncher),
+    supportsNativeApproval: hasRestricted,
     supportsPolicy,
-    async open({ sessionId, model, policy, signal, mcpServers, authorizeNative }) {
+    async probe() {
+      try {
+        executable(launcher);
+        if (restrictedLauncher) executable(restrictedLauncher);
+        return { ok: true, models: [...new Set(options.models)] };
+      } catch (error) {
+        return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    async open({ sessionId, model, policy, signal, mcpServers, authorizeNative, reasoningEffort }) {
       signal.throwIfAborted();
       const restricted = policy.trustScope === "untrusted";
-      const requireDefaultMode = restricted && (engineId === "claude" || engineId === "agy");
+      const requireDefaultMode = restricted && (dialect.requireDefaultModeWhenRestricted === true || engineId === "claude" || engineId === "agy");
       if (!supportsPolicy(policy) || restricted && !authorizeNative) throw new Error(`${profile.label} cannot enforce this execution policy`);
       const { cwd } = policy;
       if (!path.isAbsolute(cwd) || !statSync(cwd).isDirectory()) throw new Error("Invalid shared workspace");
-      const env = Object.fromEntries(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", ...profile.env]
+      const env = Object.fromEntries(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        ...profile.env]
         .flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
       if (restricted && engineId === "dsh") env.DSH_PERMISSION_MODE = "read-only";
-      const args = restricted && engineId === "agy" ? [...profile.args, "--sandbox"] : profile.args;
+      const args = restricted && engineId === "agy" ? [...profile.args, "--sandbox"] : [...profile.args];
       const child = spawn(restricted ? restrictedLauncher! : launcher, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
       let stderr = "", stage: AcpFailure["stage"] = "initialize", forced: AcpExecutionError | undefined;
       child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
@@ -249,20 +289,62 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
           || (session.modes && session.modes.currentModeId !== "default")
           || unsafeMode(options)
         )) throw new AcpExecutionError({ stage, code: "policy" });
+        let latestOptions = options;
+        let nativeEffortApplied = false;
         if (model) {
           stage = "model";
           const candidates = selectors(options, "model");
           const option = candidates[0];
           if (candidates.length !== 1 || option?.type !== "select" || options?.filter(item => item.id === option.id).length !== 1)
             throw new AcpExecutionError({ stage, code: "selector" });
-          const result = await peer.request<SetSessionConfigOptionResponse>("session/set_config_option", { sessionId: activeId, configId: option.id, value: model });
+          const combined = engineId === "agy" && "options" in option
+            && !option.options.some(item => "value" in item && item.value === model)
+            ? /^(.*)-(low|medium|high|xhigh)$/.exec(model) : null;
+          const modelValue = combined?.[1] ?? model;
+          const result = await peer.request<SetSessionConfigOptionResponse>("session/set_config_option", { sessionId: activeId, configId: option.id, value: modelValue });
           if (requireDefaultMode && unsafeMode(result.configOptions)) throw new AcpExecutionError({ stage, code: "policy" });
           const confirmed = selectors(result.configOptions, "model");
           const selected = confirmed[0];
           if (confirmed.length !== 1 || selected?.id !== option.id || result.configOptions.filter(item => item.id === option.id).length !== 1
-            || selected.type !== "select" || !confirmedModel(engineId, model, selected.currentValue, result.configOptions))
+            || selected.type !== "select" || !confirmedModel(engineId, modelValue, selected.currentValue, result.configOptions))
             throw new AcpExecutionError({ stage, code: "model" });
+          latestOptions = result.configOptions;
+          if (combined) {
+            const thoughtLevel = result.configOptions?.find(item => item.type === "select" && item.category === "thought_level");
+            if (!thoughtLevel) throw new AcpExecutionError({ stage, code: "selector" });
+            const thoughtRes = await peer.request<SetSessionConfigOptionResponse>("session/set_config_option", { sessionId: activeId, configId: thoughtLevel.id, value: combined[2] });
+            if (requireDefaultMode && unsafeMode(thoughtRes.configOptions)) throw new AcpExecutionError({ stage, code: "policy" });
+            latestOptions = thoughtRes.configOptions;
+            nativeEffortApplied = true;
+          }
         }
+        if (!nativeEffortApplied && reasoningEffort && latestOptions?.length) {
+          const effortOption = latestOptions.find(item =>
+            item.type === "select" && /^(thought_level|reasoning_effort|thinking|effort)$/i.test(item.id)
+          );
+          if (effortOption?.type === "select") {
+            const flatValues = effortOption.options.flatMap(entry =>
+              "options" in entry ? entry.options.map(nested => nested.value) : [entry.value]
+            );
+            const supported = flatValues.filter((val): val is ExecutionReasoningEffort =>
+              ["low", "medium", "high", "xhigh", "max", "ultra"].includes(val.toLowerCase())
+            );
+            const target = normalizeReasoningEffort(reasoningEffort, supported);
+            if (target) {
+              if (effortOption.currentValue === target) {
+                nativeEffortApplied = true;
+              } else {
+                try {
+                  await peer.request<SetSessionConfigOptionResponse>("session/set_config_option", {
+                    sessionId: activeId, configId: effortOption.id, value: target
+                  });
+                  nativeEffortApplied = true;
+                } catch { /* Fall back to L2 reasoning directive when secondary option changes are rejected. */ }
+              }
+            }
+          }
+        }
+        const effortDirective = !nativeEffortApplied ? reasoningEffortPromptDirective(reasoningEffort) : "";
         const steering = !restricted && engineId === "claude" && supportsOwnedClaudeSteering(hello.agentInfo?.version)
           && (hello._meta?.steering as { supported?: boolean } | undefined)?.supported === true;
         signal.removeEventListener("abort", terminate);
@@ -282,8 +364,14 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
               pendingNames: new Map<string, string>(), permissionTools: new Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>(), requestedPermissions: new Set<string>() };
             output = turnOutput;
             turnPermissionSignal = turnSignal;
+            const acceptsNativeImages = hello.agentCapabilities?.promptCapabilities?.image === true;
+            const staged = images?.length && !acceptsNativeImages ? stageUniversalImages(images) : null;
+            const promptText = `${effortDirective ? `${effortDirective}\n\n` : ""}${text}${staged?.instruction ?? ""}`;
             try {
-              const result = await peer.request<PromptResponse>("session/prompt", { sessionId: activeId, prompt: acpPromptContent(text, images, hello.agentCapabilities?.promptCapabilities?.image) });
+              const result = await peer.request<PromptResponse>("session/prompt", {
+                sessionId: activeId,
+                prompt: acpPromptContent(promptText, acceptsNativeImages ? images : undefined, acceptsNativeImages)
+              });
               if (result.stopReason === "cancelled") return { status: "cancelled" };
               turnSignal.throwIfAborted();
               if (result.stopReason !== "end_turn") throw new Error("ACP turn did not finish normally");
@@ -295,6 +383,7 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
               turnSignal.throwIfAborted();
               throw forced ?? classifyAcpError(error, "prompt", stderr, child.exitCode);
             } finally {
+              staged?.cleanup();
               turnPermissionSignal = null;
               turnSignal.removeEventListener("abort", cancel);
               for (const record of turnOutput.permissionTools.values()) record.cancelled.abort();
@@ -335,7 +424,11 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
   };
 }
 
-export function configuredNativeAcpEngines(env: NodeJS.ProcessEnv, invalidLauncher: (engineId: NativeAcpEngineId) => void): ExecutionEngine[] {
+export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, options: { launcher: string; models: string[]; restrictedLauncher?: string }): ExecutionEngine {
+  return createAcpExecutionEngine(builtinAcpDialects[engineId], options);
+}
+
+export function configuredNativeAcpEngines(env: NodeJS.ProcessEnv, invalidLauncher: (engineId: string) => void): ExecutionEngine[] {
   const engines: ExecutionEngine[] = [];
   for (const id of Object.keys(profiles) as NativeAcpEngineId[]) {
     const prefix = `LARK_AGENT_${id.toUpperCase()}_ACP`;
@@ -351,6 +444,35 @@ export function configuredNativeAcpEngines(env: NodeJS.ProcessEnv, invalidLaunch
         catch { /* Neither configured path is usable. */ }
       }
     }
+  }
+  const customJson = env.LARK_AGENT_ENGINES_JSON?.trim();
+  if (customJson) {
+    try {
+      const parsed = JSON.parse(customJson) as Array<{
+        id?: string; label?: string; driver?: string; dialect?: string;
+        launcher?: string; restrictedLauncher?: string; models?: string[]; args?: string[]; env?: string[];
+      }>;
+      if (Array.isArray(parsed)) {
+        const seen = new Set(engines.map(engine => engine.descriptor.id));
+        for (const item of parsed) {
+          if (!item || typeof item.id !== "string" || seen.has(item.id) || item.id === "codex" || !item.launcher) continue;
+          if (item.driver && item.driver !== "acp") continue;
+          const dialect = createGenericAcpDialect({
+            id: item.id, label: item.label, args: item.args, env: item.env, baseDialect: item.dialect ?? item.id
+          });
+          try {
+            engines.push(createAcpExecutionEngine(dialect, {
+              launcher: item.launcher,
+              models: Array.isArray(item.models) ? item.models : [],
+              restrictedLauncher: item.restrictedLauncher
+            }));
+            seen.add(item.id);
+          } catch {
+            invalidLauncher(item.id);
+          }
+        }
+      }
+    } catch { /* Invalid custom engine JSON is ignored without breaking startup. */ }
   }
   return engines;
 }

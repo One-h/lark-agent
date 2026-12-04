@@ -11,6 +11,8 @@ import { codexAppServer, codexAppServerActiveTurnCount, configureLarkCodexSocket
 import { addLocalAuditEvent, appSettingValue, config, configuredLarkCodexModel, configuredLarkCodexReasoningEffort, configuredLarkStickerUsageMode, db, getAppSettings, isTrustedLarkSender, larkSenderReplyProfile, larkTextReplySender, larkMediaReplySender, nowIso, recordOutboundLarkMessage, setAppSettingValue, type LarkCodexSessionRow, type LarkExecutionApprovalRow, type LarkMessageRow } from "./context.js";
 import { ensureLarkStickerSelection, larkStickerPrompt, recordLarkStickerSend, stageLarkStickerSelection, stripLarkStickerSelection } from "./stickers.js";
 import { compactAttachmentText, externalForegroundInput, type ForegroundInput, type LarkReferencedFile } from "./foregroundInput.js";
+import { stageUniversalImages } from "./universalCapabilities.js";
+import { adapterCapabilities } from "./executionEngines.js";
 import { captureConversationStyle, type ConversationStyle } from "./persona.js";
 import { PromptInstructionCache, type PromptInstructionSnapshot } from "./promptInstructionCache.js";
 import { sanitizeLarkReply } from "./replySanitization.js";
@@ -5201,7 +5203,9 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
   const { taskDir } = larkCodexTaskPaths(message, trusted);
   fs.mkdirSync(taskDir, { recursive: true });
   trace.stage = "input";
-  const supportsImages = engine.supportsImageInput === true;
+  const nativeImages = engine.supportsImageInput === true;
+  const universalImages = !nativeImages && adapterCapabilities(engine).imageInput;
+  const supportsImages = nativeImages || universalImages;
   const { text, images } = externalForegroundInput(await prepareForegroundInput(message, taskDir, supportsImages), supportsImages);
   trace.stage = "context";
   const current = canDispatchLarkReply(message.id);
@@ -5287,7 +5291,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
   try {
     trace.stage = "open";
     session = await engine.open({ sessionId: loadTopicExecutionSession(key), model: route.model, policy, signal: controller.signal,
-      ...(mcpServers.length ? { mcpServers } : {}), authorizeNative });
+      ...(mcpServers.length ? { mcpServers } : {}), authorizeNative, reasoningEffort: configuredLarkCodexReasoningEffort() });
     controller.signal.throwIfAborted();
     if (skipDisabledTopicContinuation(message) || groupPrivacyBlocks(message.id)) {
       await session.close();
@@ -5350,7 +5354,13 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
       markLarkTurnSubmitted(message.id);
       publishLarkTurnObservation(db, { kind: "turn.dispatched", runId: progressId, turnId: progressId,
         threadId: session.id, sourceMessageId: message.id, engineId: route.engineId });
-      result = await session.run(`${prompt}${mcpToken ? `\n\n${externalLarkMcpInstructions(message, mcpToken, trusted)}` : ""}${nativePolicy}`, controller.signal, onEngineEvent, images);
+      const stagedImages = universalImages && images.length ? stageUniversalImages(images, taskDir) : null;
+      const turnPrompt = `${prompt}${mcpToken ? `\n\n${externalLarkMcpInstructions(message, mcpToken, trusted)}` : ""}${nativePolicy}${stagedImages ? stagedImages.instruction : ""}`;
+      try {
+        result = await session.run(turnPrompt, controller.signal, onEngineEvent, nativeImages ? images : undefined);
+      } finally {
+        stagedImages?.cleanup();
+      }
       if (result.status === "completed") acceptFirstInput();
     }
     catch (error) { if (error instanceof AcpExecutionError) diagnostic = error.diagnostic; }

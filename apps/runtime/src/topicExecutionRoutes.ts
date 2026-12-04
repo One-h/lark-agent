@@ -1,10 +1,138 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { cancelExternalTopicTurns, getConversationExecutionSettings, getTopicExecutionSettings, updateConversationExecutionSettings, updateTopicExecutionSettings, validLarkCodexModel, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
+import {
+  cancelExternalTopicTurns,
+  codexEngineCatalogEntry,
+  configuredLarkCodexModel,
+  getApprovalReviewerExecutionRoute,
+  getConversationExecutionSettings,
+  getGlobalDefaultExecutionRoute,
+  getTopicExecutionSettings,
+  larkCodexAppServerStatus,
+  listLarkCodexModels,
+  listRegisteredEngineCatalog,
+  listRegisteredEngines,
+  updateApprovalReviewerExecutionRoute,
+  updateConversationExecutionSettings,
+  updateGlobalDefaultExecutionRoute,
+  updateTopicExecutionSettings,
+  validExternalExecutionModel,
+  validLarkCodexModel,
+  type EngineCatalogEntry,
+  type ExecutionEngineRoute
+} from "@lark-agent/conversation-runtime";
+
+function validRouteSelection(value: unknown): value is ExecutionEngineRoute {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as { engineId?: unknown; model?: unknown };
+  const keys = Object.keys(candidate);
+  if (keys.length !== 2 || !keys.includes("engineId") || !keys.includes("model")) return false;
+  if (typeof candidate.engineId !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(candidate.engineId)) return false;
+  if (candidate.model !== null && (typeof candidate.model !== "string" || (candidate.engineId === "codex"
+    ? !validLarkCodexModel(candidate.model) : !validExternalExecutionModel(candidate.model)))) {
+    return false;
+  }
+  return true;
+}
+
+async function buildEnginesSnapshot(runProbe: boolean): Promise<{
+  defaults: {
+    conversation: ExecutionEngineRoute;
+    approvalReviewer: ExecutionEngineRoute;
+  };
+  engines: Array<EngineCatalogEntry & { probe?: { ok: boolean; version?: string; detail?: string } }>;
+}> {
+  const codexStatus = larkCodexAppServerStatus();
+  let codexModels: string[] = [configuredLarkCodexModel()].filter(Boolean);
+  let codexProbe: { ok: boolean; detail?: string } | undefined;
+  if (runProbe) {
+    try {
+      const listed = await listLarkCodexModels();
+      if (listed.length > 0) codexModels = listed.map(m => m.id);
+      codexProbe = { ok: true };
+    } catch (error) {
+      codexProbe = { ok: false, detail: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  const codexEntry = {
+    ...codexEngineCatalogEntry({
+      models: [...new Set(codexModels)],
+      available: codexProbe ? codexProbe.ok : true,
+      detail: codexStatus.running ? `App Server running (${codexStatus.activeTurns} active)` : "App Server on-demand"
+    }),
+    ...(codexProbe ? { probe: codexProbe } : {})
+  };
+  const registeredCatalog = listRegisteredEngineCatalog();
+  const registeredById = new Map(listRegisteredEngines().map(engine => [engine.descriptor.id, engine]));
+  const externalEntries = await Promise.all(registeredCatalog.map(async entry => {
+    if (!runProbe) return entry;
+    const engine = registeredById.get(entry.id);
+    if (!engine?.probe) return { ...entry, probe: { ok: entry.available } };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      const result = await engine.probe(controller.signal);
+      return {
+        ...entry,
+        available: result.ok,
+        ...(result.models?.length ? { models: result.models } : {}),
+        probe: { ok: result.ok, ...(result.version ? { version: result.version } : {}), ...(result.detail ? { detail: result.detail } : {}) }
+      };
+    } catch (error) {
+      return {
+        ...entry,
+        available: false,
+        probe: { ok: false, detail: error instanceof Error ? error.message : String(error) }
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }));
+  return {
+    defaults: {
+      conversation: getGlobalDefaultExecutionRoute(),
+      approvalReviewer: getApprovalReviewerExecutionRoute()
+    },
+    engines: [codexEntry, ...externalEntries]
+  };
+}
 
 export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (request: FastifyRequest) => boolean) {
   const base = "/v1/chats/:chatId/topics/:threadId/execution";
   const valid = ({ chatId, threadId }: { chatId: string; threadId?: string }) =>
     /^oc_[a-z0-9_-]{1,196}$/i.test(chatId ?? "") && (threadId === undefined || /^[a-z0-9_-]{1,200}$/i.test(threadId));
+
+  app.get("/v1/engines", async (request, reply) => {
+    if (!authorized(request)) return reply.code(401).send({ error: "Runtime authorization required" });
+    const query = request.query as { probe?: string } | undefined;
+    return await buildEnginesSnapshot(query?.probe === "1" || query?.probe === "true");
+  });
+
+  app.put("/v1/engines/defaults", async (request, reply) => {
+    if (!authorized(request)) return reply.code(401).send({ error: "Runtime authorization required" });
+    const body = request.body as { conversation?: unknown; approvalReviewer?: unknown } | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return reply.code(400).send({ error: "Invalid engine defaults payload" });
+    }
+    const keys = Object.keys(body);
+    if (keys.length === 0 || keys.some(key => !["conversation", "approvalReviewer"].includes(key))) {
+      return reply.code(400).send({ error: "Invalid engine defaults payload" });
+    }
+    if (body.conversation !== undefined) {
+      if (!validRouteSelection(body.conversation)) return reply.code(400).send({ error: "Invalid conversation engine selection" });
+      const result = updateGlobalDefaultExecutionRoute(body.conversation);
+      if (result === "unavailable") return reply.code(409).send({ error: "Selected conversation engine is not registered" });
+      if (result === "invalid") return reply.code(400).send({ error: "Invalid conversation model ID" });
+    }
+    if (body.approvalReviewer !== undefined) {
+      if (!validRouteSelection(body.approvalReviewer)) return reply.code(400).send({ error: "Invalid approval reviewer engine selection" });
+      const result = updateApprovalReviewerExecutionRoute(body.approvalReviewer);
+      if (result === "unavailable") return reply.code(409).send({ error: "Selected approval reviewer engine is not registered" });
+      if (result === "unsupported") return reply.code(409).send({ error: "Selected approval reviewer engine does not support structured output" });
+      if (result === "invalid") return reply.code(400).send({ error: "Invalid approval reviewer model ID" });
+    }
+    return await buildEnginesSnapshot(false);
+  });
+
   for (const url of [base, "/v1/chats/:chatId/execution"]) app.route({
     method: ["GET", "PUT"],
     url,
@@ -18,12 +146,7 @@ export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (
       const body = request.body as { override?: unknown } | null;
       if (!body || Object.keys(body).length !== 1 || !Object.hasOwn(body, "override")) return reply.code(400).send({ error: "Invalid topic execution settings" });
       const override = body.override as ExecutionEngineRoute | null;
-      if (override !== null && (!override || typeof override !== "object"
-        || Object.keys(override).length !== 2 || typeof override.engineId !== "string"
-        || !/^[a-z][a-z0-9-]{0,39}$/.test(override.engineId)
-        || (override.model !== null && (typeof override.model !== "string" || (override.engineId === "codex"
-          ? !validLarkCodexModel(override.model) : !/^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,119}$/.test(override.model))))
-        || (threadId && override.engineId === "codex" && override.model !== null))) {
+      if (override !== null && (!validRouteSelection(override) || (threadId && override.engineId === "codex" && override.model !== null))) {
         return reply.code(400).send({ error: "Invalid engine or model" });
       }
       const result = threadId ? updateTopicExecutionSettings(chatId, threadId, override) : updateConversationExecutionSettings(chatId, override);
