@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
+import { createConnection } from "node:net";
 import path from "node:path";
 import { z } from "zod";
 import type { ExecutionEngine } from "./executionEngines.js";
@@ -52,6 +53,30 @@ async function parseRequest(req: IncomingMessage) {
   }
   try { return calls.parse(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
   catch { return null; }
+}
+
+async function removeStaleSocketIfUnowned(socketPath: string): Promise<void> {
+  let stat;
+  try { stat = lstatSync(socketPath); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw error;
+  }
+  if (!stat.isSocket()) return;
+  const stale = await new Promise<boolean>(resolve => {
+    const probe = createConnection(socketPath);
+    const finish = (result: boolean) => { probe.destroy(); resolve(result); };
+    probe.setTimeout(500, () => finish(false));
+    probe.once("connect", () => finish(false));
+    probe.once("error", error => {
+      const code = (error as NodeJS.ErrnoException).code;
+      finish(code === "ECONNREFUSED" || code === "ENOENT");
+    });
+  });
+  if (stale) {
+    try { unlinkSync(socketPath); }
+    catch (error) { if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error; }
+  }
 }
 
 // This control channel is for the Lark runtime, never an agent tool. Engine
@@ -196,6 +221,7 @@ export async function listenRetainedExecutionHost(options: {
       if (!res.headersSent) send(409, { error: "execution host cannot apply request" });
     }
   });
+  await removeStaleSocketIfUnowned(socketPath);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(socketPath, () => {
@@ -208,6 +234,7 @@ export async function listenRetainedExecutionHost(options: {
       foregroundTurns.clear();
       const closed = new Promise<void>(resolve => server.close(() => resolve()));
       await Promise.all([closed, turns.stop()]);
+      try { if (lstatSync(socketPath).isSocket()) unlinkSync(socketPath); } catch { /* Already removed. */ }
     }
   };
 }
