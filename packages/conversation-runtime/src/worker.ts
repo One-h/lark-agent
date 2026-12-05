@@ -2,13 +2,13 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { defaultLarkAcknowledgeReactionEmoji, isLarkReactionEmojiType, larkReactionEmojiTypes } from "@lark-agent/adapter-lark-cli";
 import { config, db, getAppSettings, larkReactionSender, nowIso, type LarkMessageRow } from "./context.js";
 import { ensureOwnerMentionAssist, observeOwnerAssistContext, ownerMentionAssistSettings, ownerAssistSourceAllowed } from "./ownerMentionAssist.js";
-import { appendOwnerAssistContext, claimLarkCodexReply, decideLarkExecutionApprovalFromCard, scheduleLarkCodexReply, replyToNativeTopicCommand, stageGroupModelCommandReply } from "./responder.js";
+import { appendOwnerAssistContext, claimLarkCodexReply, decideLarkExecutionApprovalFromCard, scheduleLarkCodexReply, stageGroupModelCommandReply } from "./responder.js";
 import { parseGroupModelCommand, applyGroupModelCommand } from "./groupModelCommand.js";
 import { applyLarkRoute } from "./runtimeHooks.js";
 import { backfillLarkContactsFromMessageMentions, upsertLarkContactsFromMentions } from "./contacts.js";
 import { conversationSpontaneousSettings } from "./spontaneous.js";
 import { imageKeysFromContent } from "./mediaImages.js";
-import { isNativeTopicConversation, parseNativeTopicCommand, setNativeTopicEnrollment, topicNativeModeEnabled } from "./topicNativeMode.js";
+import { isNativeTopicConversation } from "./topicNativeMode.js";
 
 const messageConsumeCommand = "tail -f /dev/null | lark-cli event consume im.message.receive_v1 --as bot";
 const approvalConsumeCommand = "tail -f /dev/null | lark-cli event consume card.action.trigger --as bot";
@@ -300,9 +300,6 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
   const ownerMentioned = isOwnerMentionAssistMessage(event);
   const topicMessage = { chat_id: chatId, chat_type: stringValue(event.chat_type), message_id: messageId,
     root_message_id: rootMessageId, thread_id: threadId, sender_type: stringValue(event.sender_type) };
-  const topicCommand = !config.groupPrivacyEnforced && directlyMentioned && !ownerMentioned
-    && event.sender_type === "user" && event.chat_type === "group" && event.message_type === "text"
-    ? parseNativeTopicCommand(event.content) : null;
   const mentions = eventMentions(event);
   const modelCommand = !config.groupPrivacyEnforced && directlyMentioned && !ownerMentioned && mentions.length === 1
     && event.sender_type === "user" && event.chat_type === "group" && event.message_type === "text"
@@ -315,8 +312,8 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
     : resolveReplyContext(messageId, stringValue(event.reply_to));
   const routeEvent = { ...event, message_id: messageId, reply_to: replyContext.replyToMessageId,
     privacy_trigger: directlyMentioned || spontaneous || ownerMentioned || topicContinuation };
-  const defaultShouldRespond = !modelCommand && !topicCommand && config.runtimeMode === "active" && (directlyMentioned || spontaneous || ownerMentioned || topicContinuation);
-  const replyTrigger = modelCommand ? "model_command" : topicCommand ? "topic_command" : ownerMentioned ? "owner_mention" : topicContinuation ? "topic" : spontaneous ? "spontaneous" : event.chat_type === "p2p" ? "p2p" : directlyMentioned ? "mention" : "none";
+  const defaultShouldRespond = !modelCommand && config.runtimeMode === "active" && (directlyMentioned || spontaneous || ownerMentioned || topicContinuation);
+  const replyTrigger = modelCommand ? "model_command" : ownerMentioned ? "owner_mention" : topicContinuation ? "topic" : spontaneous ? "spontaneous" : event.chat_type === "p2p" ? "p2p" : directlyMentioned ? "mention" : "none";
   upsertLarkContactsFromMentions(eventMentions(event));
   let replyStatus = defaultShouldRespond ? "pending" : "skipped";
   let replyError: string | null = null;
@@ -449,20 +446,6 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
   }
   if (insert.changes > 0 && messageId) {
     const persisted = db.prepare("SELECT * FROM lark_messages WHERE message_id=?").get(messageId) as LarkMessageRow;
-    if (topicCommand) {
-      if (!externallyRouted && config.runtimeMode === "active" && getAppSettings().larkCodexRepliesEnabled) {
-        if (!topicNativeModeEnabled()) {
-          replyToNativeTopicCommand(persisted, "话题原生会话模式已全局关闭。");
-        } else if (!setNativeTopicEnrollment(persisted, topicCommand)) {
-          replyToNativeTopicCommand(persisted, "请在飞书话题内使用 /topic join 或 /topic leave。");
-        } else {
-          replyToNativeTopicCommand(persisted, topicCommand === "join"
-            ? "已开启本话题续聊，后续消息无需再次 @ 我。退出请 @ 我并发送 /topic leave。"
-            : "已退出本话题续聊。需要我回答时，请再次 @ 我。");
-        }
-      }
-      return;
-    }
     observeOwnerAssistContext(persisted);
     appendOwnerAssistContext(persisted);
     const groupEmoji = groupMessageReactionEmoji(event);

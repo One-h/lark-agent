@@ -35,10 +35,3 @@ export function setNativeTopicEnrollment(message: TopicMessage, command: NativeT
   setAppSettingValue(key, command === "join" ? appSettingValue("topicNativeModeEpoch") || resetTopicNativeEnrollmentEpoch() : "");
   return true;
 }
-
-export function parseNativeTopicCommand(content: unknown): NativeTopicCommand | null {
-  if (typeof content !== "string") return null;
-  const text = content.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, "").replace(/@_user_\d+/g, "").trim();
-  const command = /^\/topic\s+(join|leave)$/.exec(text)?.[1];
-  return command === "join" || command === "leave" ? command : null;
-}

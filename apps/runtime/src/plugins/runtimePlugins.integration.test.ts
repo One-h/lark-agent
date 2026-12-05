@@ -58,6 +58,7 @@ test("stopping built-in plugins hides their routes and tools, preserves settings
     // A stale capability registration cannot bypass the disabled owner policy.
     store.registerCapabilities([{id:"lark.chat.create",title:"stale",description:"stale",inputSchema:{},risk:"external-write"}]);
     assert(!listLarkMcpTools(true).some(tool=>tool.name==="lark__chat__create"));
+    assert(!listLarkMcpTools(true).some(tool=>tool.name==="lark_topic_enrollment"));
     assert(listLarkMcpTools(true).some(tool=>tool.name==="lark__message__send"));
     const add=store.db.prepare(`INSERT INTO lark_messages
       (id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,content,mentioned,reply_trigger,reply_status,codex_status,raw_json,received_at,created_at)

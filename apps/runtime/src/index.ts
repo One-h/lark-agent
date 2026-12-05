@@ -21,13 +21,14 @@ import { mountProgressCardsPlugin, mountCompletionReactionsPlugin } from "./plug
 import { createGroupNameCache } from "./groupNames.js";
 import { registerLarkSignalShutdown } from "./shutdown.js";
 import { larkNativeSocketReconnecting, onLarkNativeTurnDetached } from "@lark-agent/conversation-runtime";
-import { larkBuiltinCapabilityEnabled, resolveLarkBuiltinPlugins, type LarkRuntimePlugin } from "@lark-agent/conversation-runtime";
+import { larkBuiltinCapabilityEnabled, larkBuiltinPluginEnabled, resolveLarkBuiltinPlugins, type LarkRuntimePlugin } from "@lark-agent/conversation-runtime";
 import { isManagedChatCapability, ManagedChatError } from "./managedChats.js";
 import { createManagedLarkChat, type ManagedChatCreator } from "@lark-agent/adapter-lark-cli";
 import { registerPersonaRoutes } from "./personaRoutes.js";
 import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
 import { registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
 import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
+import { topicEnrollmentCommand, topicEnrollmentToolName, runTopicEnrollmentCommand, type TopicEnrollmentSource } from "@lark-agent/conversation-runtime";
 import { anchorDefaultExecutionRoute, configuredClaudeNativeEngines, configuredNativeAcpEngines, configureTopicExecutionEngines, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
 import { registerApprovalHistoryRoutes } from "./approvalHistory.js";
 import { mountStickerLibraryPlugin } from "./plugins/stickerLibraryPlugin.js";
@@ -1333,6 +1334,32 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         const confirmed = await confirmContext();
         if (signal.aborted || !confirmed || !allowed()) throw new Error("原请求已失效，未修改配置。");
         return runConversationExecutionCommand(input, target, prepare);
+      });
+    }
+    if (payload.tool === topicEnrollmentToolName) {
+      if (!larkBuiltinPluginEnabled(store.db, "native-topics")) return reply.code(404).send({ error: "话题原生会话插件已禁用。" });
+      const parsed = topicEnrollmentCommand.safeParse(payload.input);
+      if (!parsed.success) return reply.code(400).send({ error: "无效的话题续聊参数。" });
+      const input = parsed.data;
+      const readSource = () => {
+        const live = readCurrentContext();
+        if (config.mode !== "active" || runtimeClosing.signal.aborted || !approverId || context.senderId !== approverId
+          || live?.larkMessageId !== context.larkMessageId || live.turnId !== context.turnId || live.chatId !== context.chatId
+          || live.senderId !== approverId || live.trustScope !== "trusted" || !isTrustedLarkSender(approverId)
+          || groupPrivacy.enabled()) return null;
+        return store.db.prepare(`SELECT chat_id, chat_type, thread_id, sender_type, reply_trigger FROM lark_messages
+          WHERE id=? AND chat_id=? AND sender_id=? AND direction='inbound' AND sender_type='user'
+          AND listener_verified=1 AND codex_status='running' AND codex_turn_id=?
+          AND chat_type='group' AND reply_trigger IN ('mention','topic')`)
+          .get(context.larkMessageId, context.chatId, approverId, context.turnId) as TopicEnrollmentSource | undefined ?? null;
+      };
+      const source = readSource();
+      if (!source) return reply.code(403).send({ error: "需要所有者在飞书群聊话题内的已验证回合。" });
+      return withToolConnection(request, reply, async signal => {
+        const confirmed = await confirmContext();
+        const liveSource = readSource();
+        if (signal.aborted || !confirmed || !liveSource) throw new Error("原请求已失效，未修改话题续聊状态。");
+        return runTopicEnrollmentCommand(input, liveSource, prepare);
       });
     }
     if (payload.tool === approvalPlanToolName) {

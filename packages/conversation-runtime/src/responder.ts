@@ -23,6 +23,7 @@ import { AcpExecutionError, formatAcpFailure, type AcpFailure } from "./acpFailu
 import type { RetainedHostConfig } from "./retainedExecutionClient.js";
 import { larkMcpToolsInstruction } from "./retainedForegroundMcp.js";
 import { conversationExecutionToolName, conversationExecutionInputSchema, conversationExecutionDescription } from "./conversationExecutionMcp.js";
+import { topicEnrollmentToolName, topicEnrollmentInputSchema, topicEnrollmentDescription } from "./topicEnrollmentMcp.js";
 export { larkTaskDispatchGuidance, retainedForegroundMcpBearer, retainedForegroundMcpPrompt } from "./retainedForegroundMcp.js";
 import { loadApprovalTaskContext, formatApprovalTaskContext } from "./approvalTaskContext.js";
 import { postHostJson } from "./hostHttp.js";
@@ -144,7 +145,7 @@ export const approvalStatusToolName = "lark_approval_status";
 
 function larkMcpHostCapabilities(): Map<string, LarkHostCapability> {
   const capabilities = new Map<string, LarkHostCapability>();
-  const duplicates = new Set<string>([approvalPlanToolName, approvalStatusToolName, conversationExecutionToolName]);
+  const duplicates = new Set<string>([approvalPlanToolName, approvalStatusToolName, conversationExecutionToolName, topicEnrollmentToolName]);
   for (const capability of registeredLarkHostCapabilities()) {
     const name = larkHostDynamicToolName(capability.id);
     if (capabilities.has(name)) duplicates.add(name);
@@ -163,6 +164,8 @@ export function listLarkMcpTools(includeHostCapabilities: boolean) {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } },
     { name: conversationExecutionToolName, description: conversationExecutionDescription,
       inputSchema: inputSchema(conversationExecutionInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
+    ...(larkBuiltinPluginEnabled(db, "native-topics") ? [{ name: topicEnrollmentToolName, description: topicEnrollmentDescription,
+      inputSchema: inputSchema(topicEnrollmentInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } }] : []),
     ...(includeHostCapabilities ? [...larkMcpHostCapabilities()].map(([name, capability]) => ({
       name, title: capability.title, description: capability.description, inputSchema: inputSchema(capability.inputSchema),
       annotations: { readOnlyHint: capability.risk === "read", destructiveHint: capability.risk === "external-write", openWorldHint: true }
@@ -1196,11 +1199,6 @@ export function stageGroupModelCommandReply(source: LarkMessageRow, text: string
 export function publishApprovedOwnerAssistDraft(source: LarkMessageRow, text: string, key: string): void {
   if (source.reply_trigger !== "owner_mention" || !ownerAssistRow(source.id)?.manual_approved) throw new Error("Owner-approved reply context required");
   queueLarkTextReply(source, formatLarkFinalReply(source, text), key);
-}
-
-export function replyToNativeTopicCommand(source: LarkMessageRow, text: string): void {
-  if (source.reply_trigger !== "topic_command" || !source.message_id) return;
-  queueLarkTextReply(source, text, larkReplyIdempotencyKey("topiccommand", source.message_id));
 }
 
 function queueLarkMediaFailureNotice(messageId: number, platformMessageId: string, turnId: string | undefined, seed: string): void {
@@ -3843,7 +3841,9 @@ function handleLarkMcpConfirmation(request: CodexAppServerRequest): boolean {
   const meta = params._meta;
   const tool = meta?.tool_params as { context_token?: unknown; input?: unknown } | null | undefined;
   if (params.mode !== "form" || meta?.codex_approval_kind !== "mcp_tool_call" || typeof meta.tool_name !== "string"
-    || !(larkMcpHostCapabilityId(meta.tool_name) || meta.tool_name === "lark_task_orchestration" || meta.tool_name === conversationExecutionToolName) || !tool || typeof tool !== "object" || Array.isArray(tool)
+    || !(larkMcpHostCapabilityId(meta.tool_name) || meta.tool_name === "lark_task_orchestration"
+      || meta.tool_name === conversationExecutionToolName
+      || (meta.tool_name === topicEnrollmentToolName && larkBuiltinPluginEnabled(db, "native-topics"))) || !tool || typeof tool !== "object" || Array.isArray(tool)
     || Object.keys(tool).some(key => !["context_token", "input"].includes(key)) || !("input" in tool)
     || typeof tool.context_token !== "string" || !config.larkAgentRuntimeUrl || !config.larkAgentMcpToken
     || typeof params.threadId !== "string" || typeof params.turnId !== "string") {

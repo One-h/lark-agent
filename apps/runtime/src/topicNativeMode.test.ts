@@ -6,7 +6,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import test from "node:test";
-import { claimLarkCodexReply, config, isNativeTopicConversation, larkCodexAppServerStatus, recordOutboundLarkMessage, saveConversationPersona, setAppSettingValue, setExternalMessageHandler } from "@lark-agent/conversation-runtime";
+import { claimLarkCodexReply, config, isNativeTopicConversation, larkCodexAppServerStatus, recordOutboundLarkMessage, saveConversationPersona, setAppSettingValue, setExternalMessageHandler, setNativeTopicEnrollment } from "@lark-agent/conversation-runtime";
 import { codexAppServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
 import { createRuntime } from "./index.js";
 import { configuredNativeAcpEngines, createNativeAcpExecutionEngine, larkExecutionPolicy, onLarkTurnObservation, reconcileLarkProgressCards, type ExecutionEngine, type ExecutionTurnResult, type LarkExecutionPolicy, type LarkTurnObservation } from "@lark-agent/conversation-runtime";
@@ -433,7 +433,7 @@ test("topic engine routes are protected, isolated and persistent; live steering 
     const outside = await f.message({ thread_id: "omt_other", root_id: "om_other", mentions: mention });
     await outside.started(); await f.complete(outside.id);
     assert.deepEqual(opened, []);
-    await f.settings({ topicNativeModeEnabled: true }); await topicCommand(f, "join");
+    await f.settings({ topicNativeModeEnabled: true }); enrollTopic("join");
     const untrusted = await f.message({ sender_id: "ou_member", content: "must not reach the provider" });
     await until(() => untrusted.row().codex_status === "failed");
     assert.match(untrusted.row().codex_reply, /未启动任务/);
@@ -500,13 +500,10 @@ test("topic engine routes are protected, isolated and persistent; live steering 
   } finally { config.larkCodexInterimReplyDelayMs = progressDelay; await f.close(); }
 });
 
-async function topicCommand(f: ReturnType<typeof fixture>, command: "join" | "leave", extra: Record<string, unknown> = {}) {
-  const m = await f.message({ mentions: mention, content: `@_user_1 /topic ${command}`, ...extra });
-  assert.equal(m.row().reply_trigger, "topic_command");
-  assert.equal(m.row().codex_status, "skipped");
-  assert.equal(m.row().reply_status, "sent");
-  assert.match(m.row().reply_delivery_text, command === "join" ? /已开启本话题续聊/ : /已退出本话题续聊/);
-  return m;
+function enrollTopic(action: "join" | "leave", extra: Record<string, unknown> = {}) {
+  assert.equal(setNativeTopicEnrollment({
+    chat_id: "oc_fixture", chat_type: "group", thread_id: "omt_fixture", sender_type: "user", reply_trigger: "mention", ...extra
+  }, action), true);
 }
 
 const restrictedApprovalCases = [
@@ -739,7 +736,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     { state: string; entries_json: string } | undefined;
   try {
     await f.settings({ topicNativeModeEnabled: true, interimRepliesEnabled: true });
-    await topicCommand(f, "join");
+    await f.message({ content: "seed topic" });
+    enrollTopic("join");
     config.larkCodexInterimReplyDelayMs = 100;
     for (const id of ids) {
       const route = await f.runtime().app.inject({ method: "PUT", url: topic, headers, payload: { override: { engineId: id, model: "fixture-model" } } });
@@ -822,28 +820,31 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
 });
 
-test("off retains ordinary mentions; turning on does not enroll historical or newly mentioned topics", async () => {
+test("off retains ordinary mentions; turning on does not enroll historical or newly mentioned topics and ignores legacy /topic commands", async () => {
   const f = fixture(); try {
     assert.equal((await f.runtime().app.inject({ url: "/v1/settings" })).json().topicNativeModeEnabled, false);
-    const disabled = await f.message({ mentions: mention, content: "/topic join" });
-    assert.match(disabled.row().reply_delivery_text, /全局关闭/);
-    assert.equal(disabled.row().codex_status, "skipped");
+    const legacyCommand = await f.message({ mentions: mention, content: "@_user_1 /topic join" });
+    await legacyCommand.started(); await f.complete(legacyCommand.id);
+    assert.equal(legacyCommand.row().reply_trigger, "mention");
+    assert.equal(isNativeTopicConversation(legacyCommand.row()), false);
     const skipped = await f.message(); assert.equal(skipped.row().codex_status, "skipped");
     const first = await f.message({ mentions: mention }); await first.started(); await f.complete(first.id);
     assert.equal((await f.message()).row().codex_status, "skipped");
     assert.equal((await f.settings({ topicNativeModeEnabled: true })).statusCode, 200);
     assert.equal((await f.message()).row().codex_status, "skipped");
-    const ordinary = await f.message({ mentions: mention }); await ordinary.started(); await f.complete(ordinary.id);
+    const ordinary = await f.message({ mentions: mention, content: "@_user_1 /topic join" });
+    await ordinary.started(); await f.complete(ordinary.id);
     assert.equal(ordinary.row().reply_trigger, "mention");
+    assert.equal(isNativeTopicConversation(ordinary.row()), false);
     assert.equal((await f.message()).row().codex_status, "skipped");
-    assert.equal(f.calls().filter(c => c.method === "turn/start").length, 2);
+    assert.equal(f.calls().filter(c => c.method === "turn/start").length, 3);
   } finally { await f.close(); }
 });
 
 test("enrolled topic resumes native thread with compact deltas, citations, attachments and no echoed native answers", async () => {
   const f = fixture(); try {
     await f.settings({ topicNativeModeEnabled: true });
-    await topicCommand(f, "join");
+    enrollTopic("join");
     assert.equal(f.calls().length, 0);
     const first = await f.message({ content: "investigate the fixture" }); await first.started(); await f.complete(first.id, "previous native answer");
     recordOutboundLarkMessage({ messageId: "om_delivery_notice", chatId: "oc_fixture", chatType: "group", recipientId: "ou_owner",
@@ -873,7 +874,7 @@ test("enrolled topic resumes native thread with compact deltas, citations, attac
 test("explicit enrollment survives restart but off/on requires a new join and never replays old input", async () => {
   const f = fixture(); try {
     await f.settings({ topicNativeModeEnabled: true });
-    await topicCommand(f, "join");
+    enrollTopic("join");
     const first = await f.message(); await first.started(); await f.complete(first.id);
     await f.restart(); assert(isNativeTopicConversation(first.row()));
     const next = await f.message(); await next.started(); await f.complete(next.id);
@@ -884,7 +885,7 @@ test("explicit enrollment survives restart but off/on requires a new join and ne
     assert.equal((await f.message()).row().codex_status, "skipped");
     await f.settings({ topicNativeModeEnabled: true });
     assert.equal((await f.message()).row().codex_status, "skipped");
-    await topicCommand(f, "join");
+    enrollTopic("join");
     const resumed = await f.message(); await resumed.started(); await f.complete(resumed.id);
     assert.equal(resumed.row().codex_session_id, first.row().codex_session_id);
   } finally { await f.close(); }
@@ -893,7 +894,7 @@ test("explicit enrollment survives restart but off/on requires a new join and ne
 test("compact topic turns refresh persona, approval and media guidance after changes and native compaction", async () => {
   const f = fixture(); try {
     await f.settings({ topicNativeModeEnabled: true });
-    await topicCommand(f, "join", { sender_id: "ou_member" });
+    enrollTopic("join");
     const first = await f.message({ sender_id: "ou_member" }); await first.started(); await f.complete(first.id);
     saveConversationPersona("oc_fixture", { mode: "custom", name: "Fixture", instructions: "Use the updated fixture persona." });
     await f.settings({ stickerUsageMode: "always" });
@@ -910,7 +911,7 @@ test("compact topic turns refresh persona, approval and media guidance after cha
   } finally { await f.close(); }
 });
 
-test("legacy enrollment is ignored; commands are scoped and redelivery does not change state", async () => {
+test("legacy enrollment is ignored and explicit enrollment is scoped to the joined topic", async () => {
   const f = fixture(); try {
     await f.settings({ topicNativeModeEnabled: true });
     const epoch = f.runtime().store.setting("topicNativeModeEpoch", "");
@@ -918,35 +919,30 @@ test("legacy enrollment is ignored; commands are scoped and redelivery does not 
     const legacy = JSON.stringify({ epoch, enabled: true, revision: 1 });
     setAppSettingValue('topicNativeEnrollment:["oc_fixture","thread","omt_fixture"]', legacy);
     setAppSettingValue('topicNativeEnrollment:["oc_fixture","root","om_root"]', legacy);
-    const outside = await f.message({ thread_id: null, root_id: null, mentions: mention, content: "/topic join" });
-    assert.match(outside.row().reply_delivery_text, /请在飞书话题内使用/);
+    assert.equal(setNativeTopicEnrollment({ chat_id: "oc_fixture", chat_type: "group", thread_id: null, sender_type: "user", reply_trigger: "mention" }, "join"), false);
     assert.equal((await f.message()).row().codex_status, "skipped");
     assert.equal((await f.message({ content: "/topic join" })).row().codex_status, "skipped");
-    const join = await topicCommand(f, "join");
-    assert.equal(claimLarkCodexReply(join.row().id), false);
+    enrollTopic("join");
     assert.equal((await f.message({ thread_id: "omt_other" })).row().codex_status, "skipped");
     const first = await f.message(); await first.started(); await f.complete(first.id);
-    const leave = await topicCommand(f, "leave");
-    await f.runtime().app.inject({ method: "POST", url: "/v1/messages", payload: join.event });
+    enrollTopic("leave");
     assert.equal((await f.message()).row().codex_status, "skipped");
     const ordinary = await f.message({ mentions: mention }); await ordinary.started(); await f.complete(ordinary.id);
     assert.equal((await f.message()).row().codex_status, "skipped");
-    await topicCommand(f, "join", { content: '<at user_id="ou_bot">Bot</at> /topic join' });
-    await f.runtime().app.inject({ method: "POST", url: "/v1/messages", payload: leave.event });
+    enrollTopic("join");
     const resumed = await f.message(); await resumed.started(); await f.complete(resumed.id);
     assert.equal(resumed.row().codex_session_id, first.row().codex_session_id);
-    assert.equal(f.runtime().store.db.prepare("SELECT COUNT(*) FROM lark_messages WHERE direction='outbound' AND reply_to_message_id=?").pluck().get(join.id), 1);
   } finally { await f.close(); }
 });
 
 test("leaving while native lookup is in flight skips an unaccepted automatic follow-up", async () => {
   const f = fixture(); try {
     await f.settings({ topicNativeModeEnabled: true });
-    await topicCommand(f, "join");
+    enrollTopic("join");
     const first = await f.message(); await first.started(); await f.complete(first.id);
     f.holdLookup(); const previous = f.calls().filter(c => c.method === "thread/loaded/list").length;
     const next = await f.message(); await until(() => f.calls().filter(c => c.method === "thread/loaded/list").length > previous);
-    await topicCommand(f, "leave"); await f.releaseLookup();
+    enrollTopic("leave"); await f.releaseLookup();
     await until(() => next.row().codex_status === "skipped");
     assert.equal(next.row().reply_status, "skipped");
     assert.equal(f.calls().filter(c => c.method === "turn/start").length, 1);
@@ -956,7 +952,7 @@ test("leaving while native lookup is in flight skips an unaccepted automatic fol
 test("topic continuation preserves trust separation, bot exclusion, unrelated topics, privacy and owner-assist routing", async () => {
   const f = fixture(); try {
     await f.settings({ topicNativeModeEnabled: true });
-    await topicCommand(f, "join");
+    enrollTopic("join");
     const first = await f.message(); await first.started(); await f.complete(first.id);
     for (const extra of [{ thread_id: "omt_other", root_id: "om_other" }, { thread_id: null, root_id: null }, { chat_id: "oc_other" }, { sender_type: "bot", sender_id: "ou_bot" }]) {
       assert.equal((await f.message(extra)).row().codex_status, "skipped");

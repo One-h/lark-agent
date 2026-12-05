@@ -34,6 +34,7 @@ export * from "./claudeNativeEngine.js";
 export { listenRetainedExecutionHost } from "./retainedExecutionHost.js";
 export { RetainedExecutionClient, RetainedHostError, type RetainedHostConfig } from "./retainedExecutionClient.js";
 export * from "./topicExecution.js";
+export * from "./topicEnrollmentMcp.js";
 export * from "./conversationExecutionMcp.js";
 export * from "./claudeExecutionEngine.js";
 export { AcpExecutionError, type AcpFailure } from "./acpFailure.js";

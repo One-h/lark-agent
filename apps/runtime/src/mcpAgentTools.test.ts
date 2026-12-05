@@ -100,7 +100,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await app.app.inject({ method: "POST", url: "/v1/capabilities/register", headers: auth,
       payload: { capabilities: catalog } })).statusCode, 200);
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ["lark_approval_status", "lark_conversation_execution", "lark__message__send", "lark__chat__create", "lark__chat__list_managed", "lark__group__ask", "lark__group__ask_reply",
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ["lark_approval_status", "lark_conversation_execution", "lark_topic_enrollment", "lark__message__send", "lark__chat__create", "lark__chat__list_managed", "lark__group__ask", "lark__group__ask_reply",
       ...capableIds.map(id => id.replaceAll(".", "__"))].sort());
     const inspectTool = tools.find(t => t.name === "forge__deploy__inspect");
     assert.deepEqual(inspectTool?.inputSchema.properties?.input, catalog[0].inputSchema);
@@ -120,6 +120,8 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     const context_token = fs.readFileSync(path.join(row().codex_task_dir, "prompt.md"), "utf8").match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
     assert(context_token);
     const call = (name: string, input: unknown, token = context_token) => client.callTool({ name, arguments: { context_token: token, input } });
+    assert.equal((await call("lark_topic_enrollment", { action: "get" })).isError, true);
+    assert.equal((await call("lark_topic_enrollment", { action: "join" })).isError, true);
     assert.equal((await call("lark__group__ask", { text: "Untrusted session" })).isError, true);
     assert.equal(questionsSent, 0);
     const groupInput = { requestId: "767dfbee-0ffd-4b61-8599-4d559e8686be", name: "Example group",
@@ -194,6 +196,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     const ownerToken = fs.readFileSync(path.join(ownerRow().codex_task_dir, "prompt.md"), "utf8").match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
     assert(ownerToken);
     const configure = (input: Record<string, unknown>, token = ownerToken) => call("lark_conversation_execution", input, token);
+    assert.equal((await call("lark_topic_enrollment", { action: "get" }, ownerToken)).isError, true, "p2p turns cannot use group topic enrollment");
     assert.equal((await configure({ action: "get" })).isError, true, "listener identity is required");
     assert.equal((await call("lark__chat__create", groupInput, ownerToken)).isError, true, "an unverified local event is not a Feishu owner message");
     app.store.db.prepare("UPDATE lark_messages SET listener_verified=1 WHERE id=?").run(ownerId);
@@ -556,6 +559,113 @@ if(process.argv.includes("--image"))fs.appendFileSync(${JSON.stringify(mediaLog)
     await client.close();
     await app.app.close(); app.stop();
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("lark_topic_enrollment is owner-only, topic-scoped, honors global switch and preflight confirmation", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-topic-enroll-mcp-"));
+  const executable = path.join(root, "codex.mjs"), response = path.join(root, "confirmation.jsonl");
+  fs.writeFileSync(executable, `#!${process.execPath}
+import readline from "node:readline";import fs from "node:fs";
+const send=x=>console.log(JSON.stringify(x));
+const reply=(id,result)=>send({id,result});
+let n=0,active=false,meta={threadId:"00000000-0000-4000-8000-000000000099",turnId:"topic-turn-0"};
+readline.createInterface({input:process.stdin}).on("line",line=>{
+ const m=JSON.parse(line);
+ if(m.method==="thread/start"||m.method==="thread/resume"){meta.threadId=m.params.threadId??"00000000-0000-4000-8000-0000000000"+(++n);reply(m.id,{thread:{id:meta.threadId}});}
+ else if(m.method==="thread/loaded/list"||m.method==="thread/list")reply(m.id,{data:[],nextCursor:null});
+ else if(m.method==="thread/read")reply(m.id,{thread:{id:meta.threadId,status:{type:active?"active":"idle"}}});
+ else if(m.method==="thread/turns/list")reply(m.id,{data:[{id:meta.turnId,status:active?"inProgress":"completed"}]});
+ else if(m.method==="turn/start"){meta.turnId="topic-turn-"+(++n);active=true;reply(m.id,{turn:{id:meta.turnId,status:"inProgress"}});}
+ else if(m.method==="fixture/confirm"){reply(m.id,{});send({id:m.params.id,method:"mcpServer/elicitation/request",params:m.params.params});}
+ else if(m.method==="fixture/finish"){active=false;reply(m.id,{});const item={id:"answer",type:"agentMessage",phase:"final_answer",text:"Done"};send({method:"item/completed",params:{...meta,item}});send({method:"turn/completed",params:{...meta,turn:{id:meta.turnId,status:"completed",items:[item]}}});}
+ else if(m.method)reply(m.id,{});
+ else if(String(m.id).startsWith("confirm-"))fs.appendFileSync(${JSON.stringify(response)},JSON.stringify(m)+"\\n");
+});`, { mode: 0o755 });
+  const oldExecutable = process.env.CODEX_EXECUTABLE;
+  process.env.CODEX_EXECUTABLE = executable;
+  const app = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root,
+    trustedSenderIds: ["ou_owner", "ou_other_trusted"], runtimeToken: "fixture-host-token", approverId: "ou_owner",
+    textReplySender: () => ({ ok: true, messageId: "om_reply", chatId: "oc_group", messageAt: null, messageType: "text" }) });
+  const client = new Client({ name: "topic-enroll-fixture", version: "1.0.0" });
+  try {
+    app.store.setSetting("trustedExecutionEnabled", "true");
+    const runtimeUrl = await app.app.listen({ host: "127.0.0.1", port: 0 });
+    config.larkAgentRuntimeUrl = runtimeUrl;
+    const server = larkAgentToolsMcpServer();
+    assert(server);
+    await client.connect(new StdioClientTransport({ command: server.command, args: server.args,
+      env: { ...Object.fromEntries(server.env.map(x => [x.name, x.value])), LARK_AGENT_RUNTIME_URL: runtimeUrl } }));
+    const call = (input: unknown, token: string) => client.callTool({ name: "lark_topic_enrollment", arguments: { context_token: token, input } });
+    const confirmations = () => fs.existsSync(response) ? fs.readFileSync(response, "utf8").trim().split("\n").map(l => JSON.parse(l)) : [];
+    const startTurn = async (senderId: string, threadId: string | null, verified: number) => {
+      const now = new Date().toISOString();
+      const id = Number(app.store.db.prepare(`INSERT INTO lark_messages(message_id,chat_id,chat_type,thread_id,sender_id,sender_type,message_type,content,mentioned,reply_trigger,listener_verified,reply_status,codex_status,raw_json,received_at,created_at)
+        VALUES(?,'oc_group','group',?,?,'user','text','topic test',1,'mention',?,'skipped','failed','{}',?,?)`)
+        .run(`om_${Math.random().toString(36).slice(2)}`, threadId, senderId, verified, now, now).lastInsertRowid);
+      assert.equal(enqueueLarkCodexReply(id), true);
+      const getRow = () => app.store.db.prepare("SELECT codex_session_id,codex_turn_id,codex_task_dir,codex_status FROM lark_messages WHERE id=?").get(id) as
+        { codex_session_id: string | null; codex_turn_id: string | null; codex_task_dir: string | null; codex_status: string };
+      await waitFor(() => Boolean(getRow().codex_turn_id && getRow().codex_task_dir));
+      const row = getRow();
+      const token = fs.readFileSync(path.join(row.codex_task_dir!, "prompt.md"), "utf8").match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
+      assert(token);
+      return { id, row, token, finish: async () => { await codexAppServer.request("fixture/finish", {}); await waitFor(() => getRow().codex_status === "answered"); } };
+    };
+
+    // 1. Trusted non-owner is rejected even in a verified topic turn.
+    const nonOwner = await startTurn("ou_other_trusted", "omt_topic", 1);
+    assert.equal((await call({ action: "get" }, nonOwner.token)).isError, true);
+    assert.equal((await call({ action: "join" }, nonOwner.token)).isError, true);
+    await nonOwner.finish();
+
+    // 2. Owner in group outside a topic: get reports threadId=null, join is rejected.
+    const outside = await startTurn("ou_owner", null, 1);
+    app.store.setSetting("topicNativeModeEnabled", "true");
+    const outsideGet = await call({ action: "get" }, outside.token);
+    assert.notEqual(outsideGet.isError, true, JSON.stringify(outsideGet.content));
+    assert.deepEqual(JSON.parse((outsideGet.content as Array<{ text: string }>)[0].text),
+      { chatId: "oc_group", threadId: null, globalEnabled: true, enrolled: false });
+    assert.equal((await call({ action: "join" }, outside.token)).isError, true);
+    await outside.finish();
+
+    // 3. Owner in group topic: requires listener_verified, respects global switch, preflight, join, leave, and turn end.
+    app.store.setSetting("topicNativeModeEnabled", "false");
+    const owner = await startTurn("ou_owner", "omt_topic", 0);
+    assert.equal((await call({ action: "get" }, owner.token)).isError, true, "listener_verified is required");
+    app.store.db.prepare("UPDATE lark_messages SET listener_verified=1 WHERE id=?").run(owner.id);
+    const disabledGet = await call({ action: "get" }, owner.token);
+    assert.notEqual(disabledGet.isError, true);
+    assert.deepEqual(JSON.parse((disabledGet.content as Array<{ text: string }>)[0].text),
+      { chatId: "oc_group", threadId: "omt_topic", globalEnabled: false, enrolled: false });
+    assert.equal((await call({ action: "join" }, owner.token)).isError, true);
+
+    app.store.setSetting("topicNativeModeEnabled", "true");
+    await codexAppServer.request("fixture/confirm", { id: "confirm-topic-join", params: {
+      threadId: owner.row.codex_session_id, turnId: owner.row.codex_turn_id, serverName: "lark_tools", mode: "form",
+      requestedSchema: { type: "object", properties: {} },
+      _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "lark_topic_enrollment", tool_params: { context_token: owner.token, input: { action: "join" } } }
+    } });
+    assert.deepEqual((await waitFor(() => confirmations().find(r => r.id === "confirm-topic-join"))).result, { action: "accept", content: {} });
+    assert.equal(JSON.parse(((await call({ action: "get" }, owner.token)).content as Array<{ text: string }>)[0].text).enrolled, false);
+
+    assert.equal((await call({ action: "join", threadId: "omt_other" }, owner.token)).isError, true);
+    const joined = await call({ action: "join" }, owner.token);
+    assert.notEqual(joined.isError, true, JSON.stringify(joined.content));
+    assert.deepEqual(JSON.parse((joined.content as Array<{ text: string }>)[0].text),
+      { chatId: "oc_group", threadId: "omt_topic", globalEnabled: true, enrolled: true, action: "join" });
+    assert.equal(JSON.parse(((await call({ action: "get" }, owner.token)).content as Array<{ text: string }>)[0].text).enrolled, true);
+
+    const left = await call({ action: "leave" }, owner.token);
+    assert.notEqual(left.isError, true, JSON.stringify(left.content));
+    assert.deepEqual(JSON.parse((left.content as Array<{ text: string }>)[0].text),
+      { chatId: "oc_group", threadId: "omt_topic", globalEnabled: true, enrolled: false, action: "leave" });
+    await owner.finish();
+    assert.equal((await call({ action: "join" }, owner.token)).isError, true);
+  } finally {
+    await client.close(); await app.app.close(); app.stop();
+    if (oldExecutable === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = oldExecutable;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -17,6 +17,8 @@ approval requirements. Background workers do not inherit foreground access.
 | Runtime capability | MCP tool | Existing behavior |
 | --- | --- | --- |
 | Approval outcome | `lark_approval_status` | Reads the current turn's approval outcomes, never grants access |
+| Conversation execution | `lark_conversation_execution` | Owner-only engine/model read and update for new messages |
+| Topic continuation | `lark_topic_enrollment` | Owner-only read/join/leave for the current group topic (hidden when `native-topics` is disabled) |
 | `forge.deploy.inspect` | `forge__deploy__inspect` | Read-only deployment inspection |
 | `forge.deploy.production` | `forge__deploy__production` | Production deployment; existing approval and target checks |
 | `forge.gitea.review-pr` | `forge__gitea__review-pr` | PR review with existing write policy |

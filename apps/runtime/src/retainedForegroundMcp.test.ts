@@ -78,6 +78,15 @@ async function handle({id, method, params}) {
     const switched = await configCall({action:"set",engineId:"codex",model:"next-model"});
     assert.notEqual(switched.isError,true,JSON.stringify(switched.content));
     assert.deepEqual(JSON.parse(switched.content[0].text).effective,{engineId:"codex",model:"next-model"});
+    const topicCall = input => tools.callTool({name:"lark_topic_enrollment", arguments:{context_token:context, input}});
+    assert((await tools.listTools()).tools.some(tool => tool.name === "lark_topic_enrollment"));
+    const joined = await topicCall({action:"join"});
+    assert.notEqual(joined.isError,true,JSON.stringify(joined.content));
+    assert.deepEqual(JSON.parse(joined.content[0].text),{chatId:"oc_fixture",threadId:"omt_fixture",globalEnabled:true,enrolled:true,action:"join"});
+    assert.equal(JSON.parse((await topicCall({action:"get"})).content[0].text).enrolled,true);
+    const left = await topicCall({action:"leave"});
+    assert.notEqual(left.isError,true,JSON.stringify(left.content));
+    assert.equal(JSON.parse(left.content[0].text).enrolled,false);
     const prompt = params.prompt[0].text;
     assert.match(prompt, /Topic fixture history/);
     assert.match(prompt, /Fixture Member = ou_member/);
@@ -226,6 +235,7 @@ if(args.includes("+messages-resources-download")){
       text: "fixture", sessionId: null, model: null, trusted: true, lane: "foreground" };
     await assert.rejects(client.call({ ...invalidStart, mcpServers: [] }), (error: unknown) => error instanceof RetainedHostError && error.status === 400);
     runtime.store.setSetting("trustedExecutionEnabled", "true");
+    runtime.store.setSetting("topicNativeModeEnabled", "true");
     runtime.store.setSetting("executionReceiptsEnabled", "false");
     const insert = runtime.store.db.prepare(`INSERT INTO lark_messages(id,message_id,chat_id,chat_type,thread_id,sender_id,sender_type,message_type,
       content,mentioned,reply_trigger,listener_verified,reply_status,codex_status,raw_json,received_at,created_at)
