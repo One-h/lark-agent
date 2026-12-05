@@ -51,7 +51,7 @@ import { TaskArtifacts } from "./plugins/taskArtifacts.js";
 import { RetainedExecutionClient } from "@lark-agent/conversation-runtime";
 import { codexForegroundMcpBearer, confirmRetainedLarkMcpTurn, getCodexSocketMcpToolContext, getRetainedLarkMcpToolContext, larkTaskDispatchGuidance,
   resolveRetainedLarkMcpToolContext, retainedForegroundMcpBearer, retainedTaskMcpBearer, retainedTaskMcpContextToken } from "@lark-agent/conversation-runtime";
-import { readLarkReplyReceipt, sendLarkFileReply, uploadLarkReplyFile } from "@lark-agent/adapter-lark-cli";
+import { readLarkReplyReceipt, renderLarkReply, sendLarkFileReply, uploadLarkReplyFile } from "@lark-agent/adapter-lark-cli";
 import { configureOwnerMentionAssist, reconcileOwnerMentionAssists, retryOwnerAssistNotifications, runLarkOwnerAssistMcpTool, ownerAssistMayExecute,
   onOwnerAssistContextChanged, refreshOwnerAssistPolicies, cancelOwnerAssistPendingApprovals, drainOwnerAssistNotifications, activeOwnerAssistRequests, ownerMentionAssistSettings } from "@lark-agent/conversation-runtime";
 import { registerOwnerMentionAssistRoutes } from "./ownerMentionAssistRoutes.js";
@@ -353,8 +353,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     send: (id, text, key) => {
       const source = taskSource(id);
       if (!source) throw new Error("Original task message disappeared");
-      const sent = config.textReplySender ? config.textReplySender(source.message_id, text, key)
-        : sendLarkTextReply(source.message_id, text, key, undefined, Boolean(source.thread_id));
+      let presentation: ReturnType<typeof renderLarkReply> | undefined;
+      try {
+        const { overflowMarkdown: _overflow, ...rendered } = renderLarkReply(text);
+        presentation = rendered;
+      } catch { presentation = undefined; }
+      const sent = config.textReplySender ? config.textReplySender(source.message_id, text, key, presentation)
+        : sendLarkTextReply(source.message_id, text, key, presentation, Boolean(source.thread_id));
       if (!sent.ok) throw new Error("Task reply did not return a success receipt");
       return { receipt: sent.messageId };
     },
@@ -370,8 +375,17 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (process.env.LARK_AGENT_TEST_DATABASE === "1") return;
       const source = taskSource(id);
       if (!source) return;
+      let presentation: ReturnType<typeof renderLarkReply> | undefined;
+      if (!fileKey) {
+        try {
+          const { overflowMarkdown: _overflow, ...rendered } = renderLarkReply(text);
+          presentation = rendered;
+        } catch { presentation = undefined; }
+      }
       const receipt = await readLarkReplyReceipt({ chatId: source.chat_id, threadId: source.thread_id,
-        replyTo: source.message_id, attemptedAt, msgType: fileKey ? "file" : "text", content: fileKey ? { file_key: fileKey } : { text } }, signal);
+        replyTo: source.message_id, attemptedAt,
+        msgType: fileKey ? "file" : (presentation?.msgType ?? "text"),
+        content: fileKey ? { file_key: fileKey } : (presentation?.content ?? { text }) }, signal);
       return receipt?.messageId;
     },
     report: () => app.log.warn("lark_task_orchestration_operation_unconfirmed")
