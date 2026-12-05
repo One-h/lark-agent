@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { supplementalReadScope, wholeTurnScope } from "./wholeTurnScope.js";
+import { boundedReadNamespace, hasWholeTurnReadScope, supplementalReadScope, wholeTurnScope } from "./wholeTurnScope.js";
 import type { TurnApprovalInput } from "./turnAutoApproval.js";
 
 test("managed observability reuse keeps exact source, service, namespace and safe query controls", () => {
@@ -48,5 +48,12 @@ test("managed observability reuse keeps exact source, service, namespace and saf
     assert(!matchesBot({ ...bot, operation: observe(`sum(requests_total${selector}) + other_total`) }));
     assert(!matchesBot({ ...bot, operation: observe(`sum(requests_total${selector}) + sum(other_total${selector})`) }));
     assert(!matchesBot({ ...bot, operation: observe('sum(requests_total{namespace="prod",pod=~".*"})') }));
+
+    // Default-datasource logs (without --uid) are also recognized as bounded read-only.
+    const defaultUidLogs = `python3 ${relative} --insecure logs --query '{namespace="prod",app="demo-api"} |= "503"' --since 15m --limit 40 --max-line-chars 650`;
+    assert.equal(hasWholeTurnReadScope({ ...base, operation: shell(defaultUidLogs) }), true);
+    assert.equal(boundedReadNamespace({ ...base, operation: shell(defaultUidLogs) }), "prod");
+    assert.equal(boundedReadNamespace({ ...base, operation: observe(`sum(increase(requests_total${selector}[2m]))`) }), "prod");
+    assert.equal(boundedReadNamespace({ ...base, operation: "kubectl logs deploy/store -n infra --tail=30" }), "infra");
   } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });

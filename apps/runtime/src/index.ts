@@ -42,7 +42,7 @@ import { type LarkProgressSender, type LarkProgressUpdater } from "@lark-agent/c
 import { runLarkAttachmentMcpTool, runRetainedLarkMediaTool } from "@lark-agent/conversation-runtime";
 import { approvalPlanToolName, confirmExternalLarkMcpTurn, confirmExternalLarkNativeTurn, getLocalLarkMcpToolContext, larkMcpHostCapabilityId,
   boundedReadApprovalPlan, listLarkMcpTools, setExternalNativeApprovalHandler, setWholeTurnNativeApprovalHandler, submitLarkMcpApprovalPlan,
-  approvalStatusToolName, readLarkMcpApprovalStatus, supplementalReadScope, wholeTurnScope } from "@lark-agent/conversation-runtime";
+  approvalStatusToolName, boundedReadNamespace, hasWholeTurnReadScope, readLarkMcpApprovalStatus, supplementalReadScope, wholeTurnScope } from "@lark-agent/conversation-runtime";
 import { McpApprovalBridge, mcpApprovalKey } from "./mcpApprovalBridge.js";
 import { ForgeHostReceipts } from "./forgeHostReceipts.js";
 import { TaskOrchestration, taskCommand, taskInputSchema, type TaskEngineHost, type TaskOrigin } from "./plugins/taskOrchestration.js";
@@ -253,7 +253,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const pendingApprovals = new Map<number, PendingApproval>();
   type ScopeGrant = { allows: ReturnType<typeof wholeTurnScope>; decision: Promise<WholeTaskDecision> };
   const wholeTasks = new Map<string, ScopeGrant & { identity: string; messageId: number; senderId: string; approverId: string;
-    limitedReadOnly: boolean; cwd: string | null; supplements: ScopeGrant[] }>();
+    limitedReadOnly: boolean; cwd: string | null; readNamespace?: string; supplements: ScopeGrant[] }>();
   const authorizations = new Set<{ turnId: string; messageId: number; controller: AbortController; started: boolean }>();
   const removeOwnerContextListener = onOwnerAssistContextChanged(messageId => {
     cancelOwnerAssistPendingApprovals(messageId);
@@ -570,7 +570,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const supplement = restoredSupplement ? supplementalReadScope(input) : undefined;
       if (restoredSupplement && !supplement) throw new LarkApprovalError("blocked");
       state = { identity, messageId: input.messageId, senderId: input.senderId, approverId: approver,
-        ...createGrant(supplement), limitedReadOnly: input.readOnlyWholeTask === true, cwd: input.cwd, supplements: [] };
+        ...createGrant(supplement), limitedReadOnly: input.readOnlyWholeTask === true, cwd: input.cwd,
+        readNamespace: input.readOnlyWholeTask === true ? boundedReadNamespace(input) : undefined, supplements: [] };
       wholeTasks.set(input.turnId, state);
     }
     const assertCurrent = () => {
@@ -581,14 +582,22 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     let result = await waitForTurnAuthorization(state.decision, options.signal);
     assertCurrent();
     if (!result.approved) throw new LarkApprovalError(result.status);
+    let reusedSameNamespaceRead = false;
     if (state.limitedReadOnly && input.readOnlyWholeTask && !state.allows(input)) {
-      const supplement = supplementalReadScope(input);
-      if (!supplement || state.cwd !== input.cwd || requiresManualTurnApproval(input)
-        || result.source === "automatic" && store.setting("turnAutoApprovalEnabled", "false") !== "true") throw new LarkApprovalError("blocked");
-      const existing = state.supplements.find(g => g.allows(input));
-      grant = existing ?? createGrant(supplement);
-      if (!existing) state.supplements.push(grant);
-      result = await waitForTurnAuthorization(grant.decision, options.signal);
+      const candidateNs = boundedReadNamespace(input);
+      if (state.cwd === input.cwd && !requiresManualTurnApproval(input) && hasWholeTurnReadScope(input)
+        && state.readNamespace && candidateNs === state.readNamespace
+        && (result.source === "manual" || store.setting("turnAutoApprovalEnabled", "false") === "true")) {
+        reusedSameNamespaceRead = true;
+      } else {
+        const supplement = supplementalReadScope(input);
+        if (!supplement || state.cwd !== input.cwd || requiresManualTurnApproval(input)
+          || result.source === "automatic" && store.setting("turnAutoApprovalEnabled", "false") !== "true") throw new LarkApprovalError("blocked");
+        const existing = state.supplements.find(g => g.allows(input));
+        grant = existing ?? createGrant(supplement);
+        if (!existing) state.supplements.push(grant);
+        result = await waitForTurnAuthorization(grant.decision, options.signal);
+      }
     }
     const validate = () => {
       assertCurrent();
@@ -598,6 +607,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         // Ordinary reviews grant the active turn, not a list of operations.
         if (!state.limitedReadOnly && !input.readOnlyWholeTask) return;
       }
+      if (reusedSameNamespaceRead) return;
       const manual = result.source === "manual" && !requiresManualTurnApproval(input);
       if (!grant.allows(input, manual))
         throw new LarkApprovalError("blocked");

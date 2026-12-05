@@ -73,7 +73,7 @@ function observabilityScope(args: string[], cwd: string | null, botReadScope: bo
       query.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[\d{1,2}[sm]\]/g, token => token.startsWith("[") ? "[range]" : token)]);
   }
   const uid = flags.get("--uid"), limit = flags.get("--limit"), chars = flags.get("--max-line-chars");
-  if (!uid || !/^[A-Za-z0-9_-]{1,64}$/.test(uid) || !limit || !/^\d{1,3}$/.test(limit) || +limit < 1 || +limit > 100
+  if ((uid !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(uid)) || !limit || !/^\d{1,3}$/.test(limit) || +limit < 1 || +limit > 100
     || !duration(flags.get("--since")) || (chars !== undefined && (!/^\d{1,4}$/.test(chars) || +chars < 1 || +chars > 2000))) return;
   // A single stream selector followed only by literal line filters. Preserve
   // every selector, not just the first namespace or service mentioned.
@@ -141,6 +141,25 @@ export function supplementalReadScope(input: TurnApprovalInput): string | undefi
 
 export function hasWholeTurnReadScope(input: TurnApprovalInput): boolean {
   return input.operationKind === "command" && readScope(input.operation, input.cwd) !== undefined;
+}
+
+export function boundedReadNamespace(input: TurnApprovalInput): string | undefined {
+  if (input.operationKind !== "command") return;
+  const key = readScope(input.operation, input.cwd, true);
+  if (!key) return;
+  const parts = JSON.parse(key) as unknown[];
+  if (parts[0] === "kubectl") {
+    const ns = parts.slice(3).map(String).join(" ").match(/(?:^|\s)(?:--namespace=|--namespace |-n )([A-Za-z0-9.-]+)/);
+    return ns?.[1];
+  }
+  if (parts[0] === "managed-observability") {
+    const labels = parts[3] === "logs" ? parts[5] : parts[5] === "service-labels" ? JSON.parse(String(parts[6])) : undefined;
+    if (Array.isArray(labels)) {
+      const entry = labels.find((pair: unknown) => Array.isArray(pair) && pair[0] === "namespace");
+      if (Array.isArray(entry)) return typeof entry[1] === "string" ? entry[1] : (entry[1] as { value?: string })?.value;
+    }
+  }
+  return undefined;
 }
 
 export function boundedReadApprovalPlan(plan?: ApprovalPlan): ApprovalPlan | undefined {
