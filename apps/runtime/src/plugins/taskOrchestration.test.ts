@@ -13,7 +13,7 @@ const engines = ["codex", "claude", "dsh", "opencode", "agy"];
 const origin: TaskOrigin = { messageId: 1, chatId: "chat", senderId: "requester", trusted: true, policy: "policy" };
 type Native = {
   engineId: string; status: { state: string; sessionId?: string; result?: { status: string; text: string } };
-  inputs: { id: string; state: string }[]; approvals: { id: string }[];
+  inputs: { id: string; state: string }[]; approvals: { id: string; operation?: { engineId: string; text: string; cwd: string } }[];
 };
 
 function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boolean; artifacts?: boolean; handoffProgress?: string[] } = {}) {
@@ -78,7 +78,7 @@ function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boo
     state.status = { ...state.status, state: "finished", result: { status: "completed", text } };
   };
   t.after(() => { service.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { db, get service() { return service; }, starts, steering, native, sent, answers, finish, files, postedFiles, artifacts, dir,
+  return { db, host, get service() { return service; }, starts, steering, native, sent, answers, finish, files, postedFiles, artifacts, dir,
     revision(id: string) {
       return db.prepare("SELECT task_revision FROM lark_orchestration_tasks WHERE id=?").pluck().get(id) as number;
     },
@@ -472,4 +472,50 @@ test("upgrading the previous pilot preserves accepted task identity and never re
   await tick(f);
   assert.equal(f.starts.length, 1);
   assert.equal(f.db.prepare("SELECT COUNT(*) FROM lark_orchestration_contracts").pluck().get(), 1);
+});
+
+test("dynamic concurrency limits and authorizeOperation route worker approvals without restart", async t => {
+  const f = fixture(t);
+  let limits = { global: 1, perEngine: 1 };
+  const reviewed: string[] = [];
+  const service = new TaskOrchestration({
+    db: f.db,
+    host: f.host,
+    workspace: () => f.dir,
+    concurrency: () => limits,
+    allows: () => true,
+    authorizeOperation: async (_origin, _jobId, request) => {
+      reviewed.push(request.text);
+      return request.text.includes("read-only");
+    },
+    send: (_id, body) => ({ receipt: `om_${body.length}` }),
+    report: () => {}
+  });
+  t.after(() => service.close());
+
+  await service.command({ ...origin, messageId: 101, trusted: false }, { ...dispatch, worker: { engine: "claude" } }, approved);
+  await service.command({ ...origin, messageId: 102, trusted: false }, { ...dispatch, worker: { engine: "claude" } }, approved);
+  await service.tick();
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.starts[0].workerTools, true);
+
+  // Raise concurrency dynamically without restarting.
+  limits = { global: 4, perEngine: 2 };
+  await service.tick();
+  assert.equal(f.starts.length, 2);
+
+  // Route pending native approvals through authorizeOperation.
+  const firstId = String(f.starts[0].id);
+  const snap = f.native.get(firstId)!;
+  snap.approvals.push(
+    { id: "req-allow", operation: { engineId: "claude", text: "Run read-only query", cwd: f.dir } },
+    { id: "req-deny", operation: { engineId: "claude", text: "Run rm -rf /", cwd: f.dir } }
+  );
+  await service.tick();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(reviewed, ["Run read-only query", "Run rm -rf /"]);
+  assert.deepEqual(f.answers.map(a => ({ id: a.requestId, allow: a.allow })), [
+    { id: "req-allow", allow: true },
+    { id: "req-deny", allow: false }
+  ]);
 });

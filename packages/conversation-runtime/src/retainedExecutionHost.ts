@@ -5,7 +5,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { ExecutionEngine } from "./executionEngines.js";
 import { engineImageBytes, larkExecutionPolicy } from "./executionEngines.js";
-import { retainedForegroundMcpPrompt } from "./retainedForegroundMcp.js";
+import { retainedForegroundMcpPrompt, retainedTaskMcpPrompt } from "./retainedForegroundMcp.js";
 import { RetainedExecutionTurns } from "./retainedExecutionTurns.js";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/);
@@ -21,6 +21,7 @@ const calls = z.discriminatedUnion("method", [
     sessionId: z.string().min(1).max(256).nullable(), model: z.string().min(1).max(256).nullable(),
     trusted: z.boolean(), deadline: z.iso.datetime().optional(), cwd: z.string().min(1).max(4096).optional(),
     lane: z.enum(["foreground", "task"]).optional(), taskId: z.uuid().optional(),
+    workerTools: z.boolean().optional(),
     resumeProof: z.string().regex(/^[a-f0-9]{64}$/).optional(), images: foregroundImages.optional()
   }),
   z.strictObject({ method: z.literal("attach"), generation, id, afterSequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }),
@@ -60,6 +61,7 @@ export async function listenRetainedExecutionHost(options: {
   mcpServers?: Parameters<ExecutionEngine["open"]>[0]["mcpServers"];
   foregroundMcpServer?: NonNullable<Parameters<ExecutionEngine["open"]>[0]["mcpServers"]>[number];
   foregroundMediaMcpServer?: NonNullable<Parameters<ExecutionEngine["open"]>[0]["mcpServers"]>[number];
+  taskMcpServer?: NonNullable<Parameters<ExecutionEngine["open"]>[0]["mcpServers"]>[number];
   taskWorkspaces?: readonly string[];
   taskWorkspaceEngineIds?: readonly string[];
 }) {
@@ -156,6 +158,7 @@ export async function listenRetainedExecutionHost(options: {
       if (task !== Boolean(call.taskId) || !task && call.resumeProof || task && !call.sessionId && call.resumeProof)
         return send(422, { error: "invalid task session scope" });
       const foregroundServer = foreground ? options.foregroundMcpServer : undefined;
+      const taskServer = task && call.workerTools && options.taskMcpServer ? options.taskMcpServer : undefined;
       if (foreground && (call.cwd !== undefined || !foregroundServer || !supportsForegroundMcp(call.engineId))) {
         return send(422, { error: "foreground tools are unavailable for this execution request" });
       }
@@ -177,12 +180,14 @@ export async function listenRetainedExecutionHost(options: {
       if (duration !== undefined && (duration <= 0 || duration > 1_800_000)) return send(422, { error: "invalid execution deadline" });
       const start = { model: call.model, sessionId: call.sessionId, policy,
         mcpServers: foregroundServer ? [foregroundServer, ...(options.foregroundMediaMcpServer ? [options.foregroundMediaMcpServer] : [])]
+          : taskServer ? [taskServer]
           : task ? undefined : options.mcpServers,
         retainedDispatch: {
           key: `lark-task:${hostGeneration}/${call.id}`,
           recordNativeIdentity: (identity: { sessionId: string; turnId: string | null }) => nativeIdentities.set(call.id, identity)
         } };
-      const text = foreground ? retainedForegroundMcpPrompt(call.text, options.token, hostGeneration, call.id, call.trusted) : call.text;
+      const text = foreground ? retainedForegroundMcpPrompt(call.text, options.token, hostGeneration, call.id, call.trusted)
+        : taskServer ? retainedTaskMcpPrompt(call.text, options.token, hostGeneration, call.id) : call.text;
       turns.start(call.id, engine, start, text, duration, call.images);
       if (foreground) foregroundTurns.add(call.id);
       if (taskScope) taskScopes.set(call.id, taskScope);

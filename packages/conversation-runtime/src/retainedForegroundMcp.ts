@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 
 export const larkTaskDispatchGuidance =
-  "简单问题直接答；独立查证、并行分工或换引擎明显有益时，在原任务范围内自行判断是否下派。" +
+  "简单问答或只需当前会话简短处理的请求直接答；凡是超出直接问答、需要多步执行并产出独立交付物或结论的任务（如调研、数据核对出表、代码排查与修改、独立查证、并行分工或换引擎更合适），优先在原任务范围内下派，单 Worker 直接交付时设 delivery=\"worker_only\"。" +
   "用户指定执行引擎或要求不下派时，按用户要求处理；未指定引擎时选已知可用且适合的引擎。" +
   "已有任务的补充交给原 Worker。下派不意味着额外加验收或扩大授权。";
 
@@ -14,6 +14,25 @@ export function retainedForegroundMcpBearer(controlKey: string): string {
 export function retainedForegroundMcpContextToken(controlKey: string, generation: string, turnId: string): string {
   return createHmac("sha256", controlKey).update(JSON.stringify(["lark:retained-foreground:mcp-context:v1", generation, turnId]))
     .digest().subarray(0, 24).toString("base64url");
+}
+
+export function retainedTaskMcpBearer(controlKey: string): string {
+  return createHmac("sha256", controlKey).update("lark:retained-task:mcp-bearer:v1").digest("base64url");
+}
+
+export function retainedTaskMcpContextToken(controlKey: string, generation: string, jobId: string): string {
+  return createHmac("sha256", controlKey).update(JSON.stringify(["lark:retained-task:mcp-context:v1", generation, jobId]))
+    .digest().subarray(0, 24).toString("base64url");
+}
+
+export function larkTaskWorkerMcpInstruction(token?: string): string {
+  if (!token) return "";
+  return `发布、PR 评审、Issue 分析、待办、飞书消息等宿主能力可通过 lark_tools MCP 调用。工具参数使用本轮 context_token=${token}，业务参数放在 input 内；令牌不可对外展示，不使用历史令牌。不要再二次派工。按实际工具结果继续，不把未执行说成已完成。`;
+}
+
+export function retainedTaskMcpPrompt(text: string, controlKey: string, generation: string, jobId: string): string {
+  const token = retainedTaskMcpContextToken(controlKey, generation, jobId);
+  return `${text}\n\n${larkTaskWorkerMcpInstruction(token)}`;
 }
 
 export function larkMcpToolsInstruction(token?: string, trusted = false): string {

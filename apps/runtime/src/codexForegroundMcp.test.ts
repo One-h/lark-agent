@@ -48,7 +48,8 @@ test("the original Codex MCP client discovers the new catalog after a Lark resta
     if (rpc.method === "thread/items/list") return send({ data: nativeActive ? [] : [{ turnId: turn, item }], nextCursor: null });
     if (rpc.method === "turn/start") {
       const input = JSON.stringify(rpc.params.input);
-      assert.equal(input.match(/简单问题直接答/g)?.length, 1);
+      assert.equal(input.match(/简单问答/g)?.length, 1);
+      assert.ok(input.includes("产出独立交付物或结论"));
       assert.ok(input.includes("并行分工"));
       const token = input.match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
       assert(token);
