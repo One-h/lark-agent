@@ -35,6 +35,7 @@ async function fixture(t: TestContext) {
   const wss = new WebSocketServer({ server });
   const client = new CodexAppServerClient(() => root, { socketPath });
   const calls: Call[] = [];
+  const archiveCalls: Call[] = [];
   const serverResponses: { id: number; error?: { code: number }; result?: unknown }[] = [];
   let peer: WebSocket;
   const send = (message: unknown) => peer.send(JSON.stringify(message));
@@ -44,6 +45,7 @@ async function fixture(t: TestContext) {
     socket.on("message", data => {
       const call = JSON.parse(data.toString()) as Call;
       if (call.method === "initialize" || call.method === "thread/unsubscribe") reply(call, {});
+      else if (call.method === "thread/archive" || call.method === "thread/unarchive") { archiveCalls.push(call); reply(call, {}); }
       else if (!call.method) serverResponses.push(call);
       else if (call.method !== "initialized") calls.push(call);
     });
@@ -58,7 +60,7 @@ async function fixture(t: TestContext) {
   await once(server, "listening");
 
   return {
-    root, calls, client, reply, serverResponses, send, disconnect: () => peer.close(),
+    root, calls, archiveCalls, client, reply, serverResponses, send, disconnect: () => peer.close(),
     notify: (method: string, params: unknown) => send({ method, params }),
     nth: (method: string, index = 0) => until(() => calls.filter(call => call.method === method)[index]),
     thread: (call: Call, id: string, overrides = {}) => reply(call, {
@@ -153,6 +155,7 @@ test("Codex guards input and only confirms native steer acknowledgements and ter
   const controls = new AbortController();
   const opening = engine.open({ sessionId: "resumed-thread", model: null, policy: larkExecutionPolicy(f.root, true), signal: controls.signal });
   f.read(await f.nth("thread/read"), "resumed-thread");
+  assert.equal(f.archiveCalls.filter(call => call.method === "thread/unarchive").length, 1);
   f.thread(await f.nth("thread/resume"), "resumed-thread");
   const session = await opening;
   try {

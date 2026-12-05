@@ -143,9 +143,15 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
       let id = sessionId, attached = false, disconnected = false;
       if (id !== null) ownedThreads.add(id);
       const offExit = client.onExit(() => { disconnected = true; });
-      const release = async () => {
+      const release = async (archive = false) => {
         try {
-          if (attached && !disconnected) await client.requestIfRunning("thread/unsubscribe", { threadId: id }, interruptTimeout);
+          if (attached && !disconnected && id !== null) {
+            if (archive) {
+              try { await client.requestIfRunning("thread/archive", { threadId: id }, interruptTimeout); }
+              catch { /* Archiving is best-effort; still unsubscribe cleanly. */ }
+            }
+            await client.requestIfRunning("thread/unsubscribe", { threadId: id }, interruptTimeout);
+          }
         } finally {
           offExit();
           if (id !== null) ownedThreads.delete(id);
@@ -172,6 +178,12 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
           ? { type: "readOnly", networkAccess: useApprovalBridge }
           : { type: "dangerFullAccess" };
         if (sessionId !== null) {
+          try {
+            await client.requestIfRunning("thread/unarchive", { threadId: sessionId }, rpcTimeout);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (!/not archived|already active/i.test(message)) throw error;
+          }
           const existing = await client.requestIfRunning<{ thread?: NativeThread }>("thread/read", { threadId: sessionId, includeTurns: false }, rpcTimeout);
           if (existing?.thread?.id !== sessionId || !sameDirectory(existing.thread.cwd, cwd)) {
             throw new Error("Codex could not verify the original thread identity and workspace");
@@ -219,7 +231,7 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
         retainedDispatch?.recordNativeIdentity({ sessionId: id, turnId: null });
         return codexSession(client, id, cwd, model, sandboxPolicy, approvalPolicy, useApprovalBridge ? authorizeNative : undefined, retainedDispatch, () => disconnected, release);
       } catch (error) {
-        await release().catch(() => {});
+        await release(false).catch(() => {});
         throw error;
       }
     }
@@ -247,7 +259,7 @@ function describeCodexApprovalRequest(request: CodexAppServerRequest): string {
 
 function codexSession(client: CodexAppServerClient, id: string, cwd: string, model: string | null, sandboxPolicy: NativeSandbox,
   approvalPolicy: "never" | "on-request", authorizeNative: ExecutionNativeApproval | undefined,
-  dispatch: RetainedDispatch | undefined, disconnected: () => boolean, release: () => Promise<void>): ExecutionEngineSession {
+  dispatch: RetainedDispatch | undefined, disconnected: () => boolean, release: (archive?: boolean) => Promise<void>): ExecutionEngineSession {
   const lifetime = new AbortController();
   let active: ActiveTurn | undefined;
   let closing: Promise<void> | undefined, uncertain = false;
@@ -278,7 +290,7 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
       return closing ??= (async () => {
         lifetime.abort();
         await active?.done?.catch(() => {});
-        await release();
+        await release(!uncertain);
       })();
     }
   };
