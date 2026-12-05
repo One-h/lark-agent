@@ -137,7 +137,7 @@ export class RetainedLarkExecution {
     const suffix = (input.images?.length && !acceptsImages ? unavailableEngineImages : "") + (media ? "\n\n" + media : "");
     const text = unicodeSafePrefix(input.prompt, 24_000 - suffix.length) + suffix;
     const turnId = randomUUID();
-    const deadline = new Date(Date.now() + (input.trusted ? 180_000 : 600_000)).toISOString();
+    const deadline = new Date(Date.now() + 1_800_000).toISOString();
     trace.stage = "admission";
     this.db.transaction(() => {
       if (!this.hooks.admit(input)) throw new DispatchRefusal("context_changed");

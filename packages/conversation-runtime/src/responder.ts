@@ -5342,7 +5342,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
     if (stage) showWork();
     else showProgress("start", `${engine.descriptor.label} 正在处理。`);
   }, config.larkCodexInterimReplyDelayMs);
-  const limit = setTimeout(() => controller.abort(), authorizeNative ? 600_000 : 180_000);
+  const limit = setTimeout(() => controller.abort(), 1_800_000);
   run.done = (async () => {
     let closeTimer: NodeJS.Timeout | undefined;
     const closeAfterAbort = () => { closeTimer = setTimeout(() => { void session.close(); }, 5_000); };
