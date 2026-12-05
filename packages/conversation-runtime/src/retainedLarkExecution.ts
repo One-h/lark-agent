@@ -52,11 +52,15 @@ export class RetainedLarkExecution {
     return this.db.prepare("SELECT * FROM lark_retained_turns WHERE finalized=0").all() as Binding[];
   }
 
+  private isExpired(deadline: string): boolean {
+    return Boolean(deadline) && Date.parse(deadline) <= Date.now();
+  }
+
   owns(messageId: number, turnId: string, requestId?: string): boolean {
     const binding = this.get(messageId);
     const local = this.active.get(turnId);
     return Boolean(binding?.turn_id === turnId && local && !local.controller.signal.aborted && this.hooks.current(binding)
-      && Date.parse(binding.deadline) > Date.now() && (!requestId || local.pending.has(requestId)));
+      && !this.isExpired(binding.deadline) && (!requestId || local.pending.has(requestId)));
   }
 
   async confirm(messageId: number, turnId: string, requestId: string): Promise<boolean> {
@@ -114,7 +118,7 @@ export class RetainedLarkExecution {
 
   private foregroundCurrent(binding: Binding, sessionId?: string): boolean {
     if (this.lifetime.signal.aborted || !this.db.open || this.cancelling.has(binding.turn_id)
-      || !this.supports(binding.engine_id) || !(Date.parse(binding.deadline) > Date.now())) return false;
+      || !this.supports(binding.engine_id) || this.isExpired(binding.deadline)) return false;
     const current = this.get(binding.message_id);
     return Boolean(current?.turn_id === binding.turn_id && current.generation === binding.generation
       && current.engine_id === binding.engine_id && current.session_key === binding.session_key
@@ -137,7 +141,7 @@ export class RetainedLarkExecution {
     const suffix = (input.images?.length && !acceptsImages ? unavailableEngineImages : "") + (media ? "\n\n" + media : "");
     const text = unicodeSafePrefix(input.prompt, 24_000 - suffix.length) + suffix;
     const turnId = randomUUID();
-    const deadline = new Date(Date.now() + 1_800_000).toISOString();
+    const deadline = "";
     trace.stage = "admission";
     this.db.transaction(() => {
       if (!this.hooks.admit(input)) throw new DispatchRefusal("context_changed");
@@ -152,7 +156,7 @@ export class RetainedLarkExecution {
     })();
     try {
       await this.client.call({ method: "start", generation: host.generation, id: turnId, engineId: input.engineId,
-        text, ...(acceptsImages && input.images?.length && { images: input.images }), sessionId: input.sessionId, model: input.model, trusted: input.trusted, deadline,
+        text, ...(acceptsImages && input.images?.length && { images: input.images }), sessionId: input.sessionId, model: input.model, trusted: input.trusted,
         ...(foreground ? { lane: "foreground" } : {}) }, this.lifetime.signal);
     } catch (error) {
       trace.stage = "start_receipt";
@@ -214,7 +218,7 @@ export class RetainedLarkExecution {
     try { snapshot = await this.call(binding, { method: "attach", afterSequence: local?.sequence ?? 0 }); }
     catch (error) {
       if (!this.lifetime.signal.aborted && (error instanceof RetainedHostError && error.status === 409
-        || Date.parse(binding.deadline) <= Date.now())) this.finish(binding, null);
+        || this.isExpired(binding.deadline))) this.finish(binding, null);
       return;
     }
     if (this.lifetime.signal.aborted) return;
@@ -235,7 +239,7 @@ export class RetainedLarkExecution {
       this.finish(binding, snapshot.status.result);
       return;
     }
-    if (Date.parse(binding.deadline) <= Date.now()) {
+    if (this.isExpired(binding.deadline)) {
       await this.cancel(binding);
       if (!this.lifetime.signal.aborted) this.finish(binding, null);
       return;

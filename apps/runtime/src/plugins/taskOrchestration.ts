@@ -789,7 +789,7 @@ export class TaskOrchestration {
             ...(proof ? { resumeProof: proof } : {}),
             text: prompt, sessionId: job.kind === "worker" ? task.worker_session : job.resume_session, model: route.model ?? null,
             ...(workspace !== host.workspace ? { cwd: workspace } : {}),
-            trusted: Boolean(task.trusted), deadline: new Date(Date.now() + 600_000).toISOString() }, signal);
+            trusted: Boolean(task.trusted) }, signal);
         } catch (error) {
           if (signal.aborted) return;
           this.options.report(error);

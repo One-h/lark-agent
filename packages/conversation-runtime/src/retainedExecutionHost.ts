@@ -202,7 +202,7 @@ export async function listenRetainedExecutionHost(options: {
         return send(422, { error: "engine cannot enforce requested execution policy" });
       }
       const duration = call.deadline ? Date.parse(call.deadline) - Date.now() : undefined;
-      if (duration !== undefined && (duration <= 0 || duration > 1_800_000)) return send(422, { error: "invalid execution deadline" });
+      if (duration !== undefined && duration <= 0) return send(422, { error: "invalid execution deadline" });
       const start = { model: call.model, sessionId: call.sessionId, policy,
         mcpServers: foregroundServer ? [foregroundServer, ...(options.foregroundMediaMcpServer ? [options.foregroundMediaMcpServer] : [])]
           : taskServer ? [taskServer]
