@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { CodexAppServerClient, unicodeSafePrefix, type CodexAppServerNotification } from "@lark-agent/adapter-codex-app-server";
-import type { ExecutionEngine, ExecutionEngineEvent, ExecutionEngineSession, ExecutionTurnResult, LarkExecutionPolicy } from "@lark-agent/conversation-runtime";
+import { CodexAppServerClient, unicodeSafePrefix, type CodexAppServerNotification, type CodexAppServerRequest } from "@lark-agent/adapter-codex-app-server";
+import type { ExecutionEngine, ExecutionEngineEvent, ExecutionEngineSession, ExecutionNativeApproval, ExecutionTurnResult, LarkExecutionPolicy } from "@lark-agent/conversation-runtime";
 
 const textLimit = 24_000;
 const rpcTimeout = 10_000;
@@ -17,7 +17,7 @@ type NativeTurn = { id?: string; status?: string; items?: NativeItem[] };
 type NativeThread = { id?: string; cwd?: string; status?: { type?: string }; turns?: NativeTurn[] };
 type RetainedDispatch = { key: string; recordNativeIdentity(identity: { sessionId: string; turnId: string | null }): unknown };
 type TaskCodexOpen = Parameters<ExecutionEngine["open"]>[0] & { retainedDispatch?: RetainedDispatch };
-type NativeSandbox = { type: "dangerFullAccess" } | { type: "readOnly"; networkAccess: false };
+type NativeSandbox = { type: "dangerFullAccess" } | { type: "readOnly"; networkAccess: boolean };
 type ActiveTurn = { turnId?: string; terminal: boolean; signal: AbortSignal; done?: Promise<ExecutionTurnResult> };
 type NativeEvent = { turnId: string } & (
   | { kind: "delta"; text: string; truncated: boolean }
@@ -80,17 +80,18 @@ function turnEvent(threadId: string, { method, params }: CodexAppServerNotificat
 }
 
 // Startup overrides remove inherited servers before the restricted process opens a thread.
-export function createTaskRestrictedCodexPool(env?: () => NodeJS.ProcessEnv) {
+export function createTaskRestrictedCodexPool(env?: () => NodeJS.ProcessEnv, larkToolsMcpConfig: readonly string[] = []) {
   const clients = new Map<string, CodexAppServerClient>();
   return {
-    get(cwd: string, disabled: Record<string, false>) {
+    get(cwd: string, disabled: Record<string, false>, allowLarkTools = false) {
       const overrides = Object.keys(disabled).sort().map(key => key + "=false");
-      const key = JSON.stringify(overrides);
+      const mcp = allowLarkTools ? [...larkToolsMcpConfig] : [];
+      const key = JSON.stringify([overrides, allowLarkTools]);
       const previous = clients.get(key);
       if (previous) return previous;
       if (clients.size >= 8) throw new Error("Too many distinct restricted Codex configurations");
       const created = new CodexAppServerClient(() => cwd, { env,
-        config: () => [...Object.entries(restrictedConfig).map(([name, value]) => name + "=" + JSON.stringify(value)), ...overrides] });
+        config: () => [...Object.entries(restrictedConfig).map(([name, value]) => name + "=" + JSON.stringify(value)), ...mcp, ...overrides] });
       clients.set(key, created);
       return created;
     },
@@ -109,14 +110,19 @@ async function mcpEntries(client: CodexAppServerClient, cwd: string): Promise<Re
 
 // The host owns the trusted client and isolated restricted client lifetimes.
 export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: readonly string[] = [],
-  restrictedPool?: ReturnType<typeof createTaskRestrictedCodexPool>): ExecutionEngine {
+  restrictedPool?: ReturnType<typeof createTaskRestrictedCodexPool>, supportsTaskLarkTools = false): ExecutionEngine {
   const configuredModels = [...models];
   const ownedThreads = new Set<string>();
   return {
     descriptor: { id: "codex", label: "Codex", models: configuredModels },
     supportsPolicy,
-    async open({ sessionId, model, policy, signal, mcpServers, retainedDispatch }: TaskCodexOpen) {
-      if (!supportsPolicy(policy) || mcpServers?.length) throw new Error("Codex task engine cannot enforce requested execution policy or MCP servers");
+    async open({ sessionId, model, policy, signal, mcpServers, authorizeNative, retainedDispatch }: TaskCodexOpen) {
+      const larkToolsRequested = Boolean(mcpServers?.length)
+        && supportsTaskLarkTools
+        && mcpServers!.every(server => server.name === "lark_tools");
+      if (!supportsPolicy(policy) || (mcpServers?.length && !larkToolsRequested)) {
+        throw new Error("Codex task engine cannot enforce requested execution policy or MCP servers");
+      }
       if (model !== null && !configuredModels.includes(model)) throw new Error("Codex task model is not configured");
       signal.throwIfAborted();
       const { cwd, sandbox } = policy;
@@ -127,10 +133,12 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
         const names = Object.keys(await mcpEntries(baseClient, cwd));
         if (names.length > 100 || names.some(name => !/^[A-Za-z0-9_-]{1,100}$/.test(name)))
           throw new Error("Codex cannot disable inherited MCP configuration");
-        disabledMcp = Object.fromEntries(names.map(name => [`mcp_servers.${name}.enabled`, false]));
+        disabledMcp = Object.fromEntries(names
+          .filter(name => !(larkToolsRequested && name === "lark_tools"))
+          .map(name => [`mcp_servers.${name}.enabled`, false]));
       }
       signal.throwIfAborted();
-      const client = restricted ? restrictedPool?.get(cwd, disabledMcp) ?? baseClient : baseClient;
+      const client = restricted ? restrictedPool?.get(cwd, disabledMcp, larkToolsRequested) ?? baseClient : baseClient;
       if (sessionId !== null && (!sessionId.trim() || ownedThreads.has(sessionId))) throw new Error("Invalid or already open Codex thread");
       let id = sessionId, attached = false, disconnected = false;
       if (id !== null) ownedThreads.add(id);
@@ -149,15 +157,20 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
         const confirmedDisabled = new Set<string>();
         if (restricted && client !== baseClient) {
           for (const [name, entry] of Object.entries(await mcpEntries(client, cwd))) {
+            if (larkToolsRequested && name === "lark_tools") continue;
             if (!Object.hasOwn(disabledMcp, `mcp_servers.${name}.enabled`)
               || !entry || typeof entry !== "object" || (entry as { enabled?: unknown }).enabled !== false)
               throw new Error("Codex restricted process has an enabled MCP server");
             confirmedDisabled.add(name);
           }
         }
-        // Authorization to dispatch is not permission to elevate a native operation.
-        const approvalPolicy = "never";
-        const sandboxPolicy: NativeSandbox = restricted ? { type: "readOnly", networkAccess: false } : { type: "dangerFullAccess" };
+        // When an approval bridge is wired, untrusted workers use on-request approval and read-only network access.
+        // Without an approval bridge, fall back to fail-closed readOnly + offline + approvalPolicy=never.
+        const useApprovalBridge = restricted && Boolean(authorizeNative);
+        const approvalPolicy = useApprovalBridge ? "on-request" : "never";
+        const sandboxPolicy: NativeSandbox = restricted
+          ? { type: "readOnly", networkAccess: useApprovalBridge }
+          : { type: "dangerFullAccess" };
         if (sessionId !== null) {
           const existing = await client.requestIfRunning<{ thread?: NativeThread }>("thread/read", { threadId: sessionId, includeTurns: false }, rpcTimeout);
           if (existing?.thread?.id !== sessionId || !sameDirectory(existing.thread.cwd, cwd)) {
@@ -183,7 +196,7 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
         ownedThreads.add(id);
         signal.throwIfAborted();
         if (!sameDirectory(opened?.cwd, cwd) || !sameDirectory(opened?.thread?.cwd, cwd)
-          || opened?.sandbox?.type !== sandboxPolicy.type || restricted && opened.sandbox.networkAccess !== false || opened.approvalPolicy !== approvalPolicy
+          || opened?.sandbox?.type !== sandboxPolicy.type || (restricted && !useApprovalBridge && opened.sandbox.networkAccess !== false) || opened.approvalPolicy !== approvalPolicy
           || (model !== null && opened.model !== model)) throw new Error("Codex did not confirm the requested execution policy or model");
         if (sessionId !== null && opened.thread?.status?.type !== "idle") throw new Error("Resumed Codex thread is not idle");
         if (restricted) {
@@ -191,17 +204,20 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
           const inventory = await client.requestIfRunning<{ data?: InventoryEntry[]; nextCursor?: unknown }>("mcpServerStatus/list",
             { threadId: id, detail: "toolsAndAuthOnly", limit: 100 }, rpcTimeout);
           // App Server may include disabled config entries in its inventory.
-          if (!Array.isArray(inventory?.data) || inventory.nextCursor != null || inventory.data.some(entry =>
-            !entry || typeof entry.name !== "string" || !confirmedDisabled.has(entry.name) || entry.authStatus !== "unsupported"
-            || !entry.tools || typeof entry.tools !== "object" || Object.keys(entry.tools).length
-            || entry.resources != null && (!Array.isArray(entry.resources) || entry.resources.length)
-            || entry.resourceTemplates != null && (!Array.isArray(entry.resourceTemplates) || entry.resourceTemplates.length))) {
+          if (!Array.isArray(inventory?.data) || inventory.nextCursor != null || inventory.data.some(entry => {
+            if (!entry || typeof entry.name !== "string") return true;
+            if (larkToolsRequested && entry.name === "lark_tools") return false;
+            return !confirmedDisabled.has(entry.name) || entry.authStatus !== "unsupported"
+              || !entry.tools || typeof entry.tools !== "object" || Object.keys(entry.tools).length
+              || entry.resources != null && (!Array.isArray(entry.resources) || entry.resources.length)
+              || entry.resourceTemplates != null && (!Array.isArray(entry.resourceTemplates) || entry.resourceTemplates.length);
+          })) {
             throw new Error("Codex did not confirm that the restricted thread has no MCP servers");
           }
         }
         signal.throwIfAborted();
         retainedDispatch?.recordNativeIdentity({ sessionId: id, turnId: null });
-        return codexSession(client, id, cwd, model, sandboxPolicy, retainedDispatch, () => disconnected, release);
+        return codexSession(client, id, cwd, model, sandboxPolicy, approvalPolicy, useApprovalBridge ? authorizeNative : undefined, retainedDispatch, () => disconnected, release);
       } catch (error) {
         await release().catch(() => {});
         throw error;
@@ -210,7 +226,27 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
   };
 }
 
+function describeCodexApprovalRequest(request: CodexAppServerRequest): string {
+  const params = (request.params ?? {}) as Record<string, unknown>;
+  if (request.method === "item/commandExecution/requestApproval") {
+    const command = typeof params.command === "string" && params.command.trim() ? params.command.trim()
+      : Array.isArray(params.command) ? params.command.filter((part): part is string => typeof part === "string").join(" ") : "";
+    const reason = typeof params.reason === "string" && params.reason.trim() ? ` (${params.reason.trim()})` : "";
+    return command ? `Run command: ${command}${reason}` : `Run command${reason}`;
+  }
+  if (request.method === "item/fileChange/requestApproval") {
+    const reason = typeof params.reason === "string" && params.reason.trim() ? `: ${params.reason.trim()}` : "";
+    return `Modify workspace files${reason}`;
+  }
+  if (request.method === "item/permissions/requestApproval") {
+    const reason = typeof params.reason === "string" && params.reason.trim() ? `: ${params.reason.trim()}` : "";
+    return `Request additional permissions${reason}`;
+  }
+  return request.method;
+}
+
 function codexSession(client: CodexAppServerClient, id: string, cwd: string, model: string | null, sandboxPolicy: NativeSandbox,
+  approvalPolicy: "never" | "on-request", authorizeNative: ExecutionNativeApproval | undefined,
   dispatch: RetainedDispatch | undefined, disconnected: () => boolean, release: () => Promise<void>): ExecutionEngineSession {
   const lifetime = new AbortController();
   let active: ActiveTurn | undefined;
@@ -308,6 +344,28 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
       } catch (error) { fail(error); }
     });
     let transportError: Error | undefined;
+    const offRequest = authorizeNative ? client.onRequest(request => {
+      if (request.method !== "item/commandExecution/requestApproval"
+        && request.method !== "item/fileChange/requestApproval"
+        && request.method !== "item/permissions/requestApproval") return false;
+      const params = (request.params ?? {}) as { threadId?: unknown; turnId?: unknown; permissions?: unknown };
+      if (params.threadId !== id) return false;
+      if (current.turnId && typeof params.turnId === "string" && params.turnId !== current.turnId) return false;
+      const stillCurrent = () => !current.terminal && !current.signal.aborted && !disconnected();
+      const text = describeCodexApprovalRequest(request);
+      void authorizeNative({ engineId: "codex", text, cwd }, current.signal, stillCurrent)
+        .catch(() => false)
+        .then(allow => {
+          if (disconnected()) return;
+          if (request.method === "item/permissions/requestApproval") {
+            client.respondToRequest(request.id, { permissions: allow && params.permissions && typeof params.permissions === "object" ? params.permissions : {} });
+          } else {
+            client.respondToRequest(request.id, { decision: allow ? "accept" : "decline" });
+          }
+        })
+        .catch(() => {});
+      return true;
+    }) : undefined;
     const offExit = client.onExit(error => {
       transportError = error;
       if (current.turnId) fail(error);
@@ -317,7 +375,7 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
       let turn: NativeTurn | undefined;
       try {
         const started = await client.requestIfRunning<{ turn?: NativeTurn }>("turn/start", {
-          threadId: id, cwd, model, approvalPolicy: "never", approvalsReviewer: "user", sandboxPolicy,
+          threadId: id, cwd, model, approvalPolicy, approvalsReviewer: "user", sandboxPolicy,
           ...(dispatch && dispatchInput ? { input: [{ type: "text", text: dispatchInput }], clientUserMessageId: dispatch.key } : { input })
         }, rpcTimeout);
         turn = started?.turn;
@@ -357,6 +415,7 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
     } finally {
       clearTimeout(interruptTimer);
       current.signal.removeEventListener("abort", interrupt);
+      offRequest?.();
       offNotification();
       offExit();
     }

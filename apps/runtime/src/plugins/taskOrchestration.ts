@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
@@ -50,7 +50,7 @@ type Snapshot = {
   nativeIdentity?: { sessionId: string; turnId: string | null };
   sessionProof?: string;
   status: { state: string; sessionId?: string | null; result?: { status: string; text?: string } };
-  approvals: { id: string }[];
+  approvals: { id: string; operation?: { engineId: string; text: string; cwd: string } }[];
   inputs?: { id: string; state: "accepted" | "notAccepted" | "uncertain" | "pending" }[];
 };
 export type TaskEngineHost = {
@@ -66,10 +66,17 @@ type Options = {
   host: TaskEngineHost;
   workspace: () => string;
   artifacts?: TaskArtifacts;
-  concurrency?: { global: number; perEngine: number };
+  concurrency?: { global: number; perEngine: number } | (() => { global: number; perEngine: number });
   admissionNotice?: boolean;
   handoffProgress?: (messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState) => void;
   allows: (origin: TaskOrigin, operation: "execute" | "deliver") => boolean;
+  authorizeOperation?: (
+    origin: TaskOrigin,
+    jobId: string,
+    request: { id: string; engineId: string; text: string; cwd: string },
+    signal: AbortSignal,
+    current: () => boolean
+  ) => Promise<boolean>;
   send: (messageId: number, text: string, key: string) => { receipt?: string | null };
   upload?: (name: string, bytes: Buffer, signal: AbortSignal) => Promise<string>;
   sendFile?: (messageId: number, fileKey: string, key: string) => { receipt?: string | null };
@@ -112,6 +119,7 @@ export class TaskOrchestration {
   private readonly lifetime = new AbortController();
   private busy = false;
   private restoreHandoffProgress = true;
+  private readonly pendingApprovals = new Set<string>();
 
   constructor(private readonly options: Options) {
     this.db = options.db;
@@ -595,6 +603,49 @@ export class TaskOrchestration {
     this.reportHandoff(job.task_id);
   }
 
+  activeWorkerToolContext(token: string, deriveToken: (generation: string, jobId: string) => string): {
+    larkMessageId: number; turnId: string; senderId: string; chatId: string;
+    trustScope: "trusted" | "untrusted"; generation: string; jobId: string; native: undefined;
+  } | undefined {
+    const rows = this.db.prepare(`SELECT j.id AS job_id, j.generation, t.message_id, t.chat_id, t.sender_id, t.trusted, t.policy, t.thread_id
+      FROM lark_orchestration_jobs j
+      JOIN lark_orchestration_tasks t ON t.id = j.task_id
+      WHERE j.state='submitted' AND j.kind='worker' AND j.generation IS NOT NULL`).all() as Array<{
+      job_id: string; generation: string; message_id: number; chat_id: string; sender_id: string;
+      trusted: number; policy: string; thread_id: string | null;
+    }>;
+    const provided = Buffer.from(token);
+    for (const row of rows) {
+      const expected = Buffer.from(deriveToken(row.generation, row.job_id));
+      if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) continue;
+      const origin: TaskOrigin = {
+        messageId: row.message_id, chatId: row.chat_id, threadId: row.thread_id,
+        senderId: row.sender_id, trusted: Boolean(row.trusted), policy: row.policy
+      };
+      if (!this.options.allows(origin, "execute")) return undefined;
+      return {
+        larkMessageId: row.message_id, turnId: row.job_id, senderId: row.sender_id, chatId: row.chat_id,
+        trustScope: row.trusted ? "trusted" : "untrusted", generation: row.generation, jobId: row.job_id, native: undefined
+      };
+    }
+    return undefined;
+  }
+
+  async confirmActiveWorkerJob(jobId: string, generation: string, signal?: AbortSignal): Promise<boolean> {
+    const row = this.db.prepare("SELECT task_id FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted' AND kind='worker'")
+      .get(jobId, generation) as { task_id: string } | undefined;
+    if (!row) return false;
+    const task = this.task(row.task_id);
+    if (!this.options.allows(taskOrigin(task), "execute")) return false;
+    try {
+      const activeSignal = signal ? AbortSignal.any([this.lifetime.signal, signal]) : this.lifetime.signal;
+      const snapshot = await this.options.host.call<Snapshot | null>({ method: "attach", generation, id: jobId, afterSequence: 0 }, activeSignal);
+      return snapshot?.status.state === "active";
+    } catch {
+      return false;
+    }
+  }
+
   async tick() {
     const signal = this.lifetime.signal;
     if (signal.aborted || this.busy) return;
@@ -627,10 +678,27 @@ export class TaskOrchestration {
             this.finish(job, "uncertain", null);
             continue;
           }
-          // Retain the execution policy. A dispatch grant cannot elevate a restricted launcher.
           for (const pending of snapshot.approvals) {
-            await this.options.host.call({ method: "answerApproval", ...ref, requestId: pending.id, allow: false }, signal);
-            if (signal.aborted) return;
+            if (this.pendingApprovals.has(pending.id)) continue;
+            if (!this.options.authorizeOperation || !pending.operation) {
+              await this.options.host.call({ method: "answerApproval", ...ref, requestId: pending.id, allow: false }, signal);
+              if (signal.aborted) return;
+              continue;
+            }
+            this.pendingApprovals.add(pending.id);
+            const origin = taskOrigin(task);
+            const stillCurrent = () => !this.lifetime.signal.aborted
+              && Boolean(this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND state='submitted'").get(job.id))
+              && this.options.allows(origin, "execute");
+            void this.options.authorizeOperation(origin, job.id, { id: pending.id, ...pending.operation }, this.lifetime.signal, stillCurrent)
+              .catch(() => false)
+              .then(async allow => {
+                if (stillCurrent()) {
+                  await this.options.host.call({ method: "answerApproval", ...ref, requestId: pending.id, allow }, this.lifetime.signal);
+                }
+              })
+              .catch(() => {})
+              .finally(() => { this.pendingApprovals.delete(pending.id); });
           }
           const { status } = snapshot;
           if (snapshot.nativeIdentity?.sessionId || status.sessionId)
@@ -655,7 +723,9 @@ export class TaskOrchestration {
         }
       }
       if (signal.aborted) return;
-      const limits = this.options.concurrency ?? { global: 1, perEngine: 1 };
+      const limits = typeof this.options.concurrency === "function"
+        ? this.options.concurrency()
+        : (this.options.concurrency ?? { global: 8, perEngine: 3 });
       const active = this.db.prepare("SELECT route FROM lark_orchestration_jobs WHERE state='submitted'").all() as Pick<Job, "route">[];
       let running = active.length;
       if (running >= limits.global) return;
@@ -715,7 +785,8 @@ export class TaskOrchestration {
         const proof = job.kind === "worker" ? task.worker_proof : job.resume_proof;
         try {
           await this.options.host.call({ method: "start", generation: host.generation, id: job.id, engineId: route.engine,
-            lane: "task", taskId: task.id, ...(proof ? { resumeProof: proof } : {}),
+            lane: "task", taskId: task.id, ...(job.kind === "worker" ? { workerTools: true } : {}),
+            ...(proof ? { resumeProof: proof } : {}),
             text: prompt, sessionId: job.kind === "worker" ? task.worker_session : job.resume_session, model: route.model ?? null,
             ...(workspace !== host.workspace ? { cwd: workspace } : {}),
             trusted: Boolean(task.trusted), deadline: new Date(Date.now() + 600_000).toISOString() }, signal);

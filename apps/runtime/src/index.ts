@@ -50,7 +50,7 @@ import { registerTaskOrchestrationReadRoutes } from "./plugins/taskOrchestration
 import { TaskArtifacts } from "./plugins/taskArtifacts.js";
 import { RetainedExecutionClient } from "@lark-agent/conversation-runtime";
 import { codexForegroundMcpBearer, confirmRetainedLarkMcpTurn, getCodexSocketMcpToolContext, getRetainedLarkMcpToolContext, larkTaskDispatchGuidance,
-  resolveRetainedLarkMcpToolContext, retainedForegroundMcpBearer } from "@lark-agent/conversation-runtime";
+  resolveRetainedLarkMcpToolContext, retainedForegroundMcpBearer, retainedTaskMcpBearer, retainedTaskMcpContextToken } from "@lark-agent/conversation-runtime";
 import { readLarkReplyReceipt, sendLarkFileReply, uploadLarkReplyFile } from "@lark-agent/adapter-lark-cli";
 import { configureOwnerMentionAssist, reconcileOwnerMentionAssists, retryOwnerAssistNotifications, runLarkOwnerAssistMcpTool, ownerAssistMayExecute,
   onOwnerAssistContextChanged, refreshOwnerAssistPolicies, cancelOwnerAssistPendingApprovals, drainOwnerAssistNotifications, activeOwnerAssistRequests, ownerMentionAssistSettings } from "@lark-agent/conversation-runtime";
@@ -272,6 +272,15 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     workspaceRoot, approverId ?? null, isTrustedLarkSender(sender), configuredTrustedExecutionEnabled()
   ])).digest("hex");
   const taskOrchestrationGlobalEnabled = () => store.setting("taskOrchestrationGlobalEnabled", "false") === "true";
+  const configuredTaskOrchestrationConcurrency = () => {
+    const defaultGlobal = config.taskOrchestrationConcurrency?.global ?? 8;
+    const defaultPerEngine = config.taskOrchestrationConcurrency?.perEngine ?? 3;
+    const parsedGlobal = Number(store.setting("taskOrchestrationMaxGlobalConcurrency", String(defaultGlobal)));
+    const parsedPerEngine = Number(store.setting("taskOrchestrationMaxPerEngineConcurrency", String(defaultPerEngine)));
+    const global = Number.isInteger(parsedGlobal) && parsedGlobal >= 1 && parsedGlobal <= 32 ? parsedGlobal : defaultGlobal;
+    const perEngineRaw = Number.isInteger(parsedPerEngine) && parsedPerEngine >= 1 && parsedPerEngine <= 16 ? parsedPerEngine : defaultPerEngine;
+    return { global, perEngine: Math.min(perEngineRaw, global) };
+  };
   const taskAllowed = (origin: TaskOrigin) => {
     if (runtimeClosing.signal.aborted) return false;
     const source = taskSource(origin.messageId);
@@ -286,7 +295,28 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     db: store.db, host: taskHost, workspace: () => workspaceRoot, allows: taskAllowed,
     artifacts: new TaskArtifacts(path.join(dataDirectory, "orchestration-artifacts")), admissionNotice: true,
     handoffProgress: queueLarkWorkerHandoffProgress,
-    concurrency: config.taskOrchestrationConcurrency ?? { global: 3, perEngine: 1 },
+    concurrency: configuredTaskOrchestrationConcurrency,
+    authorizeOperation: async (origin, jobId, request, signal, current) => {
+      if (origin.trusted) return true;
+      if (!approverId || !current()) return false;
+      const source = taskSource(origin.messageId);
+      const approval = {
+        messageId: origin.messageId, turnId: jobId, senderId: origin.senderId,
+        originalMessage: source?.content ?? "", operation: request.text, operationIntent: request.text,
+        operationKind: "command" as const, cwd: request.cwd
+      };
+      const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval(approval), signal);
+      if (signal.aborted || !current()) return false;
+      if (review.approved && store.setting("turnAutoApprovalEnabled", "false") === "true") {
+        if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId);
+        return true;
+      }
+      const outcome = await awaitApproval({
+        messageId: origin.messageId, turnId: jobId,
+        capabilityId: `native.${request.engineId}`, operation: request.text
+      }, signal, approval, () => {}, current, true);
+      return outcome === "approved";
+    },
     upload: (name, bytes, signal) => {
       if (process.env.LARK_AGENT_TEST_DATABASE === "1") throw new Error("Test runtime cannot upload a real file");
       return uploadLarkReplyFile(name, bytes, signal);
@@ -1267,6 +1297,9 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   app.post("/v1/internal/capabilities/:id/execute", capabilityRoute);
   const retainedBearer = config.retainedEngineHost ? retainedForegroundMcpBearer(config.retainedEngineHost.token) : undefined;
   const retainedMcp = (request: FastifyRequest) => Boolean(retainedBearer && request.headers.authorization === `Bearer ${retainedBearer}`);
+  const taskMcpBearer = config.retainedEngineHost ? retainedTaskMcpBearer(config.retainedEngineHost.token) : undefined;
+  const taskMcp = (request: FastifyRequest) => Boolean(taskMcpBearer && request.headers.authorization === `Bearer ${taskMcpBearer}`)
+    && ["127.0.0.1", "::1"].includes(request.ip);
   const codexBearer = config.codexSocket ? codexForegroundMcpBearer(config.runtimeToken) : undefined;
   const codexSocketMcp = (request: FastifyRequest) => Boolean(codexBearer && request.headers.authorization === `Bearer ${codexBearer}`)
     && ["127.0.0.1", "::1"].includes(request.ip);
@@ -1274,7 +1307,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const authenticatedMcp = (request: FastifyRequest) => (request.headers.authorization === `Bearer ${mcpToken}` || retainedMcp(request))
     && ["127.0.0.1", "::1"].includes(request.ip);
   app.get("/v1/internal/mcp/tools", async (request, reply) => {
-    if (!authenticatedMcp(request) && !codexSocketMcp(request)) return reply.code(403).send({ error: "local MCP token required" });
+    const isTaskMcp = taskMcp(request);
+    if (!authenticatedMcp(request) && !codexSocketMcp(request) && !isTaskMcp) return reply.code(403).send({ error: "local MCP token required" });
+    if (isTaskMcp) {
+      return { tools: listLarkMcpTools(Boolean(config.runtimeToken)).filter(tool => Boolean(larkMcpHostCapabilityId(tool.name))) };
+    }
     return { tools: [...listLarkMcpTools(Boolean(config.runtimeToken)), ...(taskOrchestration ? [{
       name: "lark_task_orchestration", description: larkTaskDispatchGuidance + " " +
         "Dispatch records the goal, constraints, deliverables, resources and Worker; the existing skill controls worktree use. " +
@@ -1290,8 +1327,9 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const mcpApprovals = new McpApprovalBridge();
   const mcpToolRoute = async (request: FastifyRequest, reply: FastifyReply, prepare: boolean) => {
     const viaCodexSocket = codexSocketMcp(request);
+    const isTaskMcp = taskMcp(request);
     // Native elicitation is sent by the current runtime, not by the MCP subprocess.
-    if (!authenticatedMcp(request) && (!viaCodexSocket || prepare)) return reply.code(403).send({ error: "local MCP token required" });
+    if (!authenticatedMcp(request) && !isTaskMcp && (!viaCodexSocket || prepare)) return reply.code(403).send({ error: "local MCP token required" });
     const retained = retainedMcp(request);
     const payload = request.body as { tool?: unknown; contextToken?: unknown; input?: unknown; callId?: unknown; threadId?: unknown; turnId?: unknown } | null;
     const keys = prepare ? ["tool", "contextToken", "input", "threadId", "turnId"] : ["tool", "contextToken", "input", "callId"];
@@ -1302,12 +1340,25 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       return reply.code(400).send({ error: "invalid MCP tool request" });
     }
     const token = payload.contextToken;
-    if (retained && prepare) return reply.code(403).send({ error: "MCP preflight requires the runtime's native confirmation channel" });
-    const readCurrentContext = () => retained ? getRetainedLarkMcpToolContext(token)
+    if ((retained || isTaskMcp) && prepare) return reply.code(403).send({ error: "MCP preflight requires the runtime's native confirmation channel" });
+    if (isTaskMcp && !larkMcpHostCapabilityId(payload.tool)) {
+      return reply.code(403).send({ error: "后台 Worker 仅允许调用受控宿主能力工具。" });
+    }
+    const taskControlKey = config.retainedEngineHost?.token;
+    const readCurrentContext = () => isTaskMcp
+      ? (taskOrchestration && taskControlKey
+        ? taskOrchestration.activeWorkerToolContext(token, (gen, id) => retainedTaskMcpContextToken(taskControlKey, gen, id))
+        : undefined)
+      : retained ? getRetainedLarkMcpToolContext(token)
       : viaCodexSocket ? getCodexSocketMcpToolContext(token) : getLocalLarkMcpToolContext(token);
     const context = retained ? await resolveRetainedLarkMcpToolContext(token) : readCurrentContext();
-    if (!context || !liveTurn(context.larkMessageId, context.turnId)) return reply.code(409).send({ error: "当前回合的工具令牌不可用。" });
-    const confirmContext = () => retained ? confirmRetainedLarkMcpTurn(context.larkMessageId, context.turnId, token)
+    if (!context || (!isTaskMcp && !liveTurn(context.larkMessageId, context.turnId))) return reply.code(409).send({ error: "当前回合的工具令牌不可用。" });
+    const confirmContext = () => isTaskMcp
+      ? (taskOrchestration && "jobId" in context && "generation" in context
+        && typeof context.jobId === "string" && typeof context.generation === "string"
+        ? taskOrchestration.confirmActiveWorkerJob(context.jobId, context.generation)
+        : Promise.resolve(false))
+      : retained ? confirmRetainedLarkMcpTurn(context.larkMessageId, context.turnId, token)
       : confirmTurn(context.larkMessageId, context.turnId);
     if (prepare) {
       const row = store.db.prepare("SELECT codex_session_id FROM lark_messages WHERE id=?").get(context.larkMessageId) as { codex_session_id: string | null };
@@ -1443,7 +1494,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   app.post("/v1/internal/mcp/tools/call", (request, reply) => mcpToolRoute(request, reply, false));
   app.post("/v1/internal/mcp/tools/approve", (request, reply) => mcpToolRoute(request, reply, true));
   app.post("/v1/internal/mcp/tools/receipt", async (request, reply) => {
-    if (!authenticatedMcp(request) && !codexSocketMcp(request)) return reply.code(403).send({ error: "local MCP token required" });
+    if (!authenticatedMcp(request) && !codexSocketMcp(request) && !taskMcp(request)) return reply.code(403).send({ error: "local MCP token required" });
     const body = request.body as { tool?: unknown; contextToken?: unknown; input?: unknown } | null;
     if (!body || typeof body.tool !== "string" || typeof body.contextToken !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(body.contextToken)
       || !("input" in body) || Object.keys(body).some(k => !["tool", "contextToken", "input"].includes(k))) return reply.code(400).send({ error: "invalid receipt query" });
@@ -1515,17 +1566,32 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const ownerMessageSettings = () => ({ ownerMessageFastPathEnabled: store.setting("ownerMessageFastPathEnabled", "false") === "true", ownerMessageFastPathOwnerId: store.setting("ownerMessageFastPathOwnerId", "") });
   const ownerAssistSettings = () => ({ ownerMentionAssistEnabled: pluginHost.enabled("owner-assist") && store.setting("ownerMentionAssistEnabled", "false") === "true", ownerMentionAssistOwnerId: store.setting("ownerMentionAssistOwnerId", ""), ownerMentionAssistBotIds: configuredOwnerMentionAssistBotIds() });
   const executionSettings = () => ({ workspaceRoot, trustedExecutionEnabled: configuredTrustedExecutionEnabled() });
-  const allSettings = () => ({ ...runtimeSettings(), ...autoApprovalSettings(), ...ownerMessageSettings(), ...ownerAssistSettings(),
-    ...executionSettings(), topicNativeModeEnabled: topicNativeModeEnabled(),
-    taskOrchestrationEnabled: Boolean(taskOrchestration), taskOrchestrationGlobalEnabled: taskOrchestrationGlobalEnabled() });
+  const allSettings = () => {
+    const taskConcurrency = configuredTaskOrchestrationConcurrency();
+    return { ...runtimeSettings(), ...autoApprovalSettings(), ...ownerMessageSettings(), ...ownerAssistSettings(),
+      ...executionSettings(), topicNativeModeEnabled: topicNativeModeEnabled(),
+      taskOrchestrationEnabled: Boolean(taskOrchestration), taskOrchestrationGlobalEnabled: taskOrchestrationGlobalEnabled(),
+      taskOrchestrationMaxGlobalConcurrency: taskConcurrency.global,
+      taskOrchestrationMaxPerEngineConcurrency: taskConcurrency.perEngine };
+  };
   app.get("/v1/settings", async () => allSettings());
   app.patch("/v1/settings", async (request, reply) => {
     let payload: RuntimeSettingsPatch;
     try { payload = parseRuntimeSettingsPatch(request.body); }
     catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
     if (payload.turnAutoApprovalNotificationsEnabled !== undefined && (!config.runtimeToken || !authenticated(request))) return reply.code(401).send({ error: "Runtime token required for notification settings" });
-    if (payload.taskOrchestrationGlobalEnabled !== undefined && (!config.runtimeToken || !authenticated(request)))
+    if ((payload.taskOrchestrationGlobalEnabled !== undefined
+      || payload.taskOrchestrationMaxGlobalConcurrency !== undefined
+      || payload.taskOrchestrationMaxPerEngineConcurrency !== undefined) && (!config.runtimeToken || !authenticated(request)))
       return reply.code(401).send({ error: "Runtime token required for task orchestration settings" });
+    if (payload.taskOrchestrationMaxGlobalConcurrency !== undefined || payload.taskOrchestrationMaxPerEngineConcurrency !== undefined) {
+      const currentConcurrency = configuredTaskOrchestrationConcurrency();
+      const nextGlobal = payload.taskOrchestrationMaxGlobalConcurrency ?? currentConcurrency.global;
+      const nextPerEngine = payload.taskOrchestrationMaxPerEngineConcurrency ?? currentConcurrency.perEngine;
+      if (nextPerEngine > nextGlobal) {
+        return reply.code(400).send({ error: "taskOrchestrationMaxPerEngineConcurrency cannot exceed taskOrchestrationMaxGlobalConcurrency" });
+      }
+    }
     if ((payload.ownerMentionAssistEnabled !== undefined || payload.ownerMentionAssistOwnerId !== undefined || payload.ownerMentionAssistBotIds !== undefined) && (!config.runtimeToken || !authenticated(request))) return reply.code(401).send({ error: "Runtime token required for owner assistance settings" });
     const nextApproverId = payload.approverId ?? approverId ?? "";
     const nextTrustedSenderIds = payload.trustedSenderIds ?? [...trustedSenderIds];

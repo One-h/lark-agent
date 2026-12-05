@@ -24,7 +24,7 @@ import type { RetainedHostConfig } from "./retainedExecutionClient.js";
 import { larkMcpToolsInstruction } from "./retainedForegroundMcp.js";
 import { conversationExecutionToolName, conversationExecutionInputSchema, conversationExecutionDescription } from "./conversationExecutionMcp.js";
 import { topicEnrollmentToolName, topicEnrollmentInputSchema, topicEnrollmentDescription } from "./topicEnrollmentMcp.js";
-export { larkTaskDispatchGuidance, retainedForegroundMcpBearer, retainedForegroundMcpPrompt } from "./retainedForegroundMcp.js";
+export { larkTaskDispatchGuidance, retainedForegroundMcpBearer, retainedForegroundMcpPrompt, retainedTaskMcpBearer, retainedTaskMcpContextToken, retainedTaskMcpPrompt } from "./retainedForegroundMcp.js";
 import { loadApprovalTaskContext, formatApprovalTaskContext } from "./approvalTaskContext.js";
 import { postHostJson } from "./hostHttp.js";
 import { rebindLarkProgressCard, reconcileLarkProgressCards } from "./progressCards.js";
