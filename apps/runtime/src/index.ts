@@ -73,6 +73,7 @@ type RuntimeAdapters = { managedChatCreator?: ManagedChatCreator; groupQuestionC
 export type RuntimeConfig = { wholeTaskAutoApproval?: boolean; executionEngines?: readonly ExecutionEngine[]; databasePath: string; mode: "shadow" | "active"; trustedSenderIds: string[]; approverId?: string; workspaceRoot?: string; hostBaseUrl?: string; hostToken?: string; runtimeToken?: string; host?: string; port?: number; turnActivityProbe?: (messageId: number, turnId: string) => Promise<boolean>; approvalCardSender?: typeof sendApprovalCard; approvalCardUpdater?: typeof updateApprovalCard; textReplySender?: LarkTextReplySender; reactionSender?: LarkReactionSender; proactiveMessageSender?: ProactiveMessageSender; turnApprovalReviewer?: TurnApprovalReviewer; autoApprovalNotificationSender?: AutoApprovalNotificationSender; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; ownerMentionAssistMembershipProbe?: (chatId: string, ownerId: string) => Promise<boolean | null>; ownerMentionAssistDelayMs?: number };
 type StoredCapability = { id: string; title: string; description: string; input_schema: string; risk: "read" | "local-write" | "external-write" };
 type PendingApproval = { resolve: (status: LarkApprovalStatus) => void; timer: NodeJS.Timeout; cleanup: () => void; stillCurrent?: () => boolean; wholeTask?: boolean;
+  confirmWorkerRequest?: () => Promise<boolean>;
   plan?: ApprovalPlan; requiresPlan: boolean; exactManualOnly?: boolean; planInput: TurnApprovalInput; planApplied: (plan: ApprovalPlan, approver: string) => void };
 type MessageCursor = { messageAt: string; id: number };
 type WholeTaskDecision = { approved: false; status: Exclude<LarkApprovalStatus, "approved"> } |
@@ -296,7 +297,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     artifacts: new TaskArtifacts(path.join(dataDirectory, "orchestration-artifacts")), admissionNotice: true,
     handoffProgress: queueLarkWorkerHandoffProgress,
     concurrency: configuredTaskOrchestrationConcurrency,
-    authorizeOperation: async (origin, jobId, request, signal, current) => {
+    authorizeOperation: async (origin, jobId, request, signal, current, confirmWorkerRequest) => {
       if (origin.trusted) return true;
       if (!approverId || !current()) return false;
       const source = taskSource(origin.messageId);
@@ -311,10 +312,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId);
         return true;
       }
+      if (!confirmWorkerRequest) return false;
       const outcome = await awaitApproval({
         messageId: origin.messageId, turnId: jobId,
         capabilityId: `native.${request.engineId}`, operation: request.text
-      }, signal, approval, () => {}, current, true);
+      }, signal, approval, () => {}, current, true, confirmWorkerRequest);
       return outcome === "approved";
     },
     upload: (name, bytes, signal) => {
@@ -390,6 +392,10 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const source = store.db.prepare("SELECT sender_id,codex_session_id FROM lark_messages WHERE id=?").get(row.lark_message_id) as { sender_id: string; codex_session_id: string | null } | undefined;
     return source?.sender_id === row.requester_id && source?.codex_session_id === row.thread_id;
   };
+  const approvalIsCurrent = (row: NonNullable<ReturnType<typeof store.approval>>, pending?: PendingApproval) =>
+    Boolean(pending && (pending.stillCurrent?.() ?? true)
+      && (pending.confirmWorkerRequest || liveTurn(row.lark_message_id, row.turn_id ?? ""))
+      && approvalIdentityMatches(row) && row.approver_id === approverId);
   const settleApproval = (id: number, status: "approved" | "rejected" | "expired" | "failed", scope: "once" | "turn" = "once", reason: string | null = null) => {
     const row = store.approval(id);
     const pending = pendingApprovals.get(id);
@@ -410,6 +416,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (row.card_message_id) {
       const shownPlan = pending?.planInput.readOnlyWholeTask ? boundedReadApprovalPlan(pending.plan) : pending?.plan;
       try { (config.approvalCardUpdater ?? updateApprovalCard)(row.card_message_id, { ...approvalDetails(row.lark_message_id, row.operation, row.capability_id),
+        ...(pending?.confirmWorkerRequest && { cwd: pending.planInput.cwd }),
         taskPlan: shownPlan ? approvalPlanSummary(shownPlan) : undefined, wholeTask: pending?.wholeTask, supplementalRead: pending?.planInput.supplementalRead,
         operationIntents: pending?.planInput.operationIntent ? [pending.planInput.operationIntent] : undefined,
         status, approvalScope: storedScope, planApproved, decidedAt: new Date().toISOString(), reason }); }
@@ -420,8 +427,9 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const retainedApproval = (id: number) => store.db.prepare("SELECT request_id FROM lark_retained_approval_links WHERE approval_id=?")
     .pluck().get(id) as string | undefined;
   const awaitApproval = async (input: { messageId: number; turnId: string; capabilityId?: string; operation: string },
-    signal: AbortSignal, planInput: TurnApprovalInput, planApplied: PendingApproval["planApplied"], stillCurrent?: () => boolean, exactManualOnly = false): Promise<LarkApprovalStatus> => {
-    if (!approverId || signal.aborted || !liveTurn(input.messageId, input.turnId)) return "failed";
+    signal: AbortSignal, planInput: TurnApprovalInput, planApplied: PendingApproval["planApplied"], stillCurrent?: () => boolean,
+    exactManualOnly = false, confirmWorkerRequest?: PendingApproval["confirmWorkerRequest"]): Promise<LarkApprovalStatus> => {
+    if (!approverId || signal.aborted || !(confirmWorkerRequest ? stillCurrent?.() : liveTurn(input.messageId, input.turnId))) return "failed";
     const plan = exactManualOnly || planInput.supplementalRead ? undefined : currentApprovalPlan(store.db, planInput);
     const requiresPlan = !exactManualOnly && !planInput.wholeTask && store.setting("turnAutoApprovalEnabled", "false") === "true";
     const retainedRequest = planInput.retainedRequestId;
@@ -461,17 +469,19 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         previous ? Math.max(0, Date.parse(previous.expires_at) - Date.now()) : 600000);
       signal.addEventListener("abort", abort, { once: true });
       pendingApprovals.set(approvalId, { resolve, timer, cleanup: () => signal.removeEventListener("abort", abort),
-        plan, requiresPlan, exactManualOnly, planInput, planApplied, stillCurrent, wholeTask: planInput.wholeTask });
+        plan, requiresPlan, exactManualOnly, planInput, planApplied, stillCurrent, confirmWorkerRequest, wholeTask: planInput.wholeTask });
     });
     if (previous) return result;
     try {
       const shownPlan = planInput.readOnlyWholeTask ? boundedReadApprovalPlan(plan) : plan;
       const card = (config.approvalCardSender ?? sendApprovalCard)(approverId, { approvalId, ...approvalDetails(input.messageId, input.operation, input.capabilityId),
+        ...(confirmWorkerRequest && { cwd: planInput.cwd }),
         operationIntents: planInput.operationIntent ? [planInput.operationIntent] : undefined,
         taskPlan: shownPlan ? approvalPlanSummary(shownPlan) : undefined, wholeTask: planInput.wholeTask, supplementalRead: planInput.supplementalRead,
         allowPlanApproval: exactManualOnly ? false : planInput.wholeTask ? true : plan ? planCoversOperation(plan, planInput) : requiresPlan ? false : undefined,
         reason: planInput.readOnlyWholeTask ? "仅授权本轮限定只读查询，不含写入或部署。" :
           planInput.wholeTask ? "人工允许后，当前轮不按原计划逐项复审；既有权限和安全限制仍有效。" :
+            confirmWorkerRequest ? "仅授权本次委托中的这项操作，有效期内该操作必须仍在等待审批。" :
             "仅在本 turn 仍有效时执行；批准不代表操作已完成。" });
       if (card.ok && card.messageId) store.setApprovalCardMessage(approvalId, card.messageId);
       else settleApproval(approvalId, "failed", "once", "审批卡未取得发送回执，操作未执行。");
@@ -664,8 +674,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         if (Date.parse(row.expires_at) <= Date.now()) settleApproval(row.id, "expired");
         continue;
       }
-      if (!pending || pending.stillCurrent && !pending.stillCurrent() || !liveTurn(row.lark_message_id, row.turn_id ?? "")
-        || !approvalIdentityMatches(row) || row.approver_id !== approverId)
+      if (!pending || !approvalIsCurrent(row, pending))
         settleApproval(row.id, "failed", "once", "对应会话或审批等待已结束，操作未执行。");
       else if (Date.parse(row.expires_at) <= Date.now()) settleApproval(row.id, "expired");
       else {
@@ -679,7 +688,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const row = store.approval(id);
     if (!row || row.status !== "pending" || (actorId && (actorId !== row.approver_id || messageId !== row.card_message_id))) return { ok: false };
     const retainedRequest = retainedApproval(id);
-    if (retainedRequest && row.turn_id && hasRetainedLarkBinding(row.lark_message_id, row.turn_id)) {
+    const confirmWorkerRequest = pendingApprovals.get(id)?.confirmWorkerRequest;
+    if (confirmWorkerRequest) {
+      if (!await confirmWorkerRequest().catch(() => false)) {
+        settleApproval(id, "failed", "once", "Worker 的审批请求已失效或无法核实，操作未执行。");
+        return { ok: false };
+      }
+    } else if (retainedRequest && row.turn_id && hasRetainedLarkBinding(row.lark_message_id, row.turn_id)) {
       const deadline = Date.now() + 1_500;
       while (!pendingApprovals.has(id) && Date.now() < deadline && !runtimeClosing.signal.aborted) {
         await new Promise(resolve => setTimeout(resolve, 50));
@@ -690,8 +705,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       settleApproval(id, "failed", "once", "无法确认原生会话仍在执行，操作未执行。"); return { ok: false };
     }
     const pending = pendingApprovals.get(id);
-    if (!pending || pending.stillCurrent && !pending.stillCurrent() || !liveTurn(row.lark_message_id, row.turn_id ?? "")
-      || !approvalIdentityMatches(row) || row.approver_id !== approverId) {
+    if (!approvalIsCurrent(row, pending)) {
       settleApproval(id, "failed", "once", "对应会话或审批等待已结束，操作未执行。"); return { ok: false };
     }
     if (Date.parse(row.expires_at) <= Date.now()) { settleApproval(id, "expired"); return { ok: false }; }

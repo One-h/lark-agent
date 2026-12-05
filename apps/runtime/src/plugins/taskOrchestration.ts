@@ -75,7 +75,8 @@ type Options = {
     jobId: string,
     request: { id: string; engineId: string; text: string; cwd: string },
     signal: AbortSignal,
-    current: () => boolean
+    current: () => boolean,
+    confirmWorkerRequest?: () => Promise<boolean>
   ) => Promise<boolean>;
   send: (messageId: number, text: string, key: string) => { receipt?: string | null };
   upload?: (name: string, bytes: Buffer, signal: AbortSignal) => Promise<string>;
@@ -688,9 +689,17 @@ export class TaskOrchestration {
             this.pendingApprovals.add(pending.id);
             const origin = taskOrigin(task);
             const stillCurrent = () => !this.lifetime.signal.aborted
-              && Boolean(this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND state='submitted'").get(job.id))
+              && Boolean(this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'")
+                .get(job.id, ref.generation))
               && this.options.allows(origin, "execute");
-            void this.options.authorizeOperation(origin, job.id, { id: pending.id, ...pending.operation }, this.lifetime.signal, stillCurrent)
+            const confirmWorkerRequest = job.kind === "worker" ? async () => {
+              if (!stillCurrent()) return false;
+              const active = await this.options.host.call<Snapshot | null>({ method: "attach", ...ref, afterSequence: 0 }, signal);
+              return stillCurrent() && active?.status.state === "active" && active.engineId === snapshot.engineId
+                && active.approvals.some(request => request.id === pending.id);
+            } : undefined;
+            void this.options.authorizeOperation(origin, job.id, { id: pending.id, ...pending.operation },
+              signal, stillCurrent, confirmWorkerRequest)
               .catch(() => false)
               .then(async allow => {
                 if (stillCurrent()) {

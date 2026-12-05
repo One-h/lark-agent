@@ -409,7 +409,7 @@ test("delegation MCP uses the source identity and does not start before the orig
     const headers = { authorization: `Bearer ${secret}` };
     const catalog = await runtime.app.inject({ url: "/v1/internal/mcp/tools", headers });
     const taskTool = catalog.json().tools.find((tool: { name: string }) => tool.name === "lark_task_orchestration");
-    assert.match(taskTool?.description ?? "", /自行判断是否下派/);
+    assert.match(taskTool?.description ?? "", /优先在原任务范围内下派/);
     assert.match(taskTool.description, /用户指定执行引擎或要求不下派时，按用户要求处理/);
     const payload = { tool: "lark_task_orchestration", contextToken: token,
       input: { action: "dispatch", goal: "Research the fixture", worker: { engine: "claude" } } };

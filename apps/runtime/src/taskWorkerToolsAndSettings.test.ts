@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { retainedTaskMcpBearer, retainedTaskMcpContextToken } from "@lark-agent/conversation-runtime";
+import { setTimeout as delay } from "node:timers/promises";
+import { configuredTrustedExecutionEnabled, listenRetainedExecutionHost, retainedTaskMcpBearer, retainedTaskMcpContextToken,
+  type ExecutionEngine } from "@lark-agent/conversation-runtime";
 import { createRuntime } from "./index.js";
 
 test("background worker lark_tools scope and task orchestration concurrency settings", async t => {
@@ -119,8 +122,7 @@ test("background worker lark_tools scope and task orchestration concurrency sett
   assert.ok(policy);
   // Seed an active submitted worker job (foreground message already in 'answered' state).
   const spec = JSON.stringify({ action: "dispatch", goal: "do work", worker: { engine: "codex" }, constraints: [], deliverables: [], resources: [], allowReworkOnce: false });
-  const crypto = await import("node:crypto");
-  const expectedPolicy = crypto.createHash("sha256").update(JSON.stringify([dir, "ou_trusted", true, true])).digest("hex");
+  const expectedPolicy = createHash("sha256").update(JSON.stringify([dir, "ou_trusted", true, true])).digest("hex");
   runtime.store.db.prepare(`INSERT INTO lark_orchestration_tasks
     (id, message_id, chat_id, sender_id, trusted, policy, spec, status) VALUES (?,?,?,?,1,?,?,'running')`)
     .run(taskId, msgId, "oc_fixture", "ou_trusted", expectedPolicy, spec);
@@ -148,4 +150,113 @@ test("background worker lark_tools scope and task orchestration concurrency sett
     payload: { tool: "lark__message__send", contextToken: workerToken, input: {} }
   });
   assert.equal(staleCall.statusCode, 409);
+});
+
+test("delegated Worker can approve a single native request after the foreground ends", { timeout: 15_000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lark-worker-approval-"));
+  const socketDir = fs.mkdtempSync("/tmp/lark-worker-approval-");
+  const socketPath = path.join(socketDir, "engine.sock");
+  const hostToken = "h".repeat(40);
+  const cards: { id: number; operation: string; allowPlanApproval?: boolean }[] = [];
+  const decisions: boolean[] = [];
+  const withdrawn = new AbortController();
+  const engine: ExecutionEngine = {
+    descriptor: { id: "codex", label: "Codex fixture", models: [] },
+    supportsPolicy: () => true,
+    async open({ authorizeNative }) {
+      return {
+        id: "worker-session",
+        async run(_text, signal) {
+          for (const operation of ["allow", "reject", "expire", "withdraw", "replacement"]) {
+            const requestSignal = operation === "withdraw" ? AbortSignal.any([signal, withdrawn.signal]) : signal;
+            decisions.push(await authorizeNative!({ engineId: "codex", text: "fixture " + operation, cwd: dir },
+              requestSignal, () => !requestSignal.aborted));
+          }
+          return { status: "completed", text: "Result: done\nFixture complete" };
+        },
+        close() {}
+      };
+    }
+  };
+  const host = await listenRetainedExecutionHost({ socketPath, token: hostToken, workspace: dir, engines: [engine] });
+  let runtime: ReturnType<typeof createRuntime>;
+  t.after(async () => {
+    if (runtime) {
+      await runtime.app.close();
+      if (runtime.store.db.open) runtime.stop();
+    }
+    await host.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(socketDir, { recursive: true, force: true });
+  });
+  runtime = createRuntime({
+    mode: "active", databasePath: path.join(dir, "runtime.sqlite"), workspaceRoot: dir, runtimeToken: "fixture-auth",
+    trustedSenderIds: [], approverId: "ou_owner", taskOrchestrationEnabled: true,
+    taskOrchestrationChatIds: ["oc_fixture"], retainedEngineHost: { socketPath, token: hostToken, engineIds: ["codex"] },
+    approvalCardSender: (_approver, card) => {
+      cards.push({ id: card.approvalId, operation: card.operation, allowPlanApproval: card.allowPlanApproval });
+      return { ok: true, messageId: "om_card_" + card.approvalId };
+    },
+    approvalCardUpdater: () => {},
+    textReplySender: () => ({ ok: true, messageId: "om_out", chatId: "oc_fixture", messageAt: null, messageType: "text" })
+  });
+  const db = runtime.store.db;
+  const now = new Date().toISOString();
+  db.prepare(`INSERT INTO lark_messages
+    (id, message_id, chat_id, chat_type, sender_id, sender_type, direction, message_type, content, reply_trigger,
+      codex_status, codex_turn_id, codex_session_id, raw_json, received_at, created_at)
+    VALUES (1,'om_origin','oc_fixture','p2p','ou_requester','user','inbound','text','Run a delegated fixture','p2p',
+      'no_reply','foreground-turn','foreground-session','{}',?,?)`).run(now, now);
+  const taskId = randomUUID(), jobId = randomUUID();
+  const policy = createHash("sha256").update(JSON.stringify([dir, "ou_owner", false, configuredTrustedExecutionEnabled()])).digest("hex");
+  db.prepare(`INSERT INTO lark_orchestration_tasks (id,message_id,chat_id,sender_id,trusted,policy,spec,status)
+    VALUES (?,1,'oc_fixture','ou_requester',0,?,'{"worker":{"engine":"codex"}}','queued')`).run(taskId, policy);
+  db.prepare(`INSERT INTO lark_orchestration_jobs (id,task_id,source_id,kind,route,prompt,state)
+    VALUES (?,?,1,'worker','{"engine":"codex"}','fixture','queued')`).run(jobId, taskId);
+
+  const waitFor = async (condition: () => boolean, description: string) => {
+    const deadline = Date.now() + 5_000;
+    while (!condition()) {
+      assert(Date.now() < deadline, description);
+      runtime.tickPlugins();
+      await delay(20);
+    }
+  };
+  const card = async (index: number, operation: string) => {
+    await waitFor(() => cards.length > index, "manual approval card missing for " + operation);
+    const item = cards[index]!;
+    assert.equal(item.operation, "fixture " + operation);
+    assert.equal(item.allowPlanApproval, false);
+    assert.equal(runtime.store.approval(item.id)?.turn_id, jobId);
+    return item.id;
+  };
+  const click = (id: number, action: "approve" | "approve-turn" | "reject" = "approve", actor = "ou_owner", message = "om_card_" + id) =>
+    runtime.decideApprovalFromCard({ action_value: { approval_id: id, action }, operator_id: actor, message_id: message });
+
+  const allow = await card(0, "allow");
+  runtime.expireApprovals();
+  assert.equal(runtime.store.approval(allow)?.status, "pending");
+  assert.equal((await click(allow, "approve", "ou_requester")).ok, false);
+  assert.equal((await click(allow, "approve", "ou_owner", "om_other_card")).ok, false);
+  assert.equal((await click(allow, "approve-turn")).ok, false);
+  assert.deepEqual(decisions, []);
+  assert.equal((await click(allow)).ok, true);
+  assert.equal((await click(allow)).ok, false);
+  assert.equal(runtime.store.approval(allow)?.approval_scope, "once");
+  const reject = await card(1, "reject");
+  assert.equal((await click(reject, "reject")).ok, true);
+  assert.equal(runtime.store.approval(reject)?.status, "rejected");
+  const expire = await card(2, "expire");
+  db.prepare("UPDATE lark_capability_approvals SET expires_at=? WHERE id=?").run(new Date(0).toISOString(), expire);
+  runtime.expireApprovals();
+  assert.equal(runtime.store.approval(expire)?.status, "expired");
+  const stale = await card(3, "withdraw");
+  withdrawn.abort();
+  const replacement = await card(4, "replacement");
+  assert.equal((await click(stale)).ok, false);
+  assert.equal(runtime.store.approval(stale)?.status, "failed");
+  assert.equal(runtime.store.approval(replacement)?.status, "pending");
+  assert.equal((await click(replacement)).ok, true);
+  await waitFor(() => decisions.length === 5, "Worker did not receive all native decisions");
+  assert.deepEqual(decisions, [true, false, false, false, true]);
 });
