@@ -292,6 +292,24 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       && (!conversationConfig.groupPrivacyEnforced || source.chat_type === "p2p")
       && taskPolicy(origin.senderId) === origin.policy && isTrustedLarkSender(origin.senderId) === origin.trusted);
   };
+  const hasManualTaskDispatchGrant = (messageId: number, senderId: string, currentApproverId: string) =>
+    Boolean(store.db.prepare(`SELECT 1 FROM lark_capability_approvals
+      WHERE lark_message_id=? AND requester_id=? AND approver_id=?
+        AND capability_id='lark.task.orchestration' AND status='approved'
+      LIMIT 1`).get(messageId, senderId, currentApproverId));
+  const hasAutoTurnTaskDispatchGrant = (messageId: number, senderId: string, currentApproverId: string) =>
+    store.setting("turnAutoApprovalEnabled", "false") === "true"
+    && Boolean(store.db.prepare(`SELECT 1 FROM lark_turn_auto_reviews
+      WHERE lark_message_id=? AND requester_id=? AND approver_id=?
+        AND decision='approved' AND approval_scope='turn' AND applied_at IS NOT NULL
+        AND (operation_intent LIKE 'Delegate task:%' OR reviewed_operation LIKE 'Delegate task:%'
+          OR operation_intent LIKE '{"action":"dispatch"%' OR reviewed_operation LIKE '{"action":"dispatch"%')
+      LIMIT 1`).get(messageId, senderId, currentApproverId));
+  const hasJobManualTurnGrant = (messageId: number, jobId: string, senderId: string, currentApproverId: string) =>
+    Boolean(store.db.prepare(`SELECT 1 FROM lark_capability_approvals
+      WHERE lark_message_id=? AND turn_id=? AND requester_id=? AND approver_id=?
+        AND status='approved' AND approval_scope='turn'
+      LIMIT 1`).get(messageId, jobId, senderId, currentApproverId));
   const taskOrchestration = taskHost && pluginHost.mount("task-orchestration", () => new TaskOrchestration({
     db: store.db, host: taskHost, workspace: () => workspaceRoot, allows: taskAllowed,
     artifacts: new TaskArtifacts(path.join(dataDirectory, "orchestration-artifacts")), admissionNotice: true,
@@ -300,13 +318,22 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     authorizeOperation: async (origin, jobId, request, signal, current, confirmWorkerRequest) => {
       if (origin.trusted) return true;
       if (!approverId || !current()) return false;
+      if (hasManualTaskDispatchGrant(origin.messageId, origin.senderId, approverId)
+        || hasJobManualTurnGrant(origin.messageId, jobId, origin.senderId, approverId)) {
+        return true;
+      }
+      const isElevatedRequest = request.text.startsWith("Modify workspace files")
+        || request.text.startsWith("Request additional permissions");
+      if (!isElevatedRequest && hasAutoTurnTaskDispatchGrant(origin.messageId, origin.senderId, approverId)) {
+        return true;
+      }
       const source = taskSource(origin.messageId);
       const approval = {
         messageId: origin.messageId, turnId: jobId, senderId: origin.senderId,
         originalMessage: source?.content ?? "", operation: request.text, operationIntent: request.text,
         operationKind: "command" as const, cwd: request.cwd
       };
-      const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval(approval), signal);
+      const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval({ ...approval, wholeTask: true }), signal);
       if (signal.aborted || !current()) return false;
       if (review.approved && store.setting("turnAutoApprovalEnabled", "false") === "true") {
         if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId);
