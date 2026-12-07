@@ -3,7 +3,8 @@ import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { setGroupDigestExtractor, setPersonEvolutionExtractor } from "@lark-agent/conversation-runtime";
+import { buildLarkCodexDeltaPrompt, buildLarkCodexPrompt, config, patchPersonEntity,
+  setGroupDigestExtractor, setPersonEvolutionExtractor } from "@lark-agent/conversation-runtime";
 import { createRuntime } from "./index.js";
 
 test("person entity REST API supports list, detail, patch/lock, facets, memories, evolutions, and dry-run evolve", async () => {
@@ -12,6 +13,7 @@ test("person entity REST API supports list, detail, patch/lock, facets, memories
     databasePath: path.join(root, "test.sqlite"),
     mode: "shadow",
     trustedSenderIds: [],
+    personEntityEnabled: true,
     runtimeToken: "person-secret"
   });
   const headers = { authorization: "Bearer person-secret" };
@@ -171,6 +173,61 @@ test("person entity REST API supports list, detail, patch/lock, facets, memories
     setGroupDigestExtractor(null);
     setPersonEvolutionExtractor(null);
     runtime.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the default-off person switch closes both extraction paths, prompts, MCP and API without removing stored profiles", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lark-person-off-"));
+  const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", trustedSenderIds: [], runtimeToken: "person-secret" });
+  const headers = { authorization: "Bearer person-secret" };
+  const mcp = { authorization: `Bearer ${config.larkAgentMcpToken}` };
+  let extractionCalls = 0;
+  setPersonEvolutionExtractor(async () => { extractionCalls++; return {}; });
+  setGroupDigestExtractor(async () => { extractionCalls++; return { participants: [] }; });
+  try {
+    patchPersonEntity("ou_example", { preferredAddress: "Stored Marker" }, "owner_manual");
+    const at = "2025-01-01T00:00:00.000Z";
+    const insert = runtime.store.db.prepare(`INSERT INTO lark_messages
+      (chat_id,chat_type,sender_id,sender_type,direction,content,reply_status,reply_sent_at,received_at,created_at,raw_json)
+      VALUES (?,?, 'ou_example','user','inbound',?,'sent',?,?,?,'{}')`);
+    insert.run("oc_dm", "p2p", "Historical direct message in the fixture", at, at, at);
+    for (let i = 0; i < 5; i++) insert.run("oc_group", "group", `Historical group message with business context ${i}`, at, at, at);
+    assert.equal((await runtime.app.inject("/v1/settings")).json().personEntityEnabled, false);
+
+    const read = (url: string) => runtime.app.inject({ url, headers });
+    for (const url of ["/v1/persons", "/v1/persons/ou_example", "/v1/persons/group-digest/settings"]) {
+      assert.equal((await read(url)).statusCode, 404);
+    }
+    for (const url of ["/v1/persons/ou_example/evolve", "/v1/persons/group-digest/run"]) {
+      assert.equal((await runtime.app.inject({ method: "POST", url, headers, payload: { chatId: "oc_group", force: true, dryRun: true } })).statusCode, 404);
+    }
+    assert.equal((await runtime.app.inject({ method: "PUT", url: "/v1/persons/group-digest/settings", headers,
+      payload: { enabled: true } })).statusCode, 404);
+    assert.equal((await read("/v1/engines")).json().defaults.personEvolution, undefined);
+    assert.equal((await runtime.app.inject({ method: "PUT", url: "/v1/engines/defaults", headers,
+      payload: { personEvolution: { engineId: "codex", model: null } } })).statusCode, 404);
+
+    const tools = (await runtime.app.inject({ url: "/v1/internal/mcp/tools", headers: mcp })).json().tools as { name: string }[];
+    assert(tools.some(tool => tool.name === "lark_approval_status"));
+    assert(!tools.some(tool => tool.name === "lark_person_preference_update"));
+    assert.equal((await runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call", headers: mcp,
+      payload: { tool: "lark_person_preference_update", contextToken: "A".repeat(32), input: {} } })).statusCode, 404);
+
+    const message = { id: 1, chat_id: "oc_dm", chat_type: "p2p", sender_id: "ou_example", content: "Hello",
+      reply_to_message_id: null, reply_to_message_type: null, reply_to_content: null };
+    assert.doesNotMatch(buildLarkCodexPrompt(message), /Stored Marker|当前对话人档案/);
+    assert.doesNotMatch(buildLarkCodexDeltaPrompt(message), /Stored Marker|当前对话人档案/);
+    runtime.tickPlugins();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(extractionCalls, 0);
+    assert.equal(runtime.store.setting("person.groupDigest.watermarkMessageId", "unset"), "unset");
+    assert.equal(runtime.store.db.prepare("SELECT preferred_address FROM person_entities WHERE open_id='ou_example'").pluck().get(), "Stored Marker");
+  } finally {
+    setGroupDigestExtractor(null);
+    setPersonEvolutionExtractor(null);
+    await runtime.app.close();
+    if (runtime.store.db.open) runtime.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });

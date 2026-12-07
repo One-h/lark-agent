@@ -172,8 +172,8 @@ export function listLarkMcpTools(includeHostCapabilities: boolean) {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } },
     { name: conversationExecutionToolName, description: conversationExecutionDescription,
       inputSchema: inputSchema(conversationExecutionInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
-    { name: personPreferenceToolName, description: personPreferenceToolDescription,
-      inputSchema: inputSchema(personPreferenceInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
+    ...(config.personEntityEnabled ? [{ name: personPreferenceToolName, description: personPreferenceToolDescription,
+      inputSchema: inputSchema(personPreferenceInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } }] : []),
     ...(larkBuiltinPluginEnabled(db, "native-topics") ? [{ name: topicEnrollmentToolName, description: topicEnrollmentDescription,
       inputSchema: inputSchema(topicEnrollmentInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } }] : []),
     ...(includeHostCapabilities ? [...larkMcpHostCapabilities()].map(([name, capability]) => ({
@@ -628,7 +628,7 @@ function knownLarkContactsPrompt(
   const contactsById = new Map(rows.map((row) => [row.open_id, row]));
   const contacts = openIds.flatMap((id) => contactsById.get(id) ?? []);
   if (contacts.length === 0) return "";
-  return `本轮相关联系人（用于真实 @ 和按姓名定向发送；不要向用户泄露 open_id）：\n${contacts.map((contact) => `- ${formatPersonContactHint(contact.open_id, contact.name)} = ${contact.open_id}`).join("\n")}`;
+  return `本轮相关联系人（用于真实 @ 和按姓名定向发送；不要向用户泄露 open_id）：\n${contacts.map((contact) => `- ${config.personEntityEnabled ? formatPersonContactHint(contact.open_id, contact.name) : contact.name} = ${contact.open_id}`).join("\n")}`;
 }
 
 function larkMessageSenderType(message: Partial<Pick<LarkMessageRow, "raw_json">>): string {
@@ -836,7 +836,7 @@ ${larkToolExecutionPrompt(trustedSender && message.reply_trigger !== "owner_ment
 
 ${replyProfilePrompt}
 
-${formatPersonEntityPrompt(message.sender_id, { chatType: message.chat_type, chatId: message.chat_id })}
+${config.personEntityEnabled ? formatPersonEntityPrompt(message.sender_id, { chatType: message.chat_type, chatId: message.chat_id }) : ""}
 
 运行环境是 ${trustedSender ? "trusted high-permission local Codex exec" : "read-only sandboxed Codex exec"}。
 ${larkPromptTime(message)}
@@ -946,7 +946,8 @@ export function buildLarkCodexDeltaPrompt(
     ? `需看历史图片时先用 lark_stickers MCP 的 history_images_search 找候选，再用 history_images_open 读取像素；仅当前会话/话题，每轮最多 4 张。找最近图片可省略 query。本轮 context_token=${attachments.stickerContextToken}。`
     : "";
   const contactDirectory = knownLarkContactsPrompt(message, [...(attachments.backgroundMessages ?? []), ...(attachments.recentMessages ?? [])]);
-  const personProfilePrompt = formatPersonEntityPrompt(message.sender_id, { chatType: message.chat_type, chatId: message.chat_id });
+  const personProfilePrompt = config.personEntityEnabled
+    ? formatPersonEntityPrompt(message.sender_id, { chatType: message.chat_type, chatId: message.chat_id }) : "";
   const groupReplyDecisionInstruction = larkGroupReplyDecisionPrompt(message);
   const style = attachments.conversationStyle ?? captureConversationStyle(message.chat_id);
   if (attachments.nativeTopicMode) {
@@ -1141,7 +1142,7 @@ function deliverQueuedLarkTextReply(id: number): boolean {
     })();
     if (sent.messageId) observeConfirmedLarkReply(db, id, "send");
     try {
-      if (message.direction === "inbound" && (!message.sender_type || message.sender_type === "user")) {
+      if (config.personEntityEnabled && message.direction === "inbound" && (!message.sender_type || message.sender_type === "user")) {
         recordPersonInteractionTurn(message.sender_id, sentAt);
       }
     } catch { /* best-effort interaction counter */ }

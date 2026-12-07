@@ -46,6 +46,7 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     approverId: "ou_owner",
     workspaceRoot: dir,
     runtimeToken: "test-token",
+    personEntityEnabled: true,
     executionEngines: [
       mockEngine("agy", { structuredOutput: false, probeOk: true }),
       mockEngine("claude", { structuredOutput: true, probeOk: false })

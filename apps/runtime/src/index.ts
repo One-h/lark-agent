@@ -69,7 +69,7 @@ import { onLarkTurnEnded, hasLarkManualTurnApproval, loadApprovalTaskContext, fo
 type ProactiveMessageSender = (recipientId: string, text: string, idempotencyKey: string) => LarkSentMessage | { ok: false; error: string };
 type RuntimeAdapters = { managedChatCreator?: ManagedChatCreator; groupQuestionCli?: ConstructorParameters<typeof AgentMessaging>[1]["cli"];
   retainedEngineHost?: RetainedHostConfig; codexSocket?: string; codexSocketMaxPayloadMiB?: number; plugins?: readonly LarkRuntimePlugin[];
-  disabledBuiltinPlugins?: readonly string[]; taskOrchestrationEnabled?: boolean; taskEngineHost?: TaskEngineHost;
+  disabledBuiltinPlugins?: readonly string[]; personEntityEnabled?: boolean; taskOrchestrationEnabled?: boolean; taskEngineHost?: TaskEngineHost;
   taskOrchestrationChatIds?: readonly string[];
   taskOrchestrationConcurrency?: { global: number; perEngine: number } };
 export type RuntimeConfig = { wholeTaskAutoApproval?: boolean; executionEngines?: readonly ExecutionEngine[]; databasePath: string; mode: "shadow" | "active"; trustedSenderIds: string[]; approverId?: string; workspaceRoot?: string; hostBaseUrl?: string; hostToken?: string; runtimeToken?: string; host?: string; port?: number; turnActivityProbe?: (messageId: number, turnId: string) => Promise<boolean>; approvalCardSender?: typeof sendApprovalCard; approvalCardUpdater?: typeof updateApprovalCard; textReplySender?: LarkTextReplySender; reactionSender?: LarkReactionSender; proactiveMessageSender?: ProactiveMessageSender; turnApprovalReviewer?: TurnApprovalReviewer; autoApprovalNotificationSender?: AutoApprovalNotificationSender; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; ownerMentionAssistMembershipProbe?: (chatId: string, ownerId: string) => Promise<boolean | null>; ownerMentionAssistDelayMs?: number };
@@ -175,6 +175,8 @@ function messageFiles(store: SqliteAgentStore, messageId: number) {
 }
 
 export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
+  const personEntityEnabled = config.personEntityEnabled === true && Boolean(config.runtimeToken?.trim());
+  const runPersonJobs = personEntityEnabled && config.mode === "active";
   const taskHost = config.taskOrchestrationEnabled && config.mode === "active" && config.runtimeToken
     ? config.taskEngineHost ?? (config.retainedEngineHost ? new RetainedExecutionClient(config.retainedEngineHost) : undefined)
     : undefined;
@@ -214,7 +216,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   if (!storedTrusted) store.setSetting("trustedSenderIds", JSON.stringify([...trustedSenderIds]));
   if (!storedApprover && approverId) store.setSetting("approverId", approverId);
   configureConversationRuntime({ database: store.db, groupPrivacyEnforced: store.setting("groupPrivacy.enabled", "false") === "true", mode: config.mode, larkStickerDirectory: path.join(dataDirectory, "stickers"), repoRoot: process.cwd(), workspaceRoot, taskOutputDir: path.join(dataDirectory, "tasks"), approverId, trustedSenderIds: [...trustedSenderIds], runtimeUrl, runtimeToken: attachmentRuntimeToken, mcpToken, textReplySender: config.textReplySender, reactionSender: config.reactionSender, progressSender: config.progressSender, progressUpdater: config.progressUpdater,
-    workerOwnsReply: (messageId, turnId) => taskOrchestration?.ownsForegroundReply(messageId, turnId) ?? false });
+    personEntityEnabled, workerOwnsReply: (messageId, turnId) => taskOrchestration?.ownsForegroundReply(messageId, turnId) ?? false });
+  if (runPersonJobs) anchorGroupDigestWatermark();
   const progress = pluginHost.mount("progress-cards", () => mountProgressCardsPlugin(store.db));
   const completion = pluginHost.mount("completion-reactions", mountCompletionReactionsPlugin);
   const stopProgressObserver = () => { progress?.stop(); };
@@ -1053,8 +1056,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     return { plugins: pluginHost.status() };
   });
   registerPersonaRoutes(app, authenticated, Boolean(config.runtimeToken));
-  registerPersonRoutes(app, authenticated);
-  registerTopicExecutionRoutes(app, request => Boolean(config.runtimeToken) && authenticated(request));
+  if (personEntityEnabled) registerPersonRoutes(app, pluginApiAuthorized);
+  registerTopicExecutionRoutes(app, pluginApiAuthorized, personEntityEnabled);
   registerHostOutboundRoutes(app, store, authenticated, {
     sendDirect: config.proactiveMessageSender ?? sendLarkTextMessage,
     sendReply: config.textReplySender ?? sendLarkTextReply,
@@ -1408,6 +1411,9 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       return reply.code(400).send({ error: "invalid MCP tool request" });
     }
     const token = payload.contextToken;
+    if (!personEntityEnabled && payload.tool === personPreferenceToolName) {
+      return reply.code(404).send({ error: "Person profiles are disabled" });
+    }
     if ((retained || isTaskMcp) && prepare) return reply.code(403).send({ error: "MCP preflight requires the runtime's native confirmation channel" });
     if (isTaskMcp && !larkMcpHostCapabilityId(payload.tool)) {
       return reply.code(403).send({ error: "后台 Worker 仅允许调用受控宿主能力工具。" });
@@ -1653,7 +1659,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const allSettings = () => {
     const taskConcurrency = configuredTaskOrchestrationConcurrency();
     return { ...runtimeSettings(), ...autoApprovalSettings(), ...ownerMessageSettings(), ...ownerAssistSettings(),
-      ...executionSettings(), topicNativeModeEnabled: topicNativeModeEnabled(),
+      ...executionSettings(), topicNativeModeEnabled: topicNativeModeEnabled(), personEntityEnabled,
       taskOrchestrationEnabled: Boolean(taskOrchestration), taskOrchestrationGlobalEnabled: taskOrchestrationGlobalEnabled(),
       taskOrchestrationMaxGlobalConcurrency: taskConcurrency.global,
       taskOrchestrationMaxPerEngineConcurrency: taskConcurrency.perEngine };
@@ -1725,8 +1731,24 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   });
   if (config.mode === "active" && process.env.LARK_AGENT_TEST_DATABASE !== "1") groupPrivacy.start();
   pluginHost.start();
+  let lastPersonEvolutionTickMs = 0;
+  let lastGroupDigestTickMs = 0;
+  const tickPlugins = () => {
+    pluginHost.tick();
+    forgeReceipts?.tick();
+    if (!runPersonJobs || runtimeClosing.signal.aborted) return;
+    const now = Date.now();
+    if (now - lastPersonEvolutionTickMs >= 60_000) {
+      lastPersonEvolutionTickMs = now;
+      void tickPersonEvolution().catch(() => console.warn("person_evolution_tick_failed"));
+    }
+    if (now - lastGroupDigestTickMs >= 300_000) {
+      lastGroupDigestTickMs = now;
+      void tickPersonGroupDigest().catch(() => console.warn("person_group_digest_tick_failed"));
+    }
+  };
   return { app, store, decideApprovalFromCard, expireApprovals: expirePendingApprovals, recoverOrphanedRuns: reconcileOrphanedLarkCodexRuns, startListener,
-    tickPlugins: () => { pluginHost.tick(); forgeReceipts?.tick(); }, stop: () => { runtimeClosing.abort(); pluginHost.close(); stopRetainedLarkRecovery(); stopListener(); setAdditionalLarkApprovalHandler(null); removeExternalNativeApprovalHandler(); removeWholeTurnHandler(); wholeTasks.clear(); stopLarkCodexResponder(); stopProgressObserver(); removeTurnListener(); removeDetachListener(); store.close(); } };
+    tickPlugins, stop: () => { runtimeClosing.abort(); pluginHost.close(); stopRetainedLarkRecovery(); stopListener(); setAdditionalLarkApprovalHandler(null); removeExternalNativeApprovalHandler(); removeWholeTurnHandler(); wholeTasks.clear(); stopLarkCodexResponder(); stopProgressObserver(); removeTurnListener(); removeDetachListener(); store.close(); } };
 }
 
 if (process.argv[1]?.endsWith("index.ts")) {
@@ -1746,6 +1768,7 @@ if (process.argv[1]?.endsWith("index.ts")) {
   const executionEngines = [...nativeClaudeEngines, ...acpEngines];
   const configuredPayload = process.env.LARK_AGENT_CODEX_SOCKET_MAX_PAYLOAD_MIB;
   const runtime = createRuntime({ executionEngines, retainedEngineHost, codexSocket: process.env.LARK_AGENT_CODEX_APP_SERVER_SOCKET,
+    personEntityEnabled: process.env.LARK_AGENT_PERSON_ENTITY_ENABLED === "1",
     taskOrchestrationEnabled: process.env.LARK_AGENT_TASK_ORCHESTRATION === "1",
     taskOrchestrationChatIds: (process.env.LARK_AGENT_TASK_ORCHESTRATION_CHAT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean),
     disabledBuiltinPlugins: (process.env.LARK_AGENT_DISABLED_PLUGINS ?? "").split(",").map(id => id.trim()).filter(Boolean),
@@ -1754,22 +1777,11 @@ if (process.argv[1]?.endsWith("index.ts")) {
   await runtime.app.listen({ host: "127.0.0.1", port });
   const recoveryLifetime = new AbortController();
   resumeQueuedLarkCodexReplies();
-  if (process.env.LARK_AGENT_MODE === "active") anchorGroupDigestWatermark();
-  let lastPersonEvolutionTickMs = 0;
-  let lastGroupDigestTickMs = 0;
   setInterval(() => { runtime.expireApprovals(); runtime.recoverOrphanedRuns(); retryPendingLarkTextReplies(); retryPendingLarkMediaReplies(); retryPendingLarkExecutionReceipts();
     if (!recoveryLifetime.signal.aborted) {
       resumeQueuedLarkCodexReplies();
       void inspectInterruptedLarkTurns(recoveryLifetime.signal).catch(() => console.warn("lark_execution_recovery_readback_failed"));
       void inspectInterruptedLarkReplies(recoveryLifetime.signal).catch(() => console.warn("lark_reply_recovery_readback_failed"));
-      if (process.env.LARK_AGENT_MODE === "active" && Date.now() - lastPersonEvolutionTickMs >= 60_000) {
-        lastPersonEvolutionTickMs = Date.now();
-        void tickPersonEvolution().catch((error) => console.warn(`Person evolution tick failed: ${error instanceof Error ? error.message : String(error)}`));
-      }
-      if (process.env.LARK_AGENT_MODE === "active" && Date.now() - lastGroupDigestTickMs >= 300_000) {
-        lastGroupDigestTickMs = Date.now();
-        void tickPersonGroupDigest().catch((error) => console.warn(`Person group digest tick failed: ${error instanceof Error ? error.message : String(error)}`));
-      }
     }
     runtime.tickPlugins();
     void retryPendingAutoApprovalNotifications().catch((error) => console.warn(`Auto-approval notification retry failed: ${error instanceof Error ? error.message : String(error)}`));

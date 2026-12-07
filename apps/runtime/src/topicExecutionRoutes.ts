@@ -36,11 +36,11 @@ function validRouteSelection(value: unknown): value is ExecutionEngineRoute {
   return true;
 }
 
-async function buildEnginesSnapshot(runProbe: boolean): Promise<{
+async function buildEnginesSnapshot(runProbe: boolean, personEntityEnabled: boolean): Promise<{
   defaults: {
     conversation: ExecutionEngineRoute;
     approvalReviewer: ExecutionEngineRoute;
-    personEvolution: ExecutionEngineRoute;
+    personEvolution?: ExecutionEngineRoute;
   };
   engines: Array<EngineCatalogEntry & { probe?: { ok: boolean; version?: string; detail?: string } }>;
 }> {
@@ -94,13 +94,13 @@ async function buildEnginesSnapshot(runProbe: boolean): Promise<{
     defaults: {
       conversation: getGlobalDefaultExecutionRoute(),
       approvalReviewer: getApprovalReviewerExecutionRoute(),
-      personEvolution: getPersonEvolutionExecutionRoute()
+      ...(personEntityEnabled ? { personEvolution: getPersonEvolutionExecutionRoute() } : {})
     },
     engines: [codexEntry, ...externalEntries]
   };
 }
 
-export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (request: FastifyRequest) => boolean) {
+export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (request: FastifyRequest) => boolean, personEntityEnabled: boolean) {
   const base = "/v1/chats/:chatId/topics/:threadId/execution";
   const valid = ({ chatId, threadId }: { chatId: string; threadId?: string }) =>
     /^oc_[a-z0-9_-]{1,196}$/i.test(chatId ?? "") && (threadId === undefined || /^[a-z0-9_-]{1,200}$/i.test(threadId));
@@ -108,7 +108,7 @@ export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (
   app.get("/v1/engines", async (request, reply) => {
     if (!authorized(request)) return reply.code(401).send({ error: "Runtime authorization required" });
     const query = request.query as { probe?: string } | undefined;
-    return await buildEnginesSnapshot(query?.probe === "1" || query?.probe === "true");
+    return await buildEnginesSnapshot(query?.probe === "1" || query?.probe === "true", personEntityEnabled);
   });
 
   app.put("/v1/engines/defaults", async (request, reply) => {
@@ -120,6 +120,9 @@ export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (
     const keys = Object.keys(body);
     if (keys.length === 0 || keys.some(key => !["conversation", "approvalReviewer", "personEvolution"].includes(key))) {
       return reply.code(400).send({ error: "Invalid engine defaults payload" });
+    }
+    if (!personEntityEnabled && body.personEvolution !== undefined) {
+      return reply.code(404).send({ error: "Person profiles are disabled" });
     }
     if (body.conversation !== undefined) {
       if (!validRouteSelection(body.conversation)) return reply.code(400).send({ error: "Invalid conversation engine selection" });
@@ -141,7 +144,7 @@ export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (
       if (result === "unsupported") return reply.code(409).send({ error: "Selected person evolution engine does not support structured output" });
       if (result === "invalid") return reply.code(400).send({ error: "Invalid person evolution model ID" });
     }
-    return await buildEnginesSnapshot(false);
+    return await buildEnginesSnapshot(false, personEntityEnabled);
   });
 
   for (const url of [base, "/v1/chats/:chatId/execution"]) app.route({

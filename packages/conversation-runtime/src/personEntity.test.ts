@@ -38,6 +38,7 @@ function withTempStore<T>(fn: (store: SqliteAgentStore) => Promise<T> | T): Prom
   const store = new SqliteAgentStore(path.join(root, "test.sqlite"));
   configureConversationRuntime({
     database: store.db,
+    personEntityEnabled: true,
     larkStickerDirectory: path.join(root, "stickers"),
     repoRoot: root,
     workspaceRoot: root,
