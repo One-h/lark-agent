@@ -38,7 +38,7 @@ export function retainedTaskMcpPrompt(text: string, controlKey: string, generati
 export function larkMcpToolsInstruction(token?: string, trusted = false): string {
   if (!token) return "";
   const outcome = trusted ? "用户要求调整会话引擎或模型时，用 lark_conversation_execution 查询和设置；要求查询、开启或退出当前话题续聊时，用 lark_topic_enrollment 操作，均以工具读回的配置为准。" : "工具仅返回 declined 或「用户拒绝」而没有明确来源时，用 lark_approval_status（input={}）核实结果。超时没有人工决定；可交付已完成的部分。仅在确认人工拒绝时称为人工拒绝。";
-  return `发布、PR 评审、Issue 分析、待办、飞书消息等能力通过 lark_tools MCP 直接调用。工具参数使用本轮 context_token=${token}，业务参数放在 input 内；令牌不可对外展示，不使用历史令牌。任务计划只用于安排工作，不是工具调用的前置步骤。按实际工具结果继续，不把未执行说成已完成。${outcome}\n若有 lark_task_orchestration：${larkTaskDispatchGuidance}`;
+  return `发布、PR 评审、Issue 分析、待办、飞书消息等能力通过 lark_tools MCP 直接调用。工具参数使用本轮 context_token=${token}，业务参数放在 input 内；令牌不可对外展示，不使用历史令牌。当用户明确交代以后怎么称呼他、沟通语气/表达习惯或避雷点时，调用 lark_person_preference_update 记住。任务计划只用于安排工作，不是工具调用的前置步骤。按实际工具结果继续，不把未执行说成已完成。${outcome}\n若有 lark_task_orchestration：${larkTaskDispatchGuidance}`;
 }
 
 export function retainedForegroundMcpPrompt(text: string, controlKey: string, generation: string, turnId: string, trusted: boolean): string {

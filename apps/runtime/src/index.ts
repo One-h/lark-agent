@@ -25,6 +25,8 @@ import { larkBuiltinCapabilityEnabled, larkBuiltinPluginEnabled, resolveLarkBuil
 import { isManagedChatCapability, ManagedChatError } from "./managedChats.js";
 import { createManagedLarkChat, type ManagedChatCreator } from "@lark-agent/adapter-lark-cli";
 import { registerPersonaRoutes } from "./personaRoutes.js";
+import { registerPersonRoutes } from "./personRoutes.js";
+import { applyExplicitPersonPreference, personPreferenceToolName, tickPersonEvolution } from "@lark-agent/conversation-runtime";
 import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
 import { registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
 import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
@@ -1051,6 +1053,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     return { plugins: pluginHost.status() };
   });
   registerPersonaRoutes(app, authenticated, Boolean(config.runtimeToken));
+  registerPersonRoutes(app, authenticated);
   registerTopicExecutionRoutes(app, request => Boolean(config.runtimeToken) && authenticated(request));
   registerHostOutboundRoutes(app, store, authenticated, {
     sendDirect: config.proactiveMessageSender ?? sendLarkTextMessage,
@@ -1488,6 +1491,22 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const result = readLarkMcpApprovalStatus(context, payload.input);
       return result.success ? result : reply.code(400).send({ error: result.text });
     }
+    if (payload.tool === personPreferenceToolName) {
+      if (prepare) return reply.code(409).send({ error: "该工具不支持预审" });
+      const live = readCurrentContext();
+      if (!live || live.larkMessageId !== context.larkMessageId || live.senderId !== context.senderId || live.chatId !== context.chatId) {
+        return reply.code(409).send({ error: "当前回合上下文已变更，未更新个人偏好。" });
+      }
+      const msgRow = store.db.prepare("SELECT chat_type, sender_id FROM lark_messages WHERE id = ?")
+        .get(context.larkMessageId) as { chat_type?: string | null; sender_id?: string | null } | undefined;
+      const openId = msgRow?.sender_id ?? context.senderId;
+      if (!openId) return reply.code(400).send({ error: "无法确定当前发送人身份。" });
+      const result = applyExplicitPersonPreference(
+        { openId, chatId: context.chatId, chatType: msgRow?.chat_type ?? null, messageId: context.larkMessageId },
+        payload.input
+      );
+      return result.success ? { success: true, text: result.text } : reply.code(400).send({ error: result.text });
+    }
     if (payload.tool === "lark_task_orchestration") {
       if (!taskOrchestration) return reply.code(404).send({ error: "Task orchestration is disabled" });
       return withToolConnection(request, reply, async requestSignal => {
@@ -1735,11 +1754,16 @@ if (process.argv[1]?.endsWith("index.ts")) {
   await runtime.app.listen({ host: "127.0.0.1", port });
   const recoveryLifetime = new AbortController();
   resumeQueuedLarkCodexReplies();
+  let lastPersonEvolutionTickMs = 0;
   setInterval(() => { runtime.expireApprovals(); runtime.recoverOrphanedRuns(); retryPendingLarkTextReplies(); retryPendingLarkMediaReplies(); retryPendingLarkExecutionReceipts();
     if (!recoveryLifetime.signal.aborted) {
       resumeQueuedLarkCodexReplies();
       void inspectInterruptedLarkTurns(recoveryLifetime.signal).catch(() => console.warn("lark_execution_recovery_readback_failed"));
       void inspectInterruptedLarkReplies(recoveryLifetime.signal).catch(() => console.warn("lark_reply_recovery_readback_failed"));
+      if (process.env.LARK_AGENT_MODE === "active" && Date.now() - lastPersonEvolutionTickMs >= 60_000) {
+        lastPersonEvolutionTickMs = Date.now();
+        void tickPersonEvolution().catch((error) => console.warn(`Person evolution tick failed: ${error instanceof Error ? error.message : String(error)}`));
+      }
     }
     runtime.tickPlugins();
     void retryPendingAutoApprovalNotifications().catch((error) => console.warn(`Auto-approval notification retry failed: ${error instanceof Error ? error.message : String(error)}`));

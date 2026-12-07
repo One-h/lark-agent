@@ -233,6 +233,90 @@ export class SqliteAgentStore {
         next_attempt_at TEXT NOT NULL, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_lark_progress_pending ON lark_progress_cards(next_attempt_at) WHERE pending=1;
+      CREATE TABLE IF NOT EXISTS person_entities (
+        open_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL DEFAULT '',
+        preferred_address TEXT NOT NULL DEFAULT '',
+        role_title TEXT NOT NULL DEFAULT '',
+        department TEXT NOT NULL DEFAULT '',
+        relationship TEXT NOT NULL DEFAULT '',
+        tone_preference TEXT NOT NULL DEFAULT '',
+        communication_style TEXT NOT NULL DEFAULT '',
+        domain_tags_json TEXT NOT NULL DEFAULT '[]',
+        summary TEXT NOT NULL DEFAULT '',
+        locked_fields_json TEXT NOT NULL DEFAULT '[]',
+        familiarity_level TEXT NOT NULL DEFAULT 'stranger',
+        interaction_turns INTEGER NOT NULL DEFAULT 0,
+        last_interacted_at TEXT,
+        last_evolved_message_id INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS person_facets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        open_id TEXT NOT NULL,
+        dimension TEXT NOT NULL,
+        key_slug TEXT NOT NULL,
+        statement TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.55,
+        evidence_count INTEGER NOT NULL DEFAULT 1,
+        source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'active',
+        superseded_by_id INTEGER,
+        locked_by_owner INTEGER NOT NULL DEFAULT 0,
+        first_seen_at TEXT NOT NULL,
+        last_confirmed_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_person_facets_lookup
+        ON person_facets(open_id, status, scope, confidence DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_person_facets_active_key
+        ON person_facets(open_id, dimension, key_slug, scope)
+        WHERE status = 'active';
+      CREATE TABLE IF NOT EXISTS person_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        open_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        content TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        importance INTEGER NOT NULL DEFAULT 3,
+        status TEXT NOT NULL DEFAULT 'active',
+        expires_at TEXT,
+        source_message_id INTEGER,
+        locked_by_owner INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_person_memories_lookup
+        ON person_memories(open_id, status, scope, importance DESC, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS person_evolution_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        open_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        chat_id TEXT,
+        from_message_id INTEGER,
+        to_message_id INTEGER,
+        changes_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_person_evolution_logs_open_id
+        ON person_evolution_logs(open_id, id DESC);
+    `);
+
+    this.db.exec(`
+      INSERT OR IGNORE INTO person_entities (
+        open_id, display_name, department, created_at, updated_at
+      )
+      SELECT
+        open_id,
+        COALESCE(name, ''),
+        COALESCE(department, ''),
+        COALESCE(updated_at, datetime('now')),
+        COALESCE(updated_at, datetime('now'))
+      FROM contacts
+      WHERE open_id GLOB 'ou_*';
     `);
 
     this.migrateOperationScopedReviews();

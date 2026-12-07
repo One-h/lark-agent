@@ -14,6 +14,14 @@ import { compactAttachmentText, externalForegroundInput, type ForegroundInput, t
 import { stageUniversalImages } from "./universalCapabilities.js";
 import { adapterCapabilities } from "./executionEngines.js";
 import { captureConversationStyle, type ConversationStyle } from "./persona.js";
+import {
+  formatPersonContactHint,
+  formatPersonEntityPrompt,
+  personPreferenceInputSchema,
+  personPreferenceToolDescription,
+  personPreferenceToolName,
+  recordPersonInteractionTurn
+} from "./personEntity.js";
 import { PromptInstructionCache, type PromptInstructionSnapshot } from "./promptInstructionCache.js";
 import { sanitizeLarkReply } from "./replySanitization.js";
 import { hasLarkManualTurnApproval, LarkApprovalError, larkNativeSocketReconnecting, notifyLarkNativeTurnDetached, notifyLarkTurnEnded } from "./approvalLifecycle.js";
@@ -145,7 +153,7 @@ export const approvalStatusToolName = "lark_approval_status";
 
 function larkMcpHostCapabilities(): Map<string, LarkHostCapability> {
   const capabilities = new Map<string, LarkHostCapability>();
-  const duplicates = new Set<string>([approvalPlanToolName, approvalStatusToolName, conversationExecutionToolName, topicEnrollmentToolName]);
+  const duplicates = new Set<string>([approvalPlanToolName, approvalStatusToolName, conversationExecutionToolName, topicEnrollmentToolName, personPreferenceToolName]);
   for (const capability of registeredLarkHostCapabilities()) {
     const name = larkHostDynamicToolName(capability.id);
     if (capabilities.has(name)) duplicates.add(name);
@@ -164,6 +172,8 @@ export function listLarkMcpTools(includeHostCapabilities: boolean) {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } },
     { name: conversationExecutionToolName, description: conversationExecutionDescription,
       inputSchema: inputSchema(conversationExecutionInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
+    { name: personPreferenceToolName, description: personPreferenceToolDescription,
+      inputSchema: inputSchema(personPreferenceInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
     ...(larkBuiltinPluginEnabled(db, "native-topics") ? [{ name: topicEnrollmentToolName, description: topicEnrollmentDescription,
       inputSchema: inputSchema(topicEnrollmentInputSchema), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } }] : []),
     ...(includeHostCapabilities ? [...larkMcpHostCapabilities()].map(([name, capability]) => ({
@@ -618,7 +628,7 @@ function knownLarkContactsPrompt(
   const contactsById = new Map(rows.map((row) => [row.open_id, row]));
   const contacts = openIds.flatMap((id) => contactsById.get(id) ?? []);
   if (contacts.length === 0) return "";
-  return `本轮相关联系人（用于真实 @ 和按姓名定向发送；不要向用户泄露 open_id）：\n${contacts.map((contact) => `- ${contact.name} = ${contact.open_id}`).join("\n")}`;
+  return `本轮相关联系人（用于真实 @ 和按姓名定向发送；不要向用户泄露 open_id）：\n${contacts.map((contact) => `- ${formatPersonContactHint(contact.open_id, contact.name)} = ${contact.open_id}`).join("\n")}`;
 }
 
 function larkMessageSenderType(message: Partial<Pick<LarkMessageRow, "raw_json">>): string {
@@ -826,6 +836,8 @@ ${larkToolExecutionPrompt(trustedSender && message.reply_trigger !== "owner_ment
 
 ${replyProfilePrompt}
 
+${formatPersonEntityPrompt(message.sender_id, { chatType: message.chat_type, chatId: message.chat_id })}
+
 运行环境是 ${trustedSender ? "trusted high-permission local Codex exec" : "read-only sandboxed Codex exec"}。
 ${larkPromptTime(message)}
 
@@ -934,6 +946,7 @@ export function buildLarkCodexDeltaPrompt(
     ? `需看历史图片时先用 lark_stickers MCP 的 history_images_search 找候选，再用 history_images_open 读取像素；仅当前会话/话题，每轮最多 4 张。找最近图片可省略 query。本轮 context_token=${attachments.stickerContextToken}。`
     : "";
   const contactDirectory = knownLarkContactsPrompt(message, [...(attachments.backgroundMessages ?? []), ...(attachments.recentMessages ?? [])]);
+  const personProfilePrompt = formatPersonEntityPrompt(message.sender_id, { chatType: message.chat_type, chatId: message.chat_id });
   const groupReplyDecisionInstruction = larkGroupReplyDecisionPrompt(message);
   const style = attachments.conversationStyle ?? captureConversationStyle(message.chat_id);
   if (attachments.nativeTopicMode) {
@@ -945,6 +958,7 @@ export function buildLarkCodexDeltaPrompt(
       refreshedInstructions,
       "话题续聊：结合本 thread 的既有目标处理新增消息；进度追问先简短回应，再继续可执行任务。",
       larkMcpToolsInstruction(attachments.stickerContextToken, Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")),
+      personProfilePrompt,
       recentMessages,
       contactDirectory,
       larkPromptTime(message),
@@ -968,6 +982,7 @@ export function buildLarkCodexDeltaPrompt(
     stickerInstruction,
     historyImageInstruction,
     groupReplyDecisionInstruction,
+    personProfilePrompt,
     contactDirectory,
     recentMessages,
     larkPromptTime(message),
@@ -1125,6 +1140,11 @@ function deliverQueuedLarkTextReply(id: number): boolean {
         deliveryKind: message.codex_status === "answered" ? "reply" : "notice", confirmedAt: sentAt });
     })();
     if (sent.messageId) observeConfirmedLarkReply(db, id, "send");
+    try {
+      if (message.direction === "inbound" && (!message.sender_type || message.sender_type === "user")) {
+        recordPersonInteractionTurn(message.sender_id, sentAt);
+      }
+    } catch { /* best-effort interaction counter */ }
     publishLarkDeliveryConfirmation(db, confirmed);
     return true;
   }
