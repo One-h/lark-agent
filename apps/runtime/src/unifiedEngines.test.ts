@@ -115,6 +115,24 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     assert.equal(claudeReviewer.statusCode, 200);
     assert.deepEqual((claudeReviewer.json() as typeof body).defaults.approvalReviewer, { engineId: "claude", model: "claude-pro" });
 
+    // Person evolution rejects engine without structuredOutput and accepts one with structuredOutput
+    const unsupportedEvo = await runtime.app.inject({
+      method: "PUT",
+      url: "/v1/engines/defaults",
+      headers,
+      payload: { personEvolution: { engineId: "agy", model: null } }
+    });
+    assert.equal(unsupportedEvo.statusCode, 409);
+
+    const claudeEvo = await runtime.app.inject({
+      method: "PUT",
+      url: "/v1/engines/defaults",
+      headers,
+      payload: { personEvolution: { engineId: "claude", model: "claude-pro" } }
+    });
+    assert.equal(claudeEvo.statusCode, 200);
+    assert.deepEqual((claudeEvo.json() as { defaults: { personEvolution: unknown } }).defaults.personEvolution, { engineId: "claude", model: "claude-pro" });
+
     // A chat with no override inherits the new global default agy
     const ingested = await runtime.app.inject({
       method: "POST",

@@ -38,6 +38,8 @@ const defaultModelKey = "execution.defaultModel";
 const defaultAfterKey = "execution.defaultAfterMessageId";
 const approvalReviewerEngineKey = "execution.approvalReviewerEngine";
 const approvalReviewerModelKey = "execution.approvalReviewerModel";
+const personEvolutionEngineKey = "execution.personEvolutionEngine";
+const personEvolutionModelKey = "execution.personEvolutionModel";
 export const topicEngineSessionKey = (route: ExternalExecutionRoute, policy: LarkExecutionPolicy, threadId: string | null) =>
   `topicExecutionSession:${JSON.stringify([route.bindingId, policy.trustScope, policy.cwd, ...(route.conversation ? [threadId] : [])])}`;
 
@@ -81,6 +83,23 @@ export function getApprovalReviewerExecutionRoute(): ExecutionEngineRoute {
   return { engineId: "codex", model: appSettingValue("turnAutoApprovalModel")?.trim() || "gpt-6.1-sol" };
 }
 
+export function getPersonEvolutionExecutionRoute(): ExecutionEngineRoute {
+  if (db?.open) {
+    const storedEngine = appSettingValue(personEvolutionEngineKey)?.trim() ?? "";
+    const storedModel = appSettingValue(personEvolutionModelKey)?.trim() || null;
+    if (storedEngine) return { engineId: storedEngine, model: storedModel };
+  }
+  const envEngine = process.env.LARK_AGENT_PERSON_EVOLUTION_ENGINE?.trim();
+  const envModel = process.env.LARK_AGENT_PERSON_EVOLUTION_MODEL?.trim() || null;
+  if (envEngine) return { engineId: envEngine, model: envModel };
+  const inherited = getGlobalDefaultExecutionRoute();
+  if (inherited.engineId !== "codex") {
+    const engine = registry.resolve(inherited);
+    if (engine && adapterCapabilities(engine).structuredOutput) return inherited;
+  }
+  return { engineId: "codex", model: configuredLarkCodexModel() };
+}
+
 export function updateGlobalDefaultExecutionRoute(route: ExecutionEngineRoute): "ok" | "unavailable" | "invalid" {
   if (route.engineId !== "codex" && !registry.resolve(route)) return "unavailable";
   if (route.model !== null && (route.engineId === "codex" ? !validLarkCodexModel(route.model) : !validExternalExecutionModel(route.model))) {
@@ -116,6 +135,26 @@ export function updateApprovalReviewerExecutionRoute(route: ExecutionEngineRoute
     }
   })();
   return "ok";
+}
+
+export function updatePersonEvolutionExecutionRoute(route: ExecutionEngineRoute): "ok" | "unavailable" | "unsupported" | "invalid" {
+  if (route.engineId !== "codex") {
+    const engine = registry.resolve(route);
+    if (!engine) return "unavailable";
+    if (!adapterCapabilities(engine).structuredOutput) return "unsupported";
+  }
+  if (route.model !== null && (route.engineId === "codex" ? !validLarkCodexModel(route.model) : !validExternalExecutionModel(route.model))) {
+    return "invalid";
+  }
+  db.transaction(() => {
+    setAppSettingValue(personEvolutionEngineKey, route.engineId);
+    setAppSettingValue(personEvolutionModelKey, route.model ?? "");
+  })();
+  return "ok";
+}
+
+export function resolveRegisteredExecutionEngine(route: ExecutionEngineRoute): ExecutionEngine | undefined {
+  return registry.resolve(route);
 }
 
 export function listRegisteredEngineCatalog(): EngineCatalogEntry[] {

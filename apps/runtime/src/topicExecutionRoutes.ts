@@ -6,6 +6,7 @@ import {
   getApprovalReviewerExecutionRoute,
   getConversationExecutionSettings,
   getGlobalDefaultExecutionRoute,
+  getPersonEvolutionExecutionRoute,
   getTopicExecutionSettings,
   larkCodexAppServerStatus,
   listLarkCodexModels,
@@ -14,6 +15,7 @@ import {
   updateApprovalReviewerExecutionRoute,
   updateConversationExecutionSettings,
   updateGlobalDefaultExecutionRoute,
+  updatePersonEvolutionExecutionRoute,
   updateTopicExecutionSettings,
   validExternalExecutionModel,
   validLarkCodexModel,
@@ -38,6 +40,7 @@ async function buildEnginesSnapshot(runProbe: boolean): Promise<{
   defaults: {
     conversation: ExecutionEngineRoute;
     approvalReviewer: ExecutionEngineRoute;
+    personEvolution: ExecutionEngineRoute;
   };
   engines: Array<EngineCatalogEntry & { probe?: { ok: boolean; version?: string; detail?: string } }>;
 }> {
@@ -90,7 +93,8 @@ async function buildEnginesSnapshot(runProbe: boolean): Promise<{
   return {
     defaults: {
       conversation: getGlobalDefaultExecutionRoute(),
-      approvalReviewer: getApprovalReviewerExecutionRoute()
+      approvalReviewer: getApprovalReviewerExecutionRoute(),
+      personEvolution: getPersonEvolutionExecutionRoute()
     },
     engines: [codexEntry, ...externalEntries]
   };
@@ -109,12 +113,12 @@ export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (
 
   app.put("/v1/engines/defaults", async (request, reply) => {
     if (!authorized(request)) return reply.code(401).send({ error: "Runtime authorization required" });
-    const body = request.body as { conversation?: unknown; approvalReviewer?: unknown } | null;
+    const body = request.body as { conversation?: unknown; approvalReviewer?: unknown; personEvolution?: unknown } | null;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return reply.code(400).send({ error: "Invalid engine defaults payload" });
     }
     const keys = Object.keys(body);
-    if (keys.length === 0 || keys.some(key => !["conversation", "approvalReviewer"].includes(key))) {
+    if (keys.length === 0 || keys.some(key => !["conversation", "approvalReviewer", "personEvolution"].includes(key))) {
       return reply.code(400).send({ error: "Invalid engine defaults payload" });
     }
     if (body.conversation !== undefined) {
@@ -129,6 +133,13 @@ export function registerTopicExecutionRoutes(app: FastifyInstance, authorized: (
       if (result === "unavailable") return reply.code(409).send({ error: "Selected approval reviewer engine is not registered" });
       if (result === "unsupported") return reply.code(409).send({ error: "Selected approval reviewer engine does not support structured output" });
       if (result === "invalid") return reply.code(400).send({ error: "Invalid approval reviewer model ID" });
+    }
+    if (body.personEvolution !== undefined) {
+      if (!validRouteSelection(body.personEvolution)) return reply.code(400).send({ error: "Invalid person evolution engine selection" });
+      const result = updatePersonEvolutionExecutionRoute(body.personEvolution);
+      if (result === "unavailable") return reply.code(409).send({ error: "Selected person evolution engine is not registered" });
+      if (result === "unsupported") return reply.code(409).send({ error: "Selected person evolution engine does not support structured output" });
+      if (result === "invalid") return reply.code(400).send({ error: "Invalid person evolution model ID" });
     }
     return await buildEnginesSnapshot(false);
   });

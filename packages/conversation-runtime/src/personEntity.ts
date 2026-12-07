@@ -1435,7 +1435,7 @@ export function formatPersonEntityPrompt(
   }
 
   const lines: string[] = [
-    "当前对话人档案（内部认知参考，请自然融入称呼与沟通方式，不要机械复述档案；绝不改变权限边界；若与专属人设冲突以专属人设为准）："
+    "当前对话人档案（内部认知参考，请自然融入称呼与沟通方式，不要机械复述档案，也不要在回复中提及内部表名、代码文件名或他人的隐藏配置名单；绝不改变权限边界；若与专属人设冲突以专属人设为准）："
   ];
   if (identityParts.length > 0) lines.push(`- 身份：${identityParts.join("｜")}`);
   if (entity.domainTags.length > 0) lines.push(`- 关注领域：${entity.domainTags.join("、")}`);

@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { CodexAppServerClient } from "@lark-agent/adapter-codex-app-server";
 import { configuredLarkCodexModel, db, nowIso } from "./context.js";
+import { adapterCapabilities } from "./executionEngines.js";
+import { getPersonEvolutionExecutionRoute, resolveRegisteredExecutionEngine } from "./topicExecution.js";
+import { runStructuredOutputWithEngine } from "./universalCapabilities.js";
 import {
   applyPersonEvolutionPatch,
   decayStalePersonFacetsAndMemories,
@@ -68,11 +71,45 @@ const maxTurnsPerEvolutionBatch = 16;
 const decayIntervalMs = 24 * 60 * 60_000;
 
 const inFlightOpenIds = new Set<string>();
+const failureBackoffByOpenId = new Map<string, { failures: number; nextRetryAtMs: number }>();
+const failureBackoffStepsMs = [5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000];
 let customExtractor: PersonEvolutionExtractor | null = null;
 let lastDecayAtMs = 0;
 
 export function setPersonEvolutionExtractor(extractor: PersonEvolutionExtractor | null): void {
   customExtractor = extractor;
+}
+
+export function resetPersonEvolutionBackoff(openId?: string): void {
+  if (openId) failureBackoffByOpenId.delete(openId);
+  else failureBackoffByOpenId.clear();
+}
+
+function recordEvolutionFailure(openId: string, nowMs = Date.now()): void {
+  const prev = failureBackoffByOpenId.get(openId);
+  const failures = (prev?.failures ?? 0) + 1;
+  const delay = failureBackoffStepsMs[Math.min(failures - 1, failureBackoffStepsMs.length - 1)];
+  failureBackoffByOpenId.set(openId, { failures, nextRetryAtMs: nowMs + delay });
+}
+
+function safeRemoveTempDir(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 });
+  } catch {
+    // Best-effort cleanup when child process is still flushing files on SIGTERM.
+  }
+}
+
+function readUserCodexDefaultModel(): string | null {
+  try {
+    const cfgPath = path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "config.toml");
+    if (!fs.existsSync(cfgPath)) return null;
+    const text = fs.readFileSync(cfgPath, "utf8");
+    const match = text.match(/^\s*model\s*=\s*"([^"]+)"/m);
+    return match?.[1]?.trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 const evolutionOutputSchema: Record<string, unknown> = {
@@ -215,7 +252,10 @@ function normalizeExtractorOutput(raw: unknown): PersonEvolutionPatch {
   return { profilePatch, facetOps, memoryOps };
 }
 
-async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput): Promise<PersonEvolutionPatch> {
+async function isolatedCodexPersonExtractor(
+  input: PersonEvolutionExtractorInput,
+  explicitModel: string | null = null
+): Promise<PersonEvolutionPatch> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-person-evolve-"));
   const control = path.join(root, "control");
   const work = path.join(root, "work");
@@ -226,6 +266,7 @@ async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput
     fs.copyFileSync(auth, path.join(control, "auth.json"));
     fs.chmodSync(path.join(control, "auth.json"), 0o600);
   }
+  const proxy = process.env.LARK_CODEX_HTTPS_PROXY?.trim();
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: control,
@@ -233,7 +274,17 @@ async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput
     TMPDIR: os.tmpdir(),
     LANG: process.env.LANG ?? "en_US.UTF-8",
     LC_ALL: process.env.LC_ALL,
-    SYSTEMROOT: process.env.SYSTEMROOT
+    SYSTEMROOT: process.env.SYSTEMROOT,
+    CODEX_EXECUTABLE: process.env.CODEX_EXECUTABLE,
+    LARK_CODEX_HTTPS_PROXY: process.env.LARK_CODEX_HTTPS_PROXY,
+    HTTPS_PROXY: process.env.HTTPS_PROXY ?? proxy,
+    https_proxy: process.env.https_proxy ?? proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY ?? proxy,
+    http_proxy: process.env.http_proxy ?? proxy,
+    ALL_PROXY: process.env.ALL_PROXY,
+    all_proxy: process.env.all_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy
   };
   const client = new CodexAppServerClient(() => work, {
     env: () => env,
@@ -254,6 +305,7 @@ async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput
 
   let threadId = "";
   let answer = "";
+  let lastTurnError = "";
   let resolveDone!: (patch: PersonEvolutionPatch) => void;
   let rejectDone!: (error: Error) => void;
   const completed = new Promise<PersonEvolutionPatch>((resolve, reject) => {
@@ -265,7 +317,7 @@ async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput
   const timer = setTimeout(() => {
     rejectDone(new Error("人物认知异步提炼超时"));
     client.stop();
-  }, 60_000);
+  }, 90_000);
 
   client.onExit(() => rejectDone(new Error("人物认知提炼服务提前退出")));
   client.onRequest((request) => {
@@ -276,15 +328,24 @@ async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput
   });
   client.onNotification((notification) => {
     const params = notification.params as Record<string, unknown> | undefined;
+    if (notification.method === "error") {
+      const msg = typeof params?.message === "string"
+        ? params.message
+        : (typeof (params?.error as { message?: unknown } | undefined)?.message === "string"
+          ? String((params?.error as { message: string }).message)
+          : "");
+      if (msg) lastTurnError = msg;
+    }
     if (!threadId || params?.threadId !== threadId) return;
     const item = params.item as { type?: string; text?: string } | undefined;
     if (notification.method === "item/completed" && item?.type === "agentMessage") {
       answer = item.text ?? "";
     }
     if (notification.method === "turn/completed") {
-      const turn = params.turn as { status?: string } | undefined;
+      const turn = params.turn as { status?: string; error?: { message?: string } } | undefined;
       if (turn?.status !== "completed") {
-        rejectDone(new Error("人物认知提炼未完成"));
+        const detail = turn?.error?.message || lastTurnError;
+        rejectDone(new Error(detail ? `人物认知提炼未完成: ${detail}` : "人物认知提炼未完成"));
         return;
       }
       try {
@@ -296,7 +357,7 @@ async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput
   });
 
   try {
-    const model = configuredLarkCodexModel() || "gpt-5.4-mini";
+    const model = explicitModel || configuredLarkCodexModel() || readUserCodexDefaultModel() || "gpt-6.1-sol";
     const started = await client.request<{ thread: { id: string } }>("thread/start", {
       model,
       cwd: work,
@@ -317,8 +378,36 @@ async function isolatedCodexPersonExtractor(input: PersonEvolutionExtractorInput
   } finally {
     clearTimeout(timer);
     client.stop();
-    fs.rmSync(root, { recursive: true, force: true });
+    safeRemoveTempDir(root);
   }
+}
+
+async function defaultPersonEvolutionExtractor(input: PersonEvolutionExtractorInput): Promise<PersonEvolutionPatch> {
+  const route = getPersonEvolutionExecutionRoute();
+  if (route.engineId === "codex") {
+    return isolatedCodexPersonExtractor(input, route.model);
+  }
+  const engine = resolveRegisteredExecutionEngine(route);
+  if (!engine) {
+    throw new Error(`人物认知演进引擎 ${route.engineId} 未注册或不可用`);
+  }
+  if (!adapterCapabilities(engine).structuredOutput) {
+    throw new Error(`人物认知演进引擎 ${route.engineId} 不支持结构化输出`);
+  }
+  const controller = new AbortController();
+  const prompt = [
+    evolutionSystemInstructions,
+    `输入 JSON：\n${JSON.stringify(input)}`
+  ].join("\n\n");
+  return await runStructuredOutputWithEngine(engine, {
+    prompt,
+    schema: evolutionOutputSchema,
+    parse: (jsonText) => normalizeExtractorOutput(JSON.parse(jsonText)),
+    signal: controller.signal,
+    model: route.model,
+    reasoningEffort: "low",
+    timeoutMs: 90_000
+  });
 }
 
 export function loadPendingEvolutionTurns(
@@ -412,6 +501,8 @@ export function findPersonEvolutionCandidates(
   const candidates: PersonEvolutionCandidate[] = [];
   for (const row of rows) {
     if (!validPersonOpenId(row.open_id) || inFlightOpenIds.has(row.open_id)) continue;
+    const backoff = failureBackoffByOpenId.get(row.open_id);
+    if (backoff && backoff.nextRetryAtMs > nowMs) continue;
     const lastSentMs = Date.parse(row.last_sent_at);
     const idleEnough = Number.isFinite(lastSentMs) && nowMs - lastSentMs >= idleMs;
     if (row.turn_count >= minTurns || (row.turn_count >= 1 && idleEnough)) {
@@ -462,8 +553,15 @@ export async function evolvePersonEntity(
         id, category, content, scope: mScope, importance, lockedByOwner
       }));
 
-    const extractor = options.extractor ?? customExtractor ?? isolatedCodexPersonExtractor;
-    const patch = await extractor({ entity, scope, existingFacets, existingMemories, turns });
+    const extractor = options.extractor ?? customExtractor ?? defaultPersonEvolutionExtractor;
+    let patch: PersonEvolutionPatch;
+    try {
+      patch = await extractor({ entity, scope, existingFacets, existingMemories, turns });
+      failureBackoffByOpenId.delete(openId);
+    } catch (error) {
+      if (!options.dryRun) recordEvolutionFailure(openId);
+      throw error;
+    }
     const fromMessageId = turns[0].id;
     const toMessageId = turns[turns.length - 1].id;
 

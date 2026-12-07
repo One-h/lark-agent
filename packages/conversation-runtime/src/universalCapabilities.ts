@@ -200,6 +200,10 @@ export async function runStructuredOutputWithEngine<T>(
     clearTimeout(timer);
     options.signal.removeEventListener("abort", onAbort);
     await session?.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 });
+    } catch {
+      // Best-effort temp cleanup; never fail a completed structured output result.
+    }
   }
 }

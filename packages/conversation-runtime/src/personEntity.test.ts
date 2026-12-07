@@ -12,20 +12,25 @@ import {
   buildLarkCodexDeltaPrompt,
   buildLarkCodexPrompt,
   configureConversationRuntime,
+  configureTopicExecutionEngines,
   decayStalePersonFacetsAndMemories,
   ensurePersonEntity,
   evolvePersonEntity,
   findPersonEvolutionCandidates,
   formatPersonEntityPrompt,
+  getPersonEvolutionExecutionRoute,
   getPersonProfileDetail,
   listPersonEvolutionLogs,
   listPersonFacets,
   listPersonMemories,
   patchPersonEntity,
   recordPersonInteractionTurn,
+  resetPersonEvolutionBackoff,
   setPersonEvolutionExtractor,
   syncContactsToPersonEntities,
-  tickPersonEvolution
+  tickPersonEvolution,
+  updatePersonEvolutionExecutionRoute,
+  type ExecutionEngine
 } from "./index.js";
 
 function withTempStore<T>(fn: (store: SqliteAgentStore) => Promise<T> | T): Promise<T> | T {
@@ -40,6 +45,8 @@ function withTempStore<T>(fn: (store: SqliteAgentStore) => Promise<T> | T): Prom
   });
   const finish = () => {
     setPersonEvolutionExtractor(null);
+    resetPersonEvolutionBackoff();
+    configureTopicExecutionEngines([]);
     store.close();
     rmSync(root, { recursive: true, force: true });
   };
@@ -266,10 +273,99 @@ test("slow-path evolution enforces scope downgrade, confidence progression, revi
     assert.equal(decayed.archivedFacets, 1);
     assert.equal(decayed.expiredMemories, 1);
 
-    // Profile detail produces clean private vs group previews.
+    // Profile detail produces clean private vs group previews and includes anti-leak guidance.
     const detail = getPersonProfileDetail("ou_evolve", "oc_other_group");
     assert.match(detail.promptPreview.privateChat, /熟悉后更偏好简洁数据结论/);
+    assert.match(detail.promptPreview.privateChat, /不要在回复中提及内部表名/);
     assert.doesNotMatch(detail.promptPreview.groupChat, /熟悉后更偏好简洁数据结论/);
     assert.match(detail.promptPreview.groupChat, /负责商业化数据分析/);
+  });
+});
+
+test("slow-path evolution routes through configured multi-CLI engine/model and backs off per-person failures", async () => {
+  await withTempStore(async (store) => {
+    const openedModels: Array<string | null> = [];
+    const agyEngine: ExecutionEngine = {
+      descriptor: {
+        id: "agy",
+        label: "Antigravity CLI",
+        models: ["gemini-4-carbon-high", "gemini-4-hydrogen-high"]
+      },
+      driverKind: "acp",
+      capabilities: {
+        imageInput: true, mcpServers: true, sameTurnSteer: false, nativeApproval: true,
+        restrictedSandbox: true, reasoningEffort: true, sessionResume: true, structuredOutput: true
+      },
+      supportsPolicy: () => true,
+      async open(options) {
+        openedModels.push(options.model);
+        return {
+          id: "sess_agy_evo",
+          async run() {
+            return {
+              status: "completed" as const,
+              text: JSON.stringify({
+                profilePatch: {
+                  preferredAddress: null,
+                  roleTitle: "增长负责人",
+                  department: null,
+                  relationship: null,
+                  tonePreference: null,
+                  communicationStyle: null,
+                  domainTagsAdd: ["增长实验"],
+                  summary: null
+                },
+                facetOps: [
+                  { op: "add", dimension: "domain", keySlug: "growth_exp", statement: "长期关注增长实验与转化指标", selfReported: false, promoteToShared: true, reason: "连续讨论" }
+                ],
+                memoryOps: []
+              })
+            };
+          },
+          async close() {}
+        };
+      }
+    };
+
+    configureTopicExecutionEngines([agyEngine], { engineId: "agy", model: "gemini-4-hydrogen-high" });
+    // Inherits global external engine when unconfigured.
+    assert.deepEqual(getPersonEvolutionExecutionRoute(), { engineId: "agy", model: "gemini-4-hydrogen-high" });
+
+    // Supports explicit override to a different model.
+    assert.equal(updatePersonEvolutionExecutionRoute({ engineId: "agy", model: "gemini-4-carbon-high" }), "ok");
+    assert.deepEqual(getPersonEvolutionExecutionRoute(), { engineId: "agy", model: "gemini-4-carbon-high" });
+
+    const insertMsg = store.db.prepare(`
+      INSERT INTO lark_messages (
+        chat_id, chat_type, sender_id, sender_type, direction, content,
+        reply_status, reply_delivery_text, reply_sent_at, raw_json, received_at, created_at
+      ) VALUES (?, 'p2p', ?, 'user', 'inbound', ?, 'sent', '收到', ?, '{}', ?, ?)
+    `);
+    const ts = new Date().toISOString();
+    for (const [openId, chatId] of [["ou_failfirst", "oc_dm_a"], ["ou_multiengine", "oc_dm_b"]] as const) {
+      for (let i = 1; i <= 4; i++) {
+        insertMsg.run(chatId, openId, `讨论增长实验第${i}轮`, ts, ts, ts);
+      }
+    }
+
+    // A failure on ou_failfirst puts only ou_failfirst into backoff so ou_multiengine is NOT starved.
+    await assert.rejects(
+      () => tickPersonEvolution({
+        extractor: async () => {
+          throw new Error("simulated timeout");
+        }
+      }),
+      /simulated timeout/
+    );
+    const remainingCandidates = findPersonEvolutionCandidates();
+    assert.deepEqual(remainingCandidates.map((c) => c.openId), ["ou_multiengine"]);
+
+    // Default multi-engine extractor uses the configured agy engine + gemini-4-carbon-high model.
+    const result = await tickPersonEvolution();
+    assert(result);
+    assert.equal(result.openId, "ou_multiengine");
+    assert.equal(result.status, "updated");
+    assert.equal(result.entity.roleTitle, "增长负责人");
+    assert.deepEqual(openedModels, ["gemini-4-carbon-high"]);
   });
 });
