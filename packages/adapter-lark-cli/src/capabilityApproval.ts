@@ -3,8 +3,29 @@ import { buildLarkExecutionApprovalCard, buildLarkExecutionApprovalResultCard } 
 
 export type CapabilityApprovalCardInput = { approvalId: number; operation: string; originalMessage: string;
   requester?: string; operationPreview?: string; cwd?: string | null; reason?: string | null; operationIntents?: readonly (string | null)[]; taskContext?: string; taskPlan?: string; allowPlanApproval?: boolean; wholeTask?: boolean; supplementalRead?: boolean };
+type CapabilityApprovalResultInput = Omit<CapabilityApprovalCardInput, "approvalId"> & {
+  status: "approved" | "rejected" | "expired" | "failed"; approvalScope: "once" | "turn"; planApproved?: boolean; decidedAt: string;
+};
+
+const delegationPrefix = "Delegate task: ";
+
+function delegationCardIntent(operation: string): string | null {
+  try {
+    const payload = JSON.parse(operation.slice(delegationPrefix.length));
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+    const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+    if (payload.action === "dispatch") return text(payload.goal) || null;
+    if (!payload.authorizedTask || typeof payload.authorizedTask !== "object" || Array.isArray(payload.authorizedTask)) return null;
+    const addition = text(payload.requestedAddition);
+    if (addition) return `补充委托任务范围：${addition}`;
+    if (payload.requestedReview === null) return "取消委托任务的验收要求";
+    const criteria = text(payload.requestedReview?.criteria);
+    return criteria ? `调整委托任务的验收要求：${criteria}` : null;
+  } catch { return null; }
+}
 
 export function formatCapabilityApprovalOperation(operation: string): string {
+  if (operation.startsWith(delegationPrefix)) return "委托任务";
   const boundary = operation.indexOf(": ");
   if (boundary < 1 || boundary > 80) return "宿主操作";
   try {
@@ -22,16 +43,29 @@ export function formatCapabilityApprovalOperation(operation: string): string {
   } catch { return "宿主操作"; }
 }
 
+function capabilityApprovalCardDetails<T extends Omit<CapabilityApprovalCardInput, "approvalId">>(input: T) {
+  return { ...input, operationSummary: formatCapabilityApprovalOperation(input.operation),
+    requester: input.requester ?? "未知发送人", cwd: input.cwd ?? null, reason: input.reason ?? null,
+    // Keep the stored operation for approval and audit; only project its intent on the card.
+    operationIntents: input.operation.startsWith(delegationPrefix) ? [delegationCardIntent(input.operation)] : input.operationIntents };
+}
+
+export function buildCapabilityApprovalCard(input: CapabilityApprovalCardInput) {
+  return buildLarkExecutionApprovalCard(capabilityApprovalCardDetails(input));
+}
+
+export function buildCapabilityApprovalResultCard(input: CapabilityApprovalResultInput) {
+  return buildLarkExecutionApprovalResultCard(capabilityApprovalCardDetails(input));
+}
+
 export function sendApprovalCard(approverId: string, input: CapabilityApprovalCardInput): { ok: true; messageId: string | null } | { ok: false; error: string } {
-  const content = buildLarkExecutionApprovalCard({ ...input, operationSummary: formatCapabilityApprovalOperation(input.operation), requester: input.requester ?? "未知发送人", cwd: input.cwd ?? null, reason: input.reason ?? null });
+  const content = buildCapabilityApprovalCard(input);
   const result = spawnSync("lark-cli", ["im", "+messages-send", "--as", "bot", "--user-id", approverId, "--msg-type", "interactive", "--content", JSON.stringify(content), "--idempotency-key", `lag-approval-${input.approvalId}`], { encoding: "utf8", timeout: 30_000 });
   if (result.status !== 0) return { ok: false, error: (result.stderr || result.stdout || "card send failed").trim() };
   try { const parsed = JSON.parse(result.stdout) as { data?: { message_id?: unknown } }; return { ok: true, messageId: typeof parsed.data?.message_id === "string" ? parsed.data.message_id : null }; } catch { return { ok: true, messageId: null }; }
 }
 
-export function updateApprovalCard(messageId: string, input: Omit<CapabilityApprovalCardInput, "approvalId"> & {
-  status: "approved" | "rejected" | "expired" | "failed"; approvalScope: "once" | "turn"; planApproved?: boolean; decidedAt: string;
-}): void {
-  const content = buildLarkExecutionApprovalResultCard({ ...input, operationSummary: formatCapabilityApprovalOperation(input.operation), requester: input.requester ?? "未知发送人", cwd: input.cwd ?? null, reason: input.reason ?? null });
+export function updateApprovalCard(messageId: string, input: CapabilityApprovalResultInput): void {
+  const content = buildCapabilityApprovalResultCard(input);
   spawnSync("lark-cli", ["im", "messages", "patch", "--as", "bot", "--message-id", messageId, "--data", JSON.stringify({ content: JSON.stringify(content) })], { encoding: "utf8", timeout: 30_000 });
 }
