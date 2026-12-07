@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { setPersonEvolutionExtractor } from "@lark-agent/conversation-runtime";
+import { setGroupDigestExtractor, setPersonEvolutionExtractor } from "@lark-agent/conversation-runtime";
 import { createRuntime } from "./index.js";
 
 test("person entity REST API supports list, detail, patch/lock, facets, memories, evolutions, and dry-run evolve", async () => {
@@ -120,7 +120,55 @@ test("person entity REST API supports list, detail, patch/lock, facets, memories
     // Delete memory & facet.
     assert.equal((await runtime.app.inject({ method: "DELETE", url: `/v1/persons/ou_alpha/memories/${memoryId}`, headers })).statusCode, 200);
     assert.equal((await runtime.app.inject({ method: "DELETE", url: `/v1/persons/ou_alpha/facets/${facetId}`, headers })).statusCode, 200);
+
+    // Group ambient digest settings (default all -> allowlist) and manual run route.
+    runtime.store.setSetting("lark.chat.name:oc_ambient_1", "算法讨论群");
+    runtime.store.db.prepare(`
+      INSERT INTO lark_messages (
+        chat_id, chat_type, sender_id, sender_type, direction, content,
+        reply_status, raw_json, received_at, created_at
+      ) VALUES ('oc_ambient_1', 'group', 'ou_alpha', 'user', 'inbound', '我在群里同步一下增长实验的新口径和归因规则', 'skipped', '{}', ?, ?)
+    `).run(now, now);
+
+    const gdGet = await runtime.app.inject({ method: "GET", url: "/v1/persons/group-digest/settings", headers });
+    assert.equal(gdGet.statusCode, 200);
+    assert.equal(gdGet.json().enabled, true);
+    assert.equal(gdGet.json().mode, "all");
+    assert.equal(gdGet.json().groups[0].chatId, "oc_ambient_1");
+    assert.equal(gdGet.json().groups[0].title, "算法讨论群");
+
+    const gdPut = await runtime.app.inject({
+      method: "PUT",
+      url: "/v1/persons/group-digest/settings",
+      headers,
+      payload: { mode: "allowlist", allowlist: ["oc_ambient_1"], batchThreshold: 25, idleHours: 4 }
+    });
+    assert.equal(gdPut.statusCode, 200);
+    assert.equal(gdPut.json().mode, "allowlist");
+    assert.deepEqual(gdPut.json().allowlist, ["oc_ambient_1"]);
+    assert.equal(gdPut.json().batchThreshold, 25);
+
+    setGroupDigestExtractor(async () => ({
+      participants: [{
+        openId: "ou_alpha",
+        patch: {
+          profilePatch: { domainTagsAdd: ["增长归因"] },
+          facetOps: [{ op: "add", dimension: "domain", keySlug: "growth_attr", statement: "负责增长实验口径与归因规则", promoteToShared: true, reason: "群内同步" }],
+          memoryOps: []
+        }
+      }]
+    }));
+    const gdRun = await runtime.app.inject({
+      method: "POST",
+      url: "/v1/persons/group-digest/run",
+      headers,
+      payload: { chatId: "oc_ambient_1" }
+    });
+    assert.equal(gdRun.statusCode, 200);
+    assert.equal(gdRun.json().status, "updated");
+    assert.equal(gdRun.json().updatedPersons[0].openId, "ou_alpha");
   } finally {
+    setGroupDigestExtractor(null);
     setPersonEvolutionExtractor(null);
     runtime.stop();
     rmSync(root, { recursive: true, force: true });

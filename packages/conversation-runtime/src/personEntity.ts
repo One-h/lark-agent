@@ -40,7 +40,8 @@ export const personPreferenceFields = [
 export type PersonPreferenceField = (typeof personPreferenceFields)[number];
 
 export type FamiliarityLevel = "stranger" | "acquaintance" | "familiar" | "close_collaborator";
-export type PersonEvolutionActor = "explicit_tool" | "async_extractor" | "owner_manual" | "contact_sync";
+export type PersonEvolutionActor = "explicit_tool" | "async_extractor" | "group_ambient_digest" | "owner_manual" | "contact_sync";
+export const validPersonChatId = (value: string) => /^oc_[A-Za-z0-9_-]{1,120}$/.test(value);
 
 export type PersonEntity = {
   openId: string;
@@ -445,7 +446,7 @@ function mapEvolutionLogRow(row: PersonEvolutionLogRow): PersonEvolutionLog {
   return {
     id: row.id,
     openId: row.open_id,
-    actor: (["explicit_tool", "async_extractor", "owner_manual", "contact_sync"].includes(row.actor)
+    actor: (["explicit_tool", "async_extractor", "group_ambient_digest", "owner_manual", "contact_sync"].includes(row.actor)
       ? row.actor
       : "async_extractor") as PersonEvolutionActor,
     chatId: row.chat_id,
@@ -1142,12 +1143,28 @@ function enforceScopeCapacity(openId: string, scope: string, now: string): void 
   }
 }
 
+const ambientAllowedFacetDimensions = new Set<PersonFacetDimension>(["identity", "role", "domain", "relationship"]);
+const ambientSharedEligibleDimensions = new Set<PersonFacetDimension>(["identity", "role", "domain"]);
+const ambientAllowedMemoryCategories = new Set<PersonMemoryCategory>(["project_context", "milestone", "commitment"]);
+
 export function applyPersonEvolutionPatch(
   openId: string,
-  meta: { scope: string; chatId: string | null; fromMessageId: number | null; toMessageId: number | null; messageIds?: number[] },
+  meta: {
+    scope: string;
+    chatId: string | null;
+    fromMessageId: number | null;
+    toMessageId: number | null;
+    messageIds?: number[];
+    actor?: PersonEvolutionActor;
+    advanceEntityCursor?: boolean;
+    ambientMode?: boolean;
+  },
   patch: PersonEvolutionPatch
 ): { entity: PersonEntity; changes: PersonEvolutionChange[] } {
   const current = ensurePersonEntity(openId);
+  const ambientMode = meta.ambientMode === true;
+  const actor: PersonEvolutionActor = meta.actor ?? (ambientMode ? "group_ambient_digest" : "async_extractor");
+  const advanceEntityCursor = meta.advanceEntityCursor ?? !ambientMode;
   const sourceScope = validPersonScope(meta.scope) ? meta.scope : "private";
   const locked = new Set<PersonLockableField>(current.lockedFields);
   const now = nowIso();
@@ -1177,16 +1194,22 @@ export function applyPersonEvolutionPatch(
     };
 
     if (profile) {
-      // Never overwrite preferred_address/tone/style if already populated unless blank; explicit tool/owner wins.
-      if (!next.preferredAddress) tryUpdateProfile("preferredAddress", "preferred_address", profile.preferredAddress, 24);
-      tryUpdateProfile("roleTitle", "role_title", profile.roleTitle, 80);
-      if (!next.department) tryUpdateProfile("department", "department", profile.department, 80);
-      tryUpdateProfile("relationship", "relationship", profile.relationship, 80);
-      if (!next.tonePreference) tryUpdateProfile("tonePreference", "tone_preference", profile.tonePreference, 160);
-      if (!next.communicationStyle) tryUpdateProfile("communicationStyle", "communication_style", profile.communicationStyle, 200);
-      // Only let summary evolve freely in private or shared context; in group context keep summary focused on public work persona unless blank.
-      if (sourceScope === "private" || !next.summary) {
-        tryUpdateProfile("summary", "summary", profile.summary, 280);
+      if (ambientMode) {
+        // Ambient group observation only fills blank objective role/department and appends domain tags.
+        if (!next.roleTitle) tryUpdateProfile("roleTitle", "role_title", profile.roleTitle, 80);
+        if (!next.department) tryUpdateProfile("department", "department", profile.department, 80);
+      } else {
+        // Never overwrite preferred_address/tone/style if already populated unless blank; explicit tool/owner wins.
+        if (!next.preferredAddress) tryUpdateProfile("preferredAddress", "preferred_address", profile.preferredAddress, 24);
+        tryUpdateProfile("roleTitle", "role_title", profile.roleTitle, 80);
+        if (!next.department) tryUpdateProfile("department", "department", profile.department, 80);
+        tryUpdateProfile("relationship", "relationship", profile.relationship, 80);
+        if (!next.tonePreference) tryUpdateProfile("tonePreference", "tone_preference", profile.tonePreference, 160);
+        if (!next.communicationStyle) tryUpdateProfile("communicationStyle", "communication_style", profile.communicationStyle, 200);
+        // Only let summary evolve freely in private or shared context; in group context keep summary focused on public work persona unless blank.
+        if (sourceScope === "private" || !next.summary) {
+          tryUpdateProfile("summary", "summary", profile.summary, 280);
+        }
       }
       if (Array.isArray(profile.domainTagsAdd) && !locked.has("domain_tags")) {
         const merged = [...next.domainTags];
@@ -1210,7 +1233,8 @@ export function applyPersonEvolutionPatch(
       if (op.op === "reinforce") {
         const existing = db.prepare("SELECT * FROM person_facets WHERE id = ? AND open_id = ? AND status = 'active'").get(op.id, openId) as PersonFacetRow | undefined;
         if (!existing) continue;
-        const nextConfidence = Number(Math.min(0.95, existing.confidence + 0.15).toFixed(2));
+        if (ambientMode && existing.scope === "private") continue;
+        const nextConfidence = Number(Math.min(0.95, existing.confidence + (ambientMode ? 0.1 : 0.15)).toFixed(2));
         const mergedIds = [...new Set([...parseJsonNumberArray(existing.source_message_ids_json), ...evidenceIds])].slice(-5);
         db.prepare(`
           UPDATE person_facets
@@ -1221,9 +1245,12 @@ export function applyPersonEvolutionPatch(
         changes.push({ target: `facet:${existing.id}`, op: "reinforce", before: existing.confidence, after: nextConfidence, reason: sanitizePersonText(op.reason, 120) });
       } else if (op.op === "add") {
         if (!personFacetDimensions.includes(op.dimension)) continue;
+        if (ambientMode && !ambientAllowedFacetDimensions.has(op.dimension)) continue;
         const statement = sanitizePersonText(op.statement, 160);
         if (!statement || containsPromptInjectionPattern(statement)) continue;
-        const targetScope = enforceScopeBoundaryForFacet(sourceScope, op.dimension, op.promoteToShared);
+        const allowShared = ambientMode ? (Boolean(op.promoteToShared) && ambientSharedEligibleDimensions.has(op.dimension)) : op.promoteToShared;
+        const targetScope = enforceScopeBoundaryForFacet(sourceScope, op.dimension, allowShared);
+        if (ambientMode && targetScope === "private") continue;
         touchedScopes.add(targetScope);
         const keySlug = normalizeKeySlug(op.keySlug || statement.slice(0, 32));
         const existing = db.prepare(`
@@ -1232,7 +1259,7 @@ export function applyPersonEvolutionPatch(
         `).get(openId, op.dimension, keySlug, targetScope) as PersonFacetRow | undefined;
         if (existing) {
           if (existing.locked_by_owner) continue;
-          const nextConfidence = Number(Math.min(0.95, existing.confidence + 0.15).toFixed(2));
+          const nextConfidence = Number(Math.min(0.95, existing.confidence + (ambientMode ? 0.1 : 0.15)).toFixed(2));
           const mergedIds = [...new Set([...parseJsonNumberArray(existing.source_message_ids_json), ...evidenceIds])].slice(-5);
           db.prepare(`
             UPDATE person_facets
@@ -1242,7 +1269,7 @@ export function applyPersonEvolutionPatch(
           `).run(statement, nextConfidence, JSON.stringify(mergedIds), now, now, existing.id);
           changes.push({ target: `facet:${existing.id}`, op: "reinforce_update", before: existing.statement, after: statement, reason: sanitizePersonText(op.reason, 120) });
         } else {
-          const initialConfidence = op.selfReported ? 0.75 : 0.55;
+          const initialConfidence = ambientMode ? 0.5 : (op.selfReported ? 0.75 : 0.55);
           const inserted = db.prepare(`
             INSERT INTO person_facets (
               open_id, dimension, key_slug, statement, scope, confidence, evidence_count,
@@ -1254,6 +1281,7 @@ export function applyPersonEvolutionPatch(
       } else if (op.op === "revise") {
         const existing = db.prepare("SELECT * FROM person_facets WHERE id = ? AND open_id = ? AND status = 'active'").get(op.id, openId) as PersonFacetRow | undefined;
         if (!existing || existing.locked_by_owner) continue;
+        if (ambientMode && (existing.scope === "private" || !ambientAllowedFacetDimensions.has(existing.dimension as PersonFacetDimension))) continue;
         const newStatement = sanitizePersonText(op.newStatement, 160);
         if (!newStatement || containsPromptInjectionPattern(newStatement) || newStatement === existing.statement) continue;
         touchedScopes.add(existing.scope);
@@ -1263,12 +1291,13 @@ export function applyPersonEvolutionPatch(
             open_id, dimension, key_slug, statement, scope, confidence, evidence_count,
             source_message_ids_json, status, locked_by_owner, first_seen_at, last_confirmed_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'active', 0, ?, ?, ?)
-        `).run(openId, existing.dimension, existing.key_slug, newStatement, existing.scope, Math.max(0.65, existing.confidence), JSON.stringify(evidenceIds), now, now, now);
+        `).run(openId, existing.dimension, existing.key_slug, newStatement, existing.scope, ambientMode ? Math.min(0.65, Math.max(0.5, existing.confidence)) : Math.max(0.65, existing.confidence), JSON.stringify(evidenceIds), now, now, now);
         db.prepare("UPDATE person_facets SET superseded_by_id = ? WHERE id = ?").run(Number(inserted.lastInsertRowid), existing.id);
         changes.push({ target: `facet:${existing.id}->${inserted.lastInsertRowid}`, op: "revise", before: existing.statement, after: newStatement, reason: sanitizePersonText(op.reason, 120) });
       } else if (op.op === "archive") {
         const existing = db.prepare("SELECT * FROM person_facets WHERE id = ? AND open_id = ? AND status = 'active'").get(op.id, openId) as PersonFacetRow | undefined;
         if (!existing || existing.locked_by_owner) continue;
+        if (ambientMode && existing.scope === "private") continue;
         db.prepare("UPDATE person_facets SET status = 'archived', updated_at = ? WHERE id = ?").run(now, existing.id);
         changes.push({ target: `facet:${existing.id}`, op: "archive", before: existing.statement, reason: sanitizePersonText(op.reason, 120) });
       }
@@ -1277,9 +1306,11 @@ export function applyPersonEvolutionPatch(
     for (const op of patch.memoryOps ?? []) {
       if (op.op === "add") {
         if (!personMemoryCategories.includes(op.category)) continue;
+        if (ambientMode && !ambientAllowedMemoryCategories.has(op.category)) continue;
         const content = sanitizePersonText(op.content, 200);
         if (!content || containsPromptInjectionPattern(content)) continue;
-        const targetScope = enforceScopeBoundaryForMemory(sourceScope, op.promoteToShared);
+        const targetScope = enforceScopeBoundaryForMemory(sourceScope, ambientMode ? false : op.promoteToShared);
+        if (ambientMode && targetScope === "private") continue;
         touchedScopes.add(targetScope);
         // Deduplicate exact content inside same scope.
         const dup = db.prepare(`
@@ -1287,7 +1318,7 @@ export function applyPersonEvolutionPatch(
           WHERE open_id = ? AND scope = ? AND status = 'active' AND content = ?
         `).get(openId, targetScope, content) as { id: number } | undefined;
         if (dup) continue;
-        const importance = Math.min(5, Math.max(1, Math.round(Number(op.importance ?? 3))));
+        const importance = Math.min(ambientMode ? 4 : 5, Math.max(1, Math.round(Number(op.importance ?? 3))));
         const expiresAt = typeof op.ttlDays === "number" && Number.isFinite(op.ttlDays) && op.ttlDays > 0
           ? new Date(Date.now() + Math.min(365, op.ttlDays) * 86_400_000).toISOString()
           : null;
@@ -1301,6 +1332,7 @@ export function applyPersonEvolutionPatch(
       } else if (op.op === "resolve") {
         const existing = db.prepare("SELECT * FROM person_memories WHERE id = ? AND open_id = ? AND status = 'active'").get(op.id, openId) as PersonMemoryRow | undefined;
         if (!existing || existing.locked_by_owner) continue;
+        if (ambientMode && existing.scope === "private") continue;
         db.prepare("UPDATE person_memories SET status = 'resolved', updated_at = ? WHERE id = ?").run(now, existing.id);
         changes.push({ target: `memory:${existing.id}`, op: "resolve", before: existing.content, reason: sanitizePersonText(op.reason, 120) });
       }
@@ -1310,7 +1342,9 @@ export function applyPersonEvolutionPatch(
       enforceScopeCapacity(openId, scope, now);
     }
 
-    const nextLastEvolved = Math.max(current.lastEvolvedMessageId, meta.toMessageId ?? 0);
+    const nextLastEvolved = advanceEntityCursor
+      ? Math.max(current.lastEvolvedMessageId, meta.toMessageId ?? 0)
+      : current.lastEvolvedMessageId;
     const nextVersion = changes.length > 0 ? current.version + 1 : current.version;
     if (profileChanged || changes.length > 0 || nextLastEvolved !== current.lastEvolvedMessageId) {
       db.prepare(`
@@ -1334,11 +1368,13 @@ export function applyPersonEvolutionPatch(
         openId
       );
     }
-    recordEvolutionLog(openId, "async_extractor", changes, {
-      chatId: meta.chatId,
-      fromMessageId: meta.fromMessageId,
-      toMessageId: meta.toMessageId
-    });
+    if (changes.length > 0 || !ambientMode) {
+      recordEvolutionLog(openId, actor, changes, {
+        chatId: meta.chatId,
+        fromMessageId: meta.fromMessageId,
+        toMessageId: meta.toMessageId
+      });
+    }
   })();
 
   return { entity: ensurePersonEntity(openId), changes };

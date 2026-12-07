@@ -9,6 +9,7 @@ export * from "./promptSettings.js";
 export * from "./persona.js";
 export * from "./personEntity.js";
 export * from "./personEvolution.js";
+export * from "./personGroupDigest.js";
 export * from "./responder.js";
 export { codexForegroundMcpBearer } from "./codexForegroundMcp.js";
 export { boundedReadApprovalPlan, boundedReadNamespace, hasWholeTurnReadScope, supplementalReadScope, wholeTurnScope } from "./wholeTurnScope.js";

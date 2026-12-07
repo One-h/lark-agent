@@ -252,10 +252,14 @@ function normalizeExtractorOutput(raw: unknown): PersonEvolutionPatch {
   return { profilePatch, facetOps, memoryOps };
 }
 
-async function isolatedCodexPersonExtractor(
-  input: PersonEvolutionExtractorInput,
-  explicitModel: string | null = null
-): Promise<PersonEvolutionPatch> {
+async function isolatedCodexStructuredExtraction<T>(options: {
+  systemInstructions: string;
+  inputJson: string;
+  schema: Record<string, unknown>;
+  parse: (raw: unknown) => T;
+  explicitModel: string | null;
+  timeoutMs: number;
+}): Promise<T> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-person-evolve-"));
   const control = path.join(root, "control");
   const work = path.join(root, "work");
@@ -306,9 +310,9 @@ async function isolatedCodexPersonExtractor(
   let threadId = "";
   let answer = "";
   let lastTurnError = "";
-  let resolveDone!: (patch: PersonEvolutionPatch) => void;
+  let resolveDone!: (value: T) => void;
   let rejectDone!: (error: Error) => void;
-  const completed = new Promise<PersonEvolutionPatch>((resolve, reject) => {
+  const completed = new Promise<T>((resolve, reject) => {
     resolveDone = resolve;
     rejectDone = reject;
   });
@@ -317,7 +321,7 @@ async function isolatedCodexPersonExtractor(
   const timer = setTimeout(() => {
     rejectDone(new Error("人物认知异步提炼超时"));
     client.stop();
-  }, 90_000);
+  }, options.timeoutMs);
 
   client.onExit(() => rejectDone(new Error("人物认知提炼服务提前退出")));
   client.onRequest((request) => {
@@ -349,7 +353,7 @@ async function isolatedCodexPersonExtractor(
         return;
       }
       try {
-        resolveDone(normalizeExtractorOutput(JSON.parse(answer)));
+        resolveDone(options.parse(JSON.parse(answer)));
       } catch {
         rejectDone(new Error("人物认知提炼输出 JSON 无效"));
       }
@@ -357,22 +361,22 @@ async function isolatedCodexPersonExtractor(
   });
 
   try {
-    const model = explicitModel || configuredLarkCodexModel() || readUserCodexDefaultModel() || "gpt-6.1-sol";
+    const model = options.explicitModel || configuredLarkCodexModel() || readUserCodexDefaultModel() || "gpt-6.1-sol";
     const started = await client.request<{ thread: { id: string } }>("thread/start", {
       model,
       cwd: work,
       ephemeral: true,
       approvalPolicy: "never",
       permissions: "lark-person-evolve",
-      baseInstructions: evolutionSystemInstructions,
+      baseInstructions: options.systemInstructions,
       dynamicTools: [],
       config: { model_reasoning_effort: "low" }
     });
     threadId = started.thread.id;
     await client.request("turn/start", {
       threadId,
-      input: [{ type: "text", text: JSON.stringify(input) }],
-      outputSchema: evolutionOutputSchema
+      input: [{ type: "text", text: options.inputJson }],
+      outputSchema: options.schema
     });
     return await completed;
   } finally {
@@ -382,10 +386,21 @@ async function isolatedCodexPersonExtractor(
   }
 }
 
-async function defaultPersonEvolutionExtractor(input: PersonEvolutionExtractorInput): Promise<PersonEvolutionPatch> {
+export async function runPersonStructuredExtraction<T>(options: {
+  systemInstructions: string;
+  inputJson: string;
+  schema: Record<string, unknown>;
+  parse: (raw: unknown) => T;
+  timeoutMs?: number;
+}): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 90_000;
   const route = getPersonEvolutionExecutionRoute();
   if (route.engineId === "codex") {
-    return isolatedCodexPersonExtractor(input, route.model);
+    return isolatedCodexStructuredExtraction({
+      ...options,
+      explicitModel: route.model,
+      timeoutMs
+    });
   }
   const engine = resolveRegisteredExecutionEngine(route);
   if (!engine) {
@@ -396,17 +411,26 @@ async function defaultPersonEvolutionExtractor(input: PersonEvolutionExtractorIn
   }
   const controller = new AbortController();
   const prompt = [
-    evolutionSystemInstructions,
-    `输入 JSON：\n${JSON.stringify(input)}`
+    options.systemInstructions,
+    `输入 JSON：\n${options.inputJson}`
   ].join("\n\n");
   return await runStructuredOutputWithEngine(engine, {
     prompt,
-    schema: evolutionOutputSchema,
-    parse: (jsonText) => normalizeExtractorOutput(JSON.parse(jsonText)),
+    schema: options.schema,
+    parse: (jsonText) => options.parse(JSON.parse(jsonText)),
     signal: controller.signal,
     model: route.model,
     reasoningEffort: "low",
-    timeoutMs: 90_000
+    timeoutMs
+  });
+}
+
+async function defaultPersonEvolutionExtractor(input: PersonEvolutionExtractorInput): Promise<PersonEvolutionPatch> {
+  return runPersonStructuredExtraction({
+    systemInstructions: evolutionSystemInstructions,
+    inputJson: JSON.stringify(input),
+    schema: evolutionOutputSchema,
+    parse: normalizeExtractorOutput
   });
 }
 

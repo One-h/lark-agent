@@ -26,7 +26,7 @@ import { isManagedChatCapability, ManagedChatError } from "./managedChats.js";
 import { createManagedLarkChat, type ManagedChatCreator } from "@lark-agent/adapter-lark-cli";
 import { registerPersonaRoutes } from "./personaRoutes.js";
 import { registerPersonRoutes } from "./personRoutes.js";
-import { applyExplicitPersonPreference, personPreferenceToolName, tickPersonEvolution } from "@lark-agent/conversation-runtime";
+import { anchorGroupDigestWatermark, applyExplicitPersonPreference, personPreferenceToolName, tickPersonEvolution, tickPersonGroupDigest } from "@lark-agent/conversation-runtime";
 import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
 import { registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
 import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
@@ -1754,7 +1754,9 @@ if (process.argv[1]?.endsWith("index.ts")) {
   await runtime.app.listen({ host: "127.0.0.1", port });
   const recoveryLifetime = new AbortController();
   resumeQueuedLarkCodexReplies();
+  if (process.env.LARK_AGENT_MODE === "active") anchorGroupDigestWatermark();
   let lastPersonEvolutionTickMs = 0;
+  let lastGroupDigestTickMs = 0;
   setInterval(() => { runtime.expireApprovals(); runtime.recoverOrphanedRuns(); retryPendingLarkTextReplies(); retryPendingLarkMediaReplies(); retryPendingLarkExecutionReceipts();
     if (!recoveryLifetime.signal.aborted) {
       resumeQueuedLarkCodexReplies();
@@ -1763,6 +1765,10 @@ if (process.argv[1]?.endsWith("index.ts")) {
       if (process.env.LARK_AGENT_MODE === "active" && Date.now() - lastPersonEvolutionTickMs >= 60_000) {
         lastPersonEvolutionTickMs = Date.now();
         void tickPersonEvolution().catch((error) => console.warn(`Person evolution tick failed: ${error instanceof Error ? error.message : String(error)}`));
+      }
+      if (process.env.LARK_AGENT_MODE === "active" && Date.now() - lastGroupDigestTickMs >= 300_000) {
+        lastGroupDigestTickMs = Date.now();
+        void tickPersonGroupDigest().catch((error) => console.warn(`Person group digest tick failed: ${error instanceof Error ? error.message : String(error)}`));
       }
     }
     runtime.tickPlugins();

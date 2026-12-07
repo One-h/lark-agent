@@ -303,6 +303,14 @@ export class SqliteAgentStore {
       );
       CREATE INDEX IF NOT EXISTS idx_person_evolution_logs_open_id
         ON person_evolution_logs(open_id, id DESC);
+      CREATE TABLE IF NOT EXISTS person_group_digest_cursors (
+        chat_id TEXT PRIMARY KEY,
+        last_digested_message_id INTEGER NOT NULL DEFAULT 0,
+        last_digested_at TEXT,
+        digested_batches INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     this.db.exec(`

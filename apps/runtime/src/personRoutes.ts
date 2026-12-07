@@ -4,17 +4,24 @@ import {
   addPersonMemory,
   deletePersonFacet,
   deletePersonMemory,
+  digestGroupAmbientMessages,
   evolvePersonEntity,
+  getGroupDigestSettings,
   getPersonProfileDetail,
+  listGroupDigestStatuses,
   listPersonEntities,
   listPersonEvolutionLogs,
   patchPersonEntity,
   personFacetDimensions,
   personLockableFields,
   personMemoryCategories,
+  tickPersonGroupDigest,
+  updateGroupDigestSettings,
   updatePersonFacet,
   updatePersonMemory,
+  validPersonChatId,
   validPersonOpenId,
+  type GroupDigestMode,
   type PersonEntityPatch,
   type PersonFacetDimension,
   type PersonLockableField,
@@ -42,6 +49,76 @@ export function registerPersonRoutes(
         limit: Number.isFinite(limit) ? limit : undefined
       })
     };
+  });
+
+  app.get("/v1/persons/group-digest/settings", async (request, reply) => {
+    if (!authenticated(request)) return reply.code(401).send({ error: "unauthorized" });
+    return {
+      ...getGroupDigestSettings(),
+      groups: listGroupDigestStatuses()
+    };
+  });
+
+  app.put("/v1/persons/group-digest/settings", async (request, reply) => {
+    if (!authenticated(request)) return reply.code(401).send({ error: "unauthorized" });
+    try {
+      strictSettingsObject(
+        request.body,
+        ["enabled", "mode", "allowlist", "denylist", "batchThreshold", "idleHours"],
+        "person group digest settings"
+      );
+      const body = request.body as Record<string, unknown>;
+      const updated = updateGroupDigestSettings({
+        enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+        mode: typeof body.mode === "string" ? body.mode as GroupDigestMode : undefined,
+        allowlist: Array.isArray(body.allowlist) ? body.allowlist as string[] : undefined,
+        denylist: Array.isArray(body.denylist) ? body.denylist as string[] : undefined,
+        batchThreshold: typeof body.batchThreshold === "number" ? body.batchThreshold : undefined,
+        idleHours: typeof body.idleHours === "number" ? body.idleHours : undefined
+      });
+      return {
+        ...updated,
+        groups: listGroupDigestStatuses()
+      };
+    } catch (error) {
+      return reply.code(400).send({
+        code: "INVALID_GROUP_DIGEST_SETTINGS",
+        message: error instanceof Error ? error.message : String(error),
+        traceId: request.id
+      });
+    }
+  });
+
+  app.post("/v1/persons/group-digest/run", async (request, reply) => {
+    if (!authenticated(request)) return reply.code(401).send({ error: "unauthorized" });
+    const rawBody = request.body ?? {};
+    try {
+      strictSettingsObject(
+        rawBody,
+        ["chatId", "dryRun", "force", "sinceMessageId", "lookbackHours"],
+        "person group digest run"
+      );
+      const body = rawBody as Record<string, unknown>;
+      if (body.chatId !== undefined && body.chatId !== null) {
+        if (typeof body.chatId !== "string" || !validPersonChatId(body.chatId)) {
+          throw new Error("无效的飞书群 ID");
+        }
+        return await digestGroupAmbientMessages(body.chatId, {
+          dryRun: body.dryRun === true,
+          force: body.force !== false,
+          sinceMessageId: typeof body.sinceMessageId === "number" ? body.sinceMessageId : undefined,
+          lookbackHours: typeof body.lookbackHours === "number" ? body.lookbackHours : undefined
+        });
+      }
+      const tickResult = await tickPersonGroupDigest();
+      return tickResult ?? { status: "no_candidates" };
+    } catch (error) {
+      return reply.code(400).send({
+        code: "PERSON_GROUP_DIGEST_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+        traceId: request.id
+      });
+    }
   });
 
   app.get("/v1/persons/:openId", async (request, reply) => {
