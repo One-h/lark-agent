@@ -23,16 +23,16 @@ function fixture() {
   return { root, cwd, env, git, run, commit, close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
-test("publication audit checks deleted historical content and raw private commit identities", () => {
+test("publication audit checks deleted historical content while allowing contributor commit emails", () => {
   const f = fixture(); try {
-    f.commit();
+    f.commit("public content", { GIT_AUTHOR_EMAIL: "contributor@private-team.invalid", GIT_COMMITTER_EMAIL: "contributor@private-team.invalid" });
     assert.equal(f.run("check-publication.mjs").status, 0);
-    f.commit("private-team.invalid", { GIT_AUTHOR_EMAIL: "contributor@private-team.invalid" });
+    f.commit("private-team.invalid");
     f.commit("now public again");
     const result = f.run("check-publication.mjs"); assert.equal(result.status, 1);
     const value = JSON.parse(result.stdout);
     assert(value.findings.some((x: { rule: string }) => x.rule === "private-term"));
-    assert(value.findings.some((x: { rule: string }) => x.rule === "private-commit-identity"));
+    assert(!value.findings.some((x: { rule: string }) => x.rule === "private-commit-identity"));
     assert(!result.stdout.includes("private-team.invalid"));
   } finally { f.close(); }
 });

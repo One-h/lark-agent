@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const git = (...args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }).trim();
-const publicEmail = /@(?:users\.noreply\.github\.com|example\.(?:com|net|org))$/i;
 
 export function publicationPolicy(explicit, required = false) {
   const common = git("rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -47,11 +46,8 @@ export function auditPublication(ref, policy) {
     offset = start + size + 1;
     if (type === "commit") {
       commits.push(object);
-      for (const field of ["author", "committer"]) {
-        const email = data.match(new RegExp(`^${field} .* <([^<>]+)> [0-9]+ [+-][0-9]{4}$`, "m"))?.[1];
-        if (!email || !publicEmail.test(email)) report("private-commit-identity", object);
-      }
-      inspect(data, object);
+      const sep = data.indexOf("\n\n");
+      if (sep >= 0) inspect(data.slice(sep + 2), object);
     } else if (type === "blob") { blobs++; inspect(data, object); }
   }
   for (const commit of commits) {
