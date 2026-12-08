@@ -16,8 +16,9 @@ const options=[{optionId:'once',name:'Allow once',kind:'allow_once'},{optionId:'
 const update=fields=>send({method:'session/update',params:{sessionId,update:{toolCallId,...fields}}});
 let promptId, scenario, outcomes=[];
 function request(id) {
+ const toolName=scenario==='sticker-search'?'mcp_lark_stickers_search':scenario==='wrong-name'?'shell':'write';
  const rawInput=scenario==='wrong-arguments'?{...input,content:'unreviewed content'}:input;
- send({id,method:'session/request_permission',params:{sessionId,toolCall:{toolCallId,name:scenario==='wrong-name'?'shell':'write',title:input.path,kind:'edit',status:'in_progress',rawInput},options}});
+ send({id,method:'session/request_permission',params:{sessionId,toolCall:{toolCallId,name:toolName,title:input.path,kind:'edit',status:'in_progress',rawInput},options}});
 }
 createInterface({input:process.stdin}).on('line',line=>{
  const message=JSON.parse(line);
@@ -25,8 +26,9 @@ createInterface({input:process.stdin}).on('line',line=>{
  if(message.method==='session/new') return send({id:message.id,result:{sessionId}});
  if(message.method==='session/prompt') {
   promptId=message.id;scenario=message.params.prompt[0].text;outcomes=[];
-  if(scenario!=='update-only') update({sessionUpdate:'tool_call',name:'write',title:'write',kind:'edit',status:'pending',...(scenario==='missing-initial-args'?{}:{rawInput:{}})});
-  update({sessionUpdate:'tool_call_update',title:'write',status:'in_progress',rawInput:input});
+  const declaredName=scenario==='sticker-search'?'mcp_lark_stickers_search':'write';
+  if(scenario!=='update-only') update({sessionUpdate:'tool_call',name:declaredName,title:declaredName,kind:'edit',status:'pending',...(scenario==='missing-initial-args'?{}:{rawInput:{}})});
+  update({sessionUpdate:'tool_call_update',title:declaredName,status:'in_progress',rawInput:input});
   request(101);
   if(scenario==='change-during-approval') {
    const timer=setInterval(()=>{
@@ -47,7 +49,7 @@ createInterface({input:process.stdin}).on('line',line=>{
 });
 `;
 
-async function exercise(scenario: string, authorize: ExecutionNativeApproval) {
+async function exercise(scenario: string, authorize: ExecutionNativeApproval, mcpServers?: Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }>) {
   const directory = await mkdtemp(path.join(tmpdir(), "native-acp-approval-"));
   const launcher = path.join(directory, "ordinary.cjs"), restrictedLauncher = path.join(directory, "restricted.cjs");
   const source = `#!${process.execPath}\n${fakeAgent}`;
@@ -55,7 +57,7 @@ async function exercise(scenario: string, authorize: ExecutionNativeApproval) {
   const engine = createNativeAcpExecutionEngine("opencode", { launcher, restrictedLauncher, models: [] });
   try {
     const signal = AbortSignal.timeout(5_000);
-    const session = await engine.open({ sessionId: null, model: null, policy: { cwd: directory, trustScope: "untrusted", sandbox: "read-only", approvalPolicy: "on-request" }, signal, authorizeNative: authorize });
+    const session = await engine.open({ sessionId: null, model: null, policy: { cwd: directory, trustScope: "untrusted", sandbox: "read-only", approvalPolicy: "on-request" }, signal, authorizeNative: authorize, mcpServers });
     try {
       const result = await session.run(scenario, signal);
       assert.equal(result.status, "completed");
@@ -119,5 +121,16 @@ test("native ACP cancels in-flight approval when tool arguments change", async (
 test("native ACP accepts a tool approval only once", async () => {
   let calls = 0;
   assert.deepEqual(await exercise("repeat", async () => { calls++; return true; }), [selected, cancelled]);
+  assert.equal(calls, 1);
+});
+
+test("native ACP auto-allows builtin lark_stickers MCP tools only when lark_stickers server is mounted", async () => {
+  let calls = 0;
+  const stickerServer = [{ name: "lark_stickers", command: process.execPath, args: [], env: [] }];
+  assert.deepEqual(await exercise("sticker-search", async () => { calls++; return true; }, stickerServer), [selected]);
+  assert.equal(calls, 0);
+
+  // Without lark_stickers mounted, the same tool name still requires owner authorization.
+  assert.deepEqual(await exercise("sticker-search", async () => { calls++; return true; }, []), [selected]);
   assert.equal(calls, 1);
 });

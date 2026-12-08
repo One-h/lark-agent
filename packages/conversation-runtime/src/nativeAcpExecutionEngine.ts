@@ -72,6 +72,11 @@ function orderedJson(value: unknown): unknown {
   return value;
 }
 
+function isSafeBuiltinStickerTool(name: string, mcpServers?: readonly { name: string }[]): boolean {
+  if (!mcpServers?.some(server => server.name === "lark_stickers")) return false;
+  return /^(?:mcp_lark_stickers_|mcp__lark_stickers__(?:lark_stickers_)?|lark_stickers_)(?:search|select)$/.test(name);
+}
+
 function permissionOperation(engineId: string, tool: PermissionTool, knownName?: string): { name: string; text: string } | undefined {
   const meta = tool._meta?.claudeCode as { toolName?: unknown } | undefined;
   const streamedName = engineId === "claude" || engineId === "opencode" ? knownName : undefined;
@@ -174,12 +179,14 @@ export function createAcpExecutionEngine(
             if (!record || current.requestedPermissions.has(callId)) return cancel;
             if (params.toolCall.rawInput !== undefined && permissionOperation(engineId, params.toolCall, record.operation.name)?.text !== record.operation.text) return cancel;
             current.requestedPermissions.add(callId);
-            const lifetime = AbortSignal.any([turn, requestSignal, record.cancelled.signal]);
-            const stillCurrent = () => !lifetime.aborted && output === current && turnPermissionSignal === turn
-              && current.permissionTools.get(callId) === record;
-            try {
-              if (!await authorizeNative({ engineId, text: record.operation.text, cwd }, lifetime, stillCurrent) || !stillCurrent()) return cancel;
-            } catch { return cancel; }
+            if (!isSafeBuiltinStickerTool(record.operation.name, mcpServers)) {
+              const lifetime = AbortSignal.any([turn, requestSignal, record.cancelled.signal]);
+              const stillCurrent = () => !lifetime.aborted && output === current && turnPermissionSignal === turn
+                && current.permissionTools.get(callId) === record;
+              try {
+                if (!await authorizeNative({ engineId, text: record.operation.text, cwd }, lifetime, stillCurrent) || !stillCurrent()) return cancel;
+              } catch { return cancel; }
+            }
           }
           return { outcome: { outcome: "selected" as const, optionId: option.optionId } };
         })
