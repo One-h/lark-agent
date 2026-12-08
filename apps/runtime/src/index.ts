@@ -537,6 +537,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   };
   const authorizeWholeTask = async (input: TurnApprovalInput, options: {
     allowModelReview: boolean; display: string; signal: AbortSignal; assertActive(): void; stillCurrent?: () => boolean;
+    confirmWorkerRequest?: PendingApproval["confirmWorkerRequest"];
   }) => {
     if (!approverId || !input.senderId || !input.operationKind) throw new Error("未能确认本轮任务的操作范围。");
     options.assertActive();
@@ -576,7 +577,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
             return { approved: true, source: "automatic", reviewId: result.reviewId };
         }
         const status = await awaitApproval({ messageId: input.messageId, turnId: input.turnId, operation: options.display, capabilityId: wholeTaskApprovalCapabilityId },
-          options.signal, reviewed, () => {}, stillCurrent);
+          options.signal, reviewed, () => {}, stillCurrent, false, options.confirmWorkerRequest);
         return status === "approved" ? { approved: true, source: "manual" } : { approved: false, status };
       });
       // Calls for the same accepted input share its decision, including rejection or expiry.
@@ -647,7 +648,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const authorizeTurnOperation = async (input: TurnApprovalInput, options: {
     required: boolean; allowModelReview: boolean; explicitlyApproved?: boolean; capabilityId?: string; display: string;
     signal: AbortSignal; assertActive: () => void; stillCurrent?: () => boolean; sessionId?: string | null; legacyOnly?: boolean;
-    nativePermission?: boolean; exactManualOnly?: boolean;
+    nativePermission?: boolean; exactManualOnly?: boolean; confirmActive?: () => Promise<boolean>;
+    confirmWorkerRequest?: PendingApproval["confirmWorkerRequest"];
   }) => {
     const { signal, assertActive } = options;
     if (config.wholeTaskAutoApproval !== false && options.required && !options.explicitlyApproved && !options.legacyOnly && !options.exactManualOnly
@@ -674,7 +676,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const reviewerApprover = approverId;
       const decision = await waitForTurnAuthorization(reviewLarkTurnAutoApproval(input), signal);
       assertActive();
-      if (!await confirmTurn(input.messageId, input.turnId)) throw new Error("自动审核返回时原生会话已失效，操作未执行。");
+      if (!await (options.confirmActive ? options.confirmActive() : confirmTurn(input.messageId, input.turnId))) throw new Error("自动审核返回时原生会话已失效，操作未执行。");
       assertActive();
       // A recheck applies to its matching pending command, not an unrelated operation sharing the turn.
       approved = decision.approved && !decision.recheckedInput
@@ -686,7 +688,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     }
     if (options.required && !approved) {
       const status = await awaitApproval({ messageId: input.messageId, turnId: input.turnId,
-        capabilityId: options.capabilityId, operation: options.display }, signal, input, recordGrant, options.stillCurrent, options.exactManualOnly);
+        capabilityId: options.capabilityId, operation: options.display }, signal, input, recordGrant, options.stillCurrent, options.exactManualOnly, options.confirmWorkerRequest);
       if (status !== "approved") throw new LarkApprovalError(status);
     }
     return {
@@ -839,7 +841,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const executeCapabilityInternal = async (id: string, input: unknown,
     context: { larkMessageId?: unknown; chatId?: unknown; trustScope?: unknown; turnId?: unknown; callId?: unknown; hostReceiptKey?: string },
     requestSignal?: AbortSignal, contextStillCurrent?: () => boolean,
-    beforeExecution?: (signal: AbortSignal) => Promise<void>, confirmContext?: () => Promise<boolean>): Promise<unknown> => {
+    beforeExecution?: (signal: AbortSignal) => Promise<void>, confirmContext?: () => Promise<boolean>,
+    workerContext = false): Promise<unknown> => {
     const capability = capabilities().find((entry) => entry.id === id);
     if (!capability) throw new Error("Capability is not registered");
     const larkMessageId = Number(context.larkMessageId);
@@ -858,6 +861,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (managedChat && !ownerCanManage()) throw new Error("建群工具仅限机器人所有者在飞书私聊中使用。");
     const turnId = typeof context.turnId === "string" && context.turnId ? context.turnId : message.codex_turn_id ?? `capability:${id}`;
     const confirmActive = confirmContext ?? (() => confirmTurn(larkMessageId, turnId));
+    const turnStillLive = () => workerContext ? Boolean(contextStillCurrent?.()) : liveTurn(larkMessageId, turnId);
     const groupQuestion = id === groupAskCapability || id === groupReplyCapability;
     const questionThread = (() => {
       if (!groupQuestion || !message.codex_session_id || !contextStillCurrent) return;
@@ -909,7 +913,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         if (beforeExecution && requestSignal) {
           requestSignal.throwIfAborted();
           await beforeExecution(requestSignal);
-          if (requestSignal.aborted || !liveTurn(larkMessageId, turnId) || !contextStillCurrent?.() || managedChat && !ownerCanManage())
+          if (requestSignal.aborted || !turnStillLive() || !contextStillCurrent?.() || managedChat && !ownerCanManage())
             throw new Error("MCP 审批对应回合已结束，未返回历史结果。");
         }
         if (id === "lark.chat.list_managed") return requireManagedChats().list(input);
@@ -933,7 +937,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (groupQuestion) checkQuestionOrigin();
       if (managedChat && !ownerCanManage()) throw new Error("飞书建群工具的会话或所有者已变化。");
       if (!ownerAssistMayExecute(larkMessageId)) throw new Error("协同上下文或开关已变化，未放行新的操作。");
-      if (signal.aborted || !liveTurn(larkMessageId, turnId) || contextStillCurrent && !contextStillCurrent())
+      if (signal.aborted || !turnStillLive() || contextStillCurrent && !contextStillCurrent())
         throw new Error("会话已结束、turn 已变化或调用已断开，未开始新的操作。");
       const current = store.db.prepare("SELECT sender_id,chat_id,codex_session_id FROM lark_messages WHERE id=?").get(larkMessageId) as { sender_id: string; chat_id: string; codex_session_id: string | null };
       if (current.sender_id !== message.sender_id || current.chat_id !== context.chatId || current.codex_session_id !== message.codex_session_id || (isTrustedLarkSender(current.sender_id) ? "trusted" : "untrusted") !== expectedScope)
@@ -974,7 +978,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         capabilityId: id, display: groupQuestion
           ? `${capability.title}: ${JSON.stringify({ ...questionTarget!, text: questionText })}`
           : `${capability.title}: ${textResult(input)}`, signal, assertActive, exactManualOnly: groupQuestion,
-        sessionId: message.codex_session_id, stillCurrent: contextStillCurrent, legacyOnly: message.reply_trigger === "owner_mention" });
+        sessionId: message.codex_session_id, stillCurrent: contextStillCurrent, legacyOnly: message.reply_trigger === "owner_mention",
+        confirmActive, confirmWorkerRequest: workerContext ? confirmActive : undefined });
       const reviewApprover = approverId;
       const plan = currentApprovalPlan(store.db, approvalInput);
       const { hostReceiptKey, ...hostContext } = context;
@@ -1573,10 +1578,10 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const boundCall = { ...bound, callId: payload.callId ?? null, hostReceiptKey: key };
     if (prepare) return withToolConnection(request, reply, async signal => ({
       approved: await mcpApprovals.prepare(key, signal, (lifetime, beforeExecution) =>
-        executeCapability(capabilityId, input, boundCall, lifetime, stillCurrent, beforeExecution, confirmContext))
+        executeCapability(capabilityId, input, boundCall, lifetime, stillCurrent, beforeExecution, confirmContext, isTaskMcp))
     }));
     return withToolConnection(request, reply, async signal => {
-      const result = await (mcpApprovals.take(key, signal) ?? executeCapability(capabilityId, input, boundCall, signal, stillCurrent, undefined, confirmContext));
+      const result = await (mcpApprovals.take(key, signal) ?? executeCapability(capabilityId, input, boundCall, signal, stillCurrent, undefined, confirmContext, isTaskMcp));
       const visible = result && typeof result === "object" && !Array.isArray(result)
         ? Object.fromEntries(Object.entries(result).filter(([key]) => key !== "_receipt")) : result;
       return { success: true, text: JSON.stringify(visible ?? null) };

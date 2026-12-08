@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -17,9 +18,24 @@ test("background worker lark_tools scope and task orchestration concurrency sett
   let activeJobId = "";
   let activeJobState: "active" | "finished" = "active";
 
+  const hostCalls: Array<Record<string, unknown>> = [];
+  const hostServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      hostCalls.push(JSON.parse(body || "{}"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, service: "demo-api" }));
+    });
+  });
+  await new Promise<void>(resolve => hostServer.listen(0, "127.0.0.1", resolve));
+  const hostPort = (hostServer.address() as { port: number }).port;
+  t.after(async () => { await new Promise<void>(resolve => hostServer.close(() => resolve())); });
+
   const runtime = createRuntime({
     databasePath: path.join(dir, "lark-agent.sqlite"),
     workspaceRoot: dir,
+    hostBaseUrl: `http://127.0.0.1:${hostPort}`,
     runtimeToken,
     mode: "active",
     trustedSenderIds: ["ou_trusted"],
@@ -64,6 +80,12 @@ test("background worker lark_tools scope and task orchestration concurrency sett
     description: "Fixture host capability",
     inputSchema: { type: "object" },
     risk: "external-write"
+  }, {
+    id: "forge.deploy.inspect",
+    title: "Inspect production deployment",
+    description: "Fixture deploy inspect capability",
+    inputSchema: { type: "object" },
+    risk: "read"
   }]);
 
   // 1. Default concurrency settings & PATCH validation
@@ -113,16 +135,17 @@ test("background worker lark_tools scope and task orchestration concurrency sett
   // 3. Background worker cannot call lark_task_orchestration
   const now = new Date().toISOString();
   const inserted = runtime.store.db.prepare(`INSERT INTO lark_messages
-    (message_id, chat_id, chat_type, sender_id, sender_type, direction, message_type, content, reply_trigger, codex_status, raw_json, received_at, created_at)
-    VALUES ('om_in', 'oc_fixture', 'group', 'ou_trusted', 'user', 'inbound', 'text', 'do work', 'mention', 'answered', '{}', ?, ?)`).run(now, now);
+    (message_id, chat_id, chat_type, sender_id, sender_type, direction, message_type, content, reply_trigger, listener_verified, codex_status, raw_json, received_at, created_at)
+    VALUES ('om_in', 'oc_fixture', 'group', 'ou_trusted', 'user', 'inbound', 'text', 'do work', 'mention', 1, 'answered', '{}', ?, ?)`).run(now, now);
   const msgId = Number(inserted.lastInsertRowid);
   const taskId = "00000000-0000-4000-8000-0000000000aa";
   activeJobId = "00000000-0000-4000-8000-0000000000bb";
   const policy = runtime.store.db.prepare("SELECT 1").get();
   assert.ok(policy);
   // Seed an active submitted worker job (foreground message already in 'answered' state).
+  runtime.store.setSetting("trustedExecutionEnabled", "true");
   const spec = JSON.stringify({ action: "dispatch", goal: "do work", worker: { engine: "codex" }, constraints: [], deliverables: [], resources: [], allowReworkOnce: false });
-  const expectedPolicy = createHash("sha256").update(JSON.stringify([dir, "ou_trusted", true, true])).digest("hex");
+  const expectedPolicy = createHash("sha256").update(JSON.stringify([dir, "ou_trusted", true, configuredTrustedExecutionEnabled()])).digest("hex");
   runtime.store.db.prepare(`INSERT INTO lark_orchestration_tasks
     (id, message_id, chat_id, sender_id, trusted, policy, spec, status) VALUES (?,?,?,?,1,?,?,'running')`)
     .run(taskId, msgId, "oc_fixture", "ou_trusted", expectedPolicy, spec);
@@ -139,6 +162,18 @@ test("background worker lark_tools scope and task orchestration concurrency sett
     payload: { tool: "lark_task_orchestration", contextToken: workerToken, input: { action: "list" } }
   });
   assert.equal(blockedRecursion.statusCode, 403);
+
+  // Active background worker CAN invoke a registered host capability even after the foreground turn ended.
+  const inspectCall = await runtime.app.inject({
+    method: "POST",
+    url: "/v1/internal/mcp/tools/call",
+    headers: { authorization: `Bearer ${taskBearer}` },
+    payload: { tool: "forge__deploy__inspect", contextToken: workerToken, input: { service: "demo-api" } }
+  });
+  assert.equal(inspectCall.statusCode, 200, inspectCall.body);
+  assert.equal(inspectCall.json().success, true);
+  assert.equal(hostCalls.length, 1);
+  assert.equal(JSON.parse(inspectCall.json().text).service, "demo-api");
 
   // When job is no longer submitted, token is rejected with 409.
   activeJobState = "finished";
