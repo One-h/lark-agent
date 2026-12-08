@@ -36,6 +36,19 @@ function parsePositiveId(value: string): number | null {
 
 export function registerPersonRoutes(
   app: FastifyInstance,
+  authenticated: (request: FastifyRequest) => boolean,
+  enabled: () => boolean = () => true
+): void {
+  void app.register(async (scoped) => {
+    scoped.addHook("preHandler", async (_request, reply) => {
+      if (!enabled()) return reply.code(404).send({ error: "Person profiles are disabled" });
+    });
+    registerScopedPersonRoutes(scoped, authenticated);
+  });
+}
+
+function registerScopedPersonRoutes(
+  app: FastifyInstance,
   authenticated: (request: FastifyRequest) => boolean
 ): void {
   app.get("/v1/persons", async (request, reply) => {

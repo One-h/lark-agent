@@ -87,7 +87,8 @@ const validators = {
   turnAutoApprovalNotificationsEnabled: (value: unknown) => booleanValue(value, "turnAutoApprovalNotificationsEnabled"),
   turnAutoApprovalModel: (value: unknown) => modelValue(value, "turnAutoApprovalModel"),
   turnAutoApprovalDataSources: (value: unknown) => idSet(value, "turnAutoApprovalDataSources", 100, id => /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(id)).map(id => id.toLowerCase()).filter((id, index, ids) => ids.indexOf(id) === index),
-  ownerMessageFastPathEnabled: (value: unknown) => booleanValue(value, "ownerMessageFastPathEnabled")
+  ownerMessageFastPathEnabled: (value: unknown) => booleanValue(value, "ownerMessageFastPathEnabled"),
+  personEntityEnabled: (value: unknown) => booleanValue(value, "personEntityEnabled")
 };
 
 export type RuntimeSettingsPatch = Partial<{ [K in keyof typeof validators]: ReturnType<typeof validators[K]> }>;

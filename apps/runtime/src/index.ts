@@ -175,8 +175,6 @@ function messageFiles(store: SqliteAgentStore, messageId: number) {
 }
 
 export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
-  const personEntityEnabled = config.personEntityEnabled === true && Boolean(config.runtimeToken?.trim());
-  const runPersonJobs = personEntityEnabled && config.mode === "active";
   const taskHost = config.taskOrchestrationEnabled && config.mode === "active" && config.runtimeToken
     ? config.taskEngineHost ?? (config.retainedEngineHost ? new RetainedExecutionClient(config.retainedEngineHost) : undefined)
     : undefined;
@@ -215,9 +213,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const trustedSenderIds = new Set(initialTrustedSenderIds);
   if (!storedTrusted) store.setSetting("trustedSenderIds", JSON.stringify([...trustedSenderIds]));
   if (!storedApprover && approverId) store.setSetting("approverId", approverId);
+  const configuredPersonEntityEnabled = () => Boolean(config.runtimeToken?.trim())
+    && store.setting("personEntityEnabled", config.personEntityEnabled === true ? "true" : "false") === "true";
+  const runPersonJobs = () => configuredPersonEntityEnabled() && config.mode === "active";
   configureConversationRuntime({ database: store.db, groupPrivacyEnforced: store.setting("groupPrivacy.enabled", "false") === "true", mode: config.mode, larkStickerDirectory: path.join(dataDirectory, "stickers"), repoRoot: process.cwd(), workspaceRoot, taskOutputDir: path.join(dataDirectory, "tasks"), approverId, trustedSenderIds: [...trustedSenderIds], runtimeUrl, runtimeToken: attachmentRuntimeToken, mcpToken, textReplySender: config.textReplySender, reactionSender: config.reactionSender, progressSender: config.progressSender, progressUpdater: config.progressUpdater,
-    personEntityEnabled, workerOwnsReply: (messageId, turnId) => taskOrchestration?.ownsForegroundReply(messageId, turnId) ?? false });
-  if (runPersonJobs) anchorGroupDigestWatermark();
+    personEntityEnabled: configuredPersonEntityEnabled(), workerOwnsReply: (messageId, turnId) => taskOrchestration?.ownsForegroundReply(messageId, turnId) ?? false });
+  if (runPersonJobs()) anchorGroupDigestWatermark();
   const progress = pluginHost.mount("progress-cards", () => mountProgressCardsPlugin(store.db));
   const completion = pluginHost.mount("completion-reactions", mountCompletionReactionsPlugin);
   const stopProgressObserver = () => { progress?.stop(); };
@@ -1056,8 +1057,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     return { plugins: pluginHost.status() };
   });
   registerPersonaRoutes(app, authenticated, Boolean(config.runtimeToken));
-  if (personEntityEnabled) registerPersonRoutes(app, pluginApiAuthorized);
-  registerTopicExecutionRoutes(app, pluginApiAuthorized, personEntityEnabled);
+  registerPersonRoutes(app, pluginApiAuthorized, configuredPersonEntityEnabled);
+  registerTopicExecutionRoutes(app, pluginApiAuthorized, configuredPersonEntityEnabled);
   registerHostOutboundRoutes(app, store, authenticated, {
     sendDirect: config.proactiveMessageSender ?? sendLarkTextMessage,
     sendReply: config.textReplySender ?? sendLarkTextReply,
@@ -1411,7 +1412,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       return reply.code(400).send({ error: "invalid MCP tool request" });
     }
     const token = payload.contextToken;
-    if (!personEntityEnabled && payload.tool === personPreferenceToolName) {
+    if (!configuredPersonEntityEnabled() && payload.tool === personPreferenceToolName) {
       return reply.code(404).send({ error: "Person profiles are disabled" });
     }
     if ((retained || isTaskMcp) && prepare) return reply.code(403).send({ error: "MCP preflight requires the runtime's native confirmation channel" });
@@ -1659,7 +1660,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const allSettings = () => {
     const taskConcurrency = configuredTaskOrchestrationConcurrency();
     return { ...runtimeSettings(), ...autoApprovalSettings(), ...ownerMessageSettings(), ...ownerAssistSettings(),
-      ...executionSettings(), topicNativeModeEnabled: topicNativeModeEnabled(), personEntityEnabled,
+      ...executionSettings(), topicNativeModeEnabled: topicNativeModeEnabled(), personEntityEnabled: configuredPersonEntityEnabled(),
       taskOrchestrationEnabled: Boolean(taskOrchestration), taskOrchestrationGlobalEnabled: taskOrchestrationGlobalEnabled(),
       taskOrchestrationMaxGlobalConcurrency: taskConcurrency.global,
       taskOrchestrationMaxPerEngineConcurrency: taskConcurrency.perEngine };
@@ -1683,6 +1684,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       }
     }
     if ((payload.ownerMentionAssistEnabled !== undefined || payload.ownerMentionAssistOwnerId !== undefined || payload.ownerMentionAssistBotIds !== undefined) && (!config.runtimeToken || !authenticated(request))) return reply.code(401).send({ error: "Runtime token required for owner assistance settings" });
+    if (payload.personEntityEnabled !== undefined && (!config.runtimeToken || !authenticated(request))) return reply.code(401).send({ error: "Runtime token required for person profile settings" });
     const nextApproverId = payload.approverId ?? approverId ?? "";
     const nextTrustedSenderIds = payload.trustedSenderIds ?? [...trustedSenderIds];
     const nextWorkspaceRoot = payload.workspaceRoot ?? workspaceRoot;
@@ -1718,6 +1720,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     nextTrustedSenderIds.forEach(id => trustedSenderIds.add(id));
     conversationConfig.larkExecutionApproverId = nextApproverId;
     conversationConfig.trustedLarkCodexSenderIds = [...trustedSenderIds];
+    conversationConfig.personEntityEnabled = configuredPersonEntityEnabled();
+    if (payload.personEntityEnabled === true && runPersonJobs()) anchorGroupDigestWatermark();
     if (pluginHost.enabled("owner-assist")) refreshOwnerAssistPolicies();
     if (payload.trustedSenderIds !== undefined) config.trustedSenderIds.splice(0, config.trustedSenderIds.length, ...trustedSenderIds);
     if (payload.listenerEnabled !== undefined) {
@@ -1736,7 +1740,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const tickPlugins = () => {
     pluginHost.tick();
     forgeReceipts?.tick();
-    if (!runPersonJobs || runtimeClosing.signal.aborted) return;
+    if (!runPersonJobs() || runtimeClosing.signal.aborted) return;
     const now = Date.now();
     if (now - lastPersonEvolutionTickMs >= 60_000) {
       lastPersonEvolutionTickMs = now;

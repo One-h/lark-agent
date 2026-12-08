@@ -231,3 +231,49 @@ test("the default-off person switch closes both extraction paths, prompts, MCP a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("personEntityEnabled can be toggled dynamically via authenticated PATCH /v1/settings without restart", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lark-person-toggle-"));
+  const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", trustedSenderIds: [], runtimeToken: "person-secret" });
+  const headers = { authorization: "Bearer person-secret" };
+  const mcp = { authorization: `Bearer ${config.larkAgentMcpToken}` };
+  try {
+    patchPersonEntity("ou_toggle", { preferredAddress: "Dynamic Toggle User" }, "owner_manual");
+    assert.equal((await runtime.app.inject("/v1/settings")).json().personEntityEnabled, false);
+    assert.equal((await runtime.app.inject({ url: "/v1/persons", headers })).statusCode, 404);
+
+    // Unauthenticated toggle is rejected
+    assert.equal((await runtime.app.inject({ method: "PATCH", url: "/v1/settings", payload: { personEntityEnabled: true } })).statusCode, 401);
+    assert.equal((await runtime.app.inject("/v1/settings")).json().personEntityEnabled, false);
+
+    // Authenticated toggle ON unlocks routes, engine defaults, MCP tool, prompt injection, and watermark
+    const enableRes = await runtime.app.inject({ method: "PATCH", url: "/v1/settings", headers, payload: { personEntityEnabled: true } });
+    assert.equal(enableRes.statusCode, 200);
+    assert.equal(enableRes.json().personEntityEnabled, true);
+
+    const listRes = await runtime.app.inject({ url: "/v1/persons", headers });
+    assert.equal(listRes.statusCode, 200);
+    assert.equal(listRes.json().items.some((item: { openId: string }) => item.openId === "ou_toggle"), true);
+    assert.ok((await runtime.app.inject({ url: "/v1/engines", headers })).json().defaults.personEvolution);
+    const enabledTools = (await runtime.app.inject({ url: "/v1/internal/mcp/tools", headers: mcp })).json().tools as { name: string }[];
+    assert(enabledTools.some(tool => tool.name === "lark_person_preference_update"));
+    const message = { id: 1, chat_id: "oc_dm", chat_type: "p2p", sender_id: "ou_toggle", content: "Hello",
+      reply_to_message_id: null, reply_to_message_type: null, reply_to_content: null };
+    assert.match(buildLarkCodexPrompt(message), /Dynamic Toggle User/);
+    assert.notEqual(runtime.store.setting("person.groupDigest.watermarkMessageId", "unset"), "unset");
+
+    // Authenticated toggle OFF re-locks routes, engine defaults, and MCP tool while preserving data
+    const disableRes = await runtime.app.inject({ method: "PATCH", url: "/v1/settings", headers, payload: { personEntityEnabled: false } });
+    assert.equal(disableRes.statusCode, 200);
+    assert.equal(disableRes.json().personEntityEnabled, false);
+    assert.equal((await runtime.app.inject({ url: "/v1/persons", headers })).statusCode, 404);
+    assert.equal((await runtime.app.inject({ url: "/v1/engines", headers })).json().defaults.personEvolution, undefined);
+    const disabledTools = (await runtime.app.inject({ url: "/v1/internal/mcp/tools", headers: mcp })).json().tools as { name: string }[];
+    assert(!disabledTools.some(tool => tool.name === "lark_person_preference_update"));
+    assert.equal(runtime.store.db.prepare("SELECT preferred_address FROM person_entities WHERE open_id='ou_toggle'").pluck().get(), "Dynamic Toggle User");
+  } finally {
+    await runtime.app.close();
+    if (runtime.store.db.open) runtime.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

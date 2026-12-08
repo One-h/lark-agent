@@ -40,14 +40,14 @@ reserved and cannot be replaced by a host to change their approval risk.
 The default database is `./lark-agent.sqlite`; an explicitly configured database
 path takes precedence. Keep using the same path across upgrades.
 
-Person profiles and group ambient digestion are off by default. The only
-master switch is the Lark Agent startup setting `LARK_AGENT_PERSON_ENTITY_ENABLED=1`,
-which also requires a configured runtime token. When off, the runtime does
-not expose the profile or digest APIs, inject profile context, write profile
-preferences, initialize the digest watermark, or run either extractor.
-Existing profile data and settings are retained. Forge cannot turn on this
-master switch through its API. Do not enable it without reviewing the
-conversation-data scope and access policy.
+Person profiles and group ambient digestion are off by default. They can be
+enabled either via the startup setting `LARK_AGENT_PERSON_ENTITY_ENABLED=1` or
+dynamically through authenticated `PATCH /v1/settings` (`personEntityEnabled`,
+exposed in Forge), both of which require a configured runtime token. When off,
+the runtime does not expose the profile or digest APIs, inject profile context,
+write profile preferences, initialize the digest watermark, or run either
+extractor. Existing profile data and settings are retained. Do not enable it
+without reviewing the conversation-data scope and access policy.
 
 The Feishu Codex model is persisted as `codexModel` in runtime settings. It is
 passed only to `thread/start`; `thread/resume`, `turn/start`, and `turn/steer`
