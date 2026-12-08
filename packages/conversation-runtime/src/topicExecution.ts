@@ -107,6 +107,18 @@ export function updateGlobalDefaultExecutionRoute(route: ExecutionEngineRoute): 
   }
   const latest = (db.prepare("SELECT MAX(id) AS id FROM lark_messages WHERE direction='inbound'").get() as { id: number | null }).id ?? 0;
   db.transaction(() => {
+    const activeChats = db.prepare(`SELECT DISTINCT chat_id FROM lark_messages
+      WHERE chat_type IN ('group','p2p') AND codex_status IN ('queued','running')
+        AND group_model_snapshot IS NULL AND chat_id IS NOT NULL`).all() as Array<{ chat_id: string }>;
+    const pin = db.prepare(`UPDATE lark_messages SET group_model_snapshot=? WHERE chat_id=?
+      AND chat_type IN ('group','p2p') AND codex_status IN ('queued','running') AND group_model_snapshot IS NULL`);
+    for (const { chat_id } of activeChats) {
+      const snapshot: GroupSnapshot = {
+        route: externalConversationRoute(chat_id),
+        codexModel: conversationCodexModelSettings(chat_id).effectiveModel
+      };
+      pin.run(JSON.stringify(snapshot), chat_id);
+    }
     setAppSettingValue(defaultEngineKey, route.engineId);
     setAppSettingValue(defaultModelKey, route.model ?? "");
     setAppSettingValue(defaultAfterKey, String(latest));
@@ -261,7 +273,7 @@ function changeConversationRoute(chatId: string, route: ExecutionEngineRoute | n
     && db.prepare("SELECT 1 FROM lark_messages WHERE chat_id=? AND codex_status IN ('queued','running') LIMIT 1").get(chatId)) return "busy";
   db.transaction(() => {
     if (pinActive) {
-      const snapshot: GroupSnapshot = { route: previous, codexModel: conversationCodexModelSettings(chatId).effectiveModel };
+      const snapshot: GroupSnapshot = { route: externalConversationRoute(chatId), codexModel: conversationCodexModelSettings(chatId).effectiveModel };
       db.prepare(`UPDATE lark_messages SET group_model_snapshot=? WHERE chat_id=? AND chat_type IN ('group','p2p')
         AND codex_status IN ('queued','running') AND group_model_snapshot IS NULL`).run(JSON.stringify(snapshot), chatId);
     }
@@ -295,7 +307,8 @@ export function updateTopicExecutionSettings(chatId: string, threadId: string, r
 
 export function hasExternalExecutionRoute(chatId: string | null, threadId: string | null): boolean {
   const topic = topicExecutionRoute(chatId, threadId);
-  return Boolean(topic && topic.engineId !== "codex" || conversationExecutionRoute(chatId));
+  if (topic) return topic.engineId !== "codex";
+  return Boolean(externalConversationRoute(chatId));
 }
 
 export function externalExecutionForMessage(message: LarkMessageRow): ExternalExecutionRoute | null {
@@ -306,7 +319,7 @@ export function externalExecutionForMessage(message: LarkMessageRow): ExternalEx
     if (topic) return topic.engineId === "codex" ? null : topic;
   } else if (message.chat_type !== "p2p" || message.reply_trigger !== "p2p") return null;
   const pinned = pinnedGroupSettings(message);
-  const route = pinned ? pinned.route : conversationExecutionRoute(message.chat_id);
+  const route = pinned ? pinned.route : externalConversationRoute(message.chat_id);
   return route ? { ...route, conversation: true } : null;
 }
 

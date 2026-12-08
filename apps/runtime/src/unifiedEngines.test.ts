@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { createRuntime } from "./index.js";
 import { parseStructuredToml } from "../../cli/src/index.js";
-import type { ExecutionEngine } from "@lark-agent/conversation-runtime";
+import { externalExecutionForMessage, hasExternalExecutionRoute, type ExecutionEngine, type LarkMessageRow } from "@lark-agent/conversation-runtime";
 
 function mockEngine(id: string, options: { structuredOutput?: boolean; probeOk?: boolean } = {}): ExecutionEngine {
   return {
@@ -134,7 +134,25 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     assert.equal(claudeEvo.statusCode, 200);
     assert.deepEqual((claudeEvo.json() as { defaults: { personEvolution: unknown } }).defaults.personEvolution, { engineId: "claude", model: "claude-pro" });
 
-    // A chat with no override inherits the new global default agy
+    // Unauthenticated POST /v1/messages is rejected for a chat inheriting an external global default
+    const unauthIngest = await runtime.app.inject({
+      method: "POST",
+      url: "/v1/messages",
+      payload: {
+        event_id: "ev_unauth",
+        message_id: "om_unauth",
+        chat_id: "oc_global_test",
+        chat_type: "group",
+        sender_id: "ou_owner",
+        sender_type: "user",
+        message_type: "text",
+        content: "unauth"
+      }
+    });
+    assert.equal(unauthIngest.statusCode, 401);
+    assert.equal(hasExternalExecutionRoute("oc_global_test", null), true);
+
+    // A chat with no override inherits the new global default agy for both inspection and dispatch
     const ingested = await runtime.app.inject({
       method: "POST",
       url: "/v1/messages",
@@ -147,6 +165,7 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
         sender_id: "ou_owner",
         sender_type: "user",
         message_type: "text",
+        mentions: [{ id: { open_id: "ou_bot" } }],
         content: "hi"
       }
     });
@@ -156,7 +175,51 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     assert.deepEqual(chatExec.json().effective, { engineId: "agy", model: "agy-pro" });
     assert.equal(chatExec.json().override, null);
 
-    // Pinning that chat explicitly to Codex preserves codex override
+    const row1 = runtime.store.db.prepare("SELECT * FROM lark_messages WHERE message_id=?").get("om_1") as LarkMessageRow;
+    const dispatchedRoute = externalExecutionForMessage({ ...row1, reply_trigger: "mention" });
+    assert.equal(dispatchedRoute?.engineId, "agy");
+    assert.equal(dispatchedRoute?.model, "agy-pro");
+    assert.equal(dispatchedRoute?.conversation, true);
+    assert.equal(row1.id > (dispatchedRoute?.afterMessageId ?? Infinity), true);
+
+    // Queued message preserves its pre-switch inherited route when the global default changes
+    runtime.store.db.prepare("UPDATE lark_messages SET codex_status='queued', reply_trigger='mention' WHERE id=?").run(row1.id);
+    const switchedToClaude = await runtime.app.inject({
+      method: "PUT",
+      url: "/v1/engines/defaults",
+      headers,
+      payload: { conversation: { engineId: "claude", model: "claude-pro" } }
+    });
+    assert.equal(switchedToClaude.statusCode, 200);
+    const row1AfterSwitch = runtime.store.db.prepare("SELECT * FROM lark_messages WHERE id=?").get(row1.id) as LarkMessageRow;
+    assert.equal(externalExecutionForMessage(row1AfterSwitch)?.engineId, "agy");
+    assert.equal(externalExecutionForMessage(row1AfterSwitch)?.model, "agy-pro");
+
+    // Newly admitted message after the switch picks up the new global default claude
+    const ingested2 = await runtime.app.inject({
+      method: "POST",
+      url: "/v1/messages",
+      headers,
+      payload: {
+        event_id: "ev2",
+        message_id: "om_2",
+        chat_id: "oc_global_test",
+        chat_type: "group",
+        sender_id: "ou_owner",
+        sender_type: "user",
+        message_type: "text",
+        content: "hi2"
+      }
+    });
+    assert.equal(ingested2.statusCode, 200);
+    const row2 = runtime.store.db.prepare("SELECT * FROM lark_messages WHERE message_id=?").get("om_2") as LarkMessageRow;
+    const dispatchedRoute2 = externalExecutionForMessage({ ...row2, reply_trigger: "mention" });
+    assert.equal(dispatchedRoute2?.engineId, "claude");
+    assert.equal(dispatchedRoute2?.model, "claude-pro");
+    assert.equal(row2.id > (dispatchedRoute2?.afterMessageId ?? Infinity), true);
+
+    // Pinning that chat explicitly to Codex preserves codex override for both inspection and dispatch
+    runtime.store.db.prepare("UPDATE lark_messages SET codex_status='completed' WHERE id=?").run(row1.id);
     const pinned = await runtime.app.inject({
       method: "PUT",
       url: "/v1/chats/oc_global_test/execution",
@@ -165,6 +228,8 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     });
     assert.equal(pinned.statusCode, 200);
     assert.equal(pinned.json().effective.engineId, "codex");
+    assert.equal(hasExternalExecutionRoute("oc_global_test", null), false);
+    assert.equal(externalExecutionForMessage({ ...row2, reply_trigger: "mention" }), null);
   } finally {
     runtime.stop();
     await runtime.app.close();
