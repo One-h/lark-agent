@@ -31,7 +31,7 @@ import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueue
 import { registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
 import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
 import { topicEnrollmentCommand, topicEnrollmentToolName, runTopicEnrollmentCommand, type TopicEnrollmentSource } from "@lark-agent/conversation-runtime";
-import { anchorDefaultExecutionRoute, configuredClaudeNativeEngines, configuredNativeAcpEngines, configureTopicExecutionEngines, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
+import { anchorDefaultExecutionRoute, configuredClaudeNativeEngines, configuredNativeAcpEngines, configureTopicExecutionEngines, getTaskWorkerExecutionRoute, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
 import { registerApprovalHistoryRoutes } from "./approvalHistory.js";
 import { mountStickerLibraryPlugin } from "./plugins/stickerLibraryPlugin.js";
 import { createLarkAuthProbe, createLarkCliProbe } from "./health.js";
@@ -319,6 +319,10 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const taskOrchestration = taskHost && pluginHost.mount("task-orchestration", () => new TaskOrchestration({
     db: store.db, host: taskHost, workspace: () => workspaceRoot, allows: taskAllowed,
     artifacts: new TaskArtifacts(path.join(dataDirectory, "orchestration-artifacts")), admissionNotice: true,
+    defaultWorker: () => {
+      const route = getTaskWorkerExecutionRoute();
+      return { engine: route.engineId, model: route.model };
+    },
     handoffProgress: queueLarkWorkerHandoffProgress,
     concurrency: configuredTaskOrchestrationConcurrency,
     authorizeOperation: async (origin, jobId, request, signal, current, confirmWorkerRequest) => {
@@ -1391,7 +1395,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     }
     return { tools: [...listLarkMcpTools(Boolean(config.runtimeToken)), ...(taskOrchestration ? [{
       name: "lark_task_orchestration", description: larkTaskDispatchGuidance + " " +
-        "Dispatch records the goal, constraints, deliverables, resources and Worker; the existing skill controls worktree use. " +
+        "Dispatch records the goal, constraints, deliverables, resources and optional Worker (omit worker to use the configured default engine and model; set worker only when the user explicitly requests a specific engine/model); the existing skill controls worktree use. " +
         "Read list for the current revision before an update. Follow up with the original Worker; reserve rework for an explicit agent decision " +
         "within an unused preauthorized allowance. Only use accept or amend_review for the requester's explicit instruction. " +
         "When the Worker alone will answer the user's request and there is no separate review, set delivery to worker_only. " +

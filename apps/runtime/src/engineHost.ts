@@ -61,8 +61,9 @@ const codex = tasksEnabled ? new CodexAppServerClient(() => workspace, {
   ...(taskCodexMcpConfig.length ? { config: () => taskCodexMcpConfig } : {})
 }) : undefined;
 const restrictedCodex = tasksEnabled ? createTaskRestrictedCodexPool(taskCodexEnvironment, taskCodexMcpConfig) : undefined;
+const taskCodexModels = (process.env.LARK_AGENT_TASK_CODEX_MODELS ?? "").split(",").map(id => id.trim()).filter(Boolean);
 if (codex) engines.push(createTaskCodexEngine(codex,
-  (process.env.LARK_AGENT_TASK_CODEX_MODELS ?? "").split(",").map(id => id.trim()).filter(Boolean), restrictedCodex, Boolean(taskMcpServer)));
+  taskCodexModels, restrictedCodex, Boolean(taskMcpServer), taskCodexModels.length === 0));
 if (!engines.length) throw new Error("No engine host launchers are configured");
 
 let taskWorkspaces: unknown = [];

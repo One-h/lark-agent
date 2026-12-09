@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 
 export const larkTaskDispatchGuidance =
   "简单问答或只需当前会话简短处理的请求直接答；凡是超出直接问答、需要多步执行并产出独立交付物或结论的任务（如调研、数据核对出表、代码排查与修改、独立查证、并行分工或换引擎更合适），优先在原任务范围内下派，单 Worker 直接交付时设 delivery=\"worker_only\"。" +
-  "用户指定执行引擎或要求不下派时，按用户要求处理；未指定引擎时选已知可用且适合的引擎。" +
+  "用户指定执行引擎、模型或要求不下派时，按用户要求处理；未指定引擎和模型时省略 worker，以自动使用系统配置的默认委托引擎与模型。" +
   "已有任务的补充交给原 Worker。下派不意味着额外加验收或扩大授权。";
 
 // Neither the MCP server nor the native agent receives the host control key.

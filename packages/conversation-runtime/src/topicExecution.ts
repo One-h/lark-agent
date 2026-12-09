@@ -40,6 +40,8 @@ const approvalReviewerEngineKey = "execution.approvalReviewerEngine";
 const approvalReviewerModelKey = "execution.approvalReviewerModel";
 const personEvolutionEngineKey = "execution.personEvolutionEngine";
 const personEvolutionModelKey = "execution.personEvolutionModel";
+const taskWorkerEngineKey = "execution.taskWorkerEngine";
+const taskWorkerModelKey = "execution.taskWorkerModel";
 export const topicEngineSessionKey = (route: ExternalExecutionRoute, policy: LarkExecutionPolicy, threadId: string | null) =>
   `topicExecutionSession:${JSON.stringify([route.bindingId, policy.trustScope, policy.cwd, ...(route.conversation ? [threadId] : [])])}`;
 
@@ -98,6 +100,18 @@ export function getPersonEvolutionExecutionRoute(): ExecutionEngineRoute {
     if (engine && adapterCapabilities(engine).structuredOutput) return inherited;
   }
   return { engineId: "codex", model: configuredLarkCodexModel() };
+}
+
+export function getTaskWorkerExecutionRoute(): ExecutionEngineRoute {
+  if (db?.open) {
+    const storedEngine = appSettingValue(taskWorkerEngineKey)?.trim() ?? "";
+    const storedModel = appSettingValue(taskWorkerModelKey)?.trim() || null;
+    if (storedEngine) return { engineId: storedEngine, model: storedModel };
+  }
+  const envEngine = process.env.LARK_AGENT_TASK_WORKER_ENGINE?.trim();
+  const envModel = process.env.LARK_AGENT_TASK_WORKER_MODEL?.trim() || null;
+  if (envEngine) return { engineId: envEngine, model: envModel };
+  return { engineId: "codex", model: null };
 }
 
 export function updateGlobalDefaultExecutionRoute(route: ExecutionEngineRoute): "ok" | "unavailable" | "invalid" {
@@ -161,6 +175,18 @@ export function updatePersonEvolutionExecutionRoute(route: ExecutionEngineRoute)
   db.transaction(() => {
     setAppSettingValue(personEvolutionEngineKey, route.engineId);
     setAppSettingValue(personEvolutionModelKey, route.model ?? "");
+  })();
+  return "ok";
+}
+
+export function updateTaskWorkerExecutionRoute(route: ExecutionEngineRoute): "ok" | "unavailable" | "invalid" {
+  if (route.engineId !== "codex" && !registry.resolve(route)) return "unavailable";
+  if (route.model !== null && (route.engineId === "codex" ? !validLarkCodexModel(route.model) : !validExternalExecutionModel(route.model))) {
+    return "invalid";
+  }
+  db.transaction(() => {
+    setAppSettingValue(taskWorkerEngineKey, route.engineId);
+    setAppSettingValue(taskWorkerModelKey, route.model ?? "");
   })();
   return "ok";
 }

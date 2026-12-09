@@ -61,10 +61,15 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     const initial = await runtime.app.inject({ url: "/v1/engines", headers });
     assert.equal(initial.statusCode, 200);
     const body = initial.json() as {
-      defaults: { conversation: { engineId: string; model: string | null }; approvalReviewer: { engineId: string; model: string | null } };
+      defaults: {
+        conversation: { engineId: string; model: string | null };
+        taskWorker: { engineId: string; model: string | null };
+        approvalReviewer: { engineId: string; model: string | null };
+      };
       engines: Array<{ id: string; driverKind: string; available: boolean; capabilities: Record<string, boolean> }>;
     };
     assert.equal(body.defaults.conversation.engineId, "codex");
+    assert.deepEqual(body.defaults.taskWorker, { engineId: "codex", model: null });
     assert.deepEqual(body.engines.map(e => e.id), ["codex", "agy", "claude"]);
     assert.equal(body.engines[0].driverKind, "codex-app-server");
     assert.equal(body.engines[1].driverKind, "acp");
@@ -96,6 +101,33 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
       payload: { conversation: { engineId: "unknown-cli", model: null } }
     });
     assert.equal(missing.statusCode, 409);
+
+    // Task worker accepts any registered engine (including engines without structuredOutput) and Codex explicit models
+    const agyWorker = await runtime.app.inject({
+      method: "PUT",
+      url: "/v1/engines/defaults",
+      headers,
+      payload: { taskWorker: { engineId: "agy", model: "agy-pro" } }
+    });
+    assert.equal(agyWorker.statusCode, 200);
+    assert.deepEqual((agyWorker.json() as typeof body).defaults.taskWorker, { engineId: "agy", model: "agy-pro" });
+
+    const codexWorker = await runtime.app.inject({
+      method: "PUT",
+      url: "/v1/engines/defaults",
+      headers,
+      payload: { taskWorker: { engineId: "codex", model: "gpt-6.1-terra" } }
+    });
+    assert.equal(codexWorker.statusCode, 200);
+    assert.deepEqual((codexWorker.json() as typeof body).defaults.taskWorker, { engineId: "codex", model: "gpt-6.1-terra" });
+
+    const missingWorker = await runtime.app.inject({
+      method: "PUT",
+      url: "/v1/engines/defaults",
+      headers,
+      payload: { taskWorker: { engineId: "unknown-cli", model: null } }
+    });
+    assert.equal(missingWorker.statusCode, 409);
 
     // Approval reviewer rejects engine without structuredOutput
     const unsupportedReviewer = await runtime.app.inject({
@@ -245,6 +277,8 @@ port = 4780
 [defaults]
 conversation_engine = "agy"
 conversation_model = "gemini-4-hydrogen-high"
+task_worker_engine = "claude"
+task_worker_model = "claude-sonnet-4-5"
 approval_reviewer_engine = "claude"
 
 [engines.agy]
@@ -262,6 +296,8 @@ models = ["claude-sonnet-4-5"]
   assert.equal(parsed.root.mode, "active");
   assert.equal(parsed.defaults.conversation_engine, "agy");
   assert.equal(parsed.defaults.conversation_model, "gemini-4-hydrogen-high");
+  assert.equal(parsed.defaults.task_worker_engine, "claude");
+  assert.equal(parsed.defaults.task_worker_model, "claude-sonnet-4-5");
   assert.equal(parsed.defaults.approval_reviewer_engine, "claude");
   assert.equal(parsed.engines.agy.driver, '"acp"');
   assert.equal(parsed.engines.claude.driver, '"claude-native"');

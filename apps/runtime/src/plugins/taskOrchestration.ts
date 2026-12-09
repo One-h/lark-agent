@@ -13,7 +13,7 @@ const reviewer = z.union([route.extend({ criteria: z.string().trim().min(1).max(
 const resourceList = z.array(z.string().trim().min(1).max(500)).max(12).default([]);
 const versioned = { taskId: z.uuid(), expectedRevision: z.number().int().positive() };
 export const taskCommand = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("dispatch"), goal: z.string().trim().min(1).max(6000), worker: route,
+  z.strictObject({ action: z.literal("dispatch"), goal: z.string().trim().min(1).max(6000), worker: route.optional(),
     delivery: z.literal("worker_only").optional(),
     reviewer: reviewer.optional(), constraints: resourceList, deliverables: resourceList, resources: resourceList,
     workspace: z.string().trim().min(1).max(1024).optional(), allowReworkOnce: z.boolean().default(false) }),
@@ -29,7 +29,8 @@ export const taskCommand = z.discriminatedUnion("action", [
 export const taskInputSchema = z.toJSONSchema(taskCommand);
 export type TaskCommand = z.infer<typeof taskCommand>;
 type Dispatch = Extract<TaskCommand, { action: "dispatch" }>;
-type Contract = Dispatch & { additions?: string[]; handoffTurnId?: string };
+type ResolvedDispatch = Omit<Dispatch, "worker"> & { worker: Route };
+type Contract = ResolvedDispatch & { additions?: string[]; handoffTurnId?: string };
 export type TaskOrigin = { messageId: number; chatId: string; threadId?: string | null; senderId: string; trusted: boolean; policy: string; turnId?: string };
 type Route = { engine: string; model?: string };
 type Job = {
@@ -66,6 +67,7 @@ type Options = {
   host: TaskEngineHost;
   workspace: () => string;
   artifacts?: TaskArtifacts;
+  defaultWorker?: () => { engine: string; model?: string | null };
   concurrency?: { global: number; perEngine: number } | (() => { global: number; perEngine: number });
   admissionNotice?: boolean;
   handoffProgress?: (messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState) => void;
@@ -245,7 +247,7 @@ export class TaskOrchestration {
     const engines = workspace && workspace !== host.workspace ? host.taskWorkspaces?.find(entry => entry.cwd === workspace)?.engines : host.engines;
     return host.workspace === this.options.workspace()
       && (engines ?? []).some(engine => engine.id === route.engine
-      && (trusted ? engine.trusted : engine.restricted) && (engine.id !== "codex" || !route.model || engine.models.includes(route.model)));
+      && (trusted ? engine.trusted : engine.restricted) && (engine.id !== "codex" || !route.model || engine.models.length === 0 || engine.models.includes(route.model)));
   }
 
   private spec(task: Task): Contract { return JSON.parse(task.spec) as Contract; }
@@ -300,7 +302,20 @@ export class TaskOrchestration {
     beforeCommit: () => Promise<boolean> = async () => true) {
     this.lifetime.signal.throwIfAborted();
     if (!this.options.allows(origin, "execute")) throw new Error("Task orchestration is unavailable for this conversation");
-    const request = taskCommand.parse(raw);
+    const parsedRequest = taskCommand.parse(raw);
+    const request: Exclude<TaskCommand, Dispatch> | ResolvedDispatch = parsedRequest.action === "dispatch"
+      ? (() => {
+        const configured = this.options.defaultWorker?.();
+        const fallbackEngine = (configured && engine.safeParse(configured.engine).success ? configured.engine : "codex") as z.infer<typeof engine>;
+        const fallbackModel = configured?.model?.trim() || undefined;
+        const worker = parsedRequest.worker
+          ? (parsedRequest.worker.model || parsedRequest.worker.engine !== fallbackEngine || !fallbackModel
+            ? parsedRequest.worker
+            : { ...parsedRequest.worker, model: fallbackModel })
+          : { engine: fallbackEngine, ...(fallbackModel ? { model: fallbackModel } : {}) };
+        return { ...parsedRequest, worker };
+      })()
+      : parsedRequest;
     if (request.action === "dispatch" && request.delivery === "worker_only" && (!origin.turnId || request.reviewer))
       throw new Error("Worker-only delivery needs a bound foreground turn and no separate review");
     if (request.action === "list") {

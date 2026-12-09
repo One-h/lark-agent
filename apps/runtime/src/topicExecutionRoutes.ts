@@ -7,6 +7,7 @@ import {
   getConversationExecutionSettings,
   getGlobalDefaultExecutionRoute,
   getPersonEvolutionExecutionRoute,
+  getTaskWorkerExecutionRoute,
   getTopicExecutionSettings,
   larkCodexAppServerStatus,
   listLarkCodexModels,
@@ -16,6 +17,7 @@ import {
   updateConversationExecutionSettings,
   updateGlobalDefaultExecutionRoute,
   updatePersonEvolutionExecutionRoute,
+  updateTaskWorkerExecutionRoute,
   updateTopicExecutionSettings,
   validExternalExecutionModel,
   validLarkCodexModel,
@@ -39,6 +41,7 @@ function validRouteSelection(value: unknown): value is ExecutionEngineRoute {
 async function buildEnginesSnapshot(runProbe: boolean, personEntityEnabled: boolean): Promise<{
   defaults: {
     conversation: ExecutionEngineRoute;
+    taskWorker: ExecutionEngineRoute;
     approvalReviewer: ExecutionEngineRoute;
     personEvolution?: ExecutionEngineRoute;
   };
@@ -93,6 +96,7 @@ async function buildEnginesSnapshot(runProbe: boolean, personEntityEnabled: bool
   return {
     defaults: {
       conversation: getGlobalDefaultExecutionRoute(),
+      taskWorker: getTaskWorkerExecutionRoute(),
       approvalReviewer: getApprovalReviewerExecutionRoute(),
       ...(personEntityEnabled ? { personEvolution: getPersonEvolutionExecutionRoute() } : {})
     },
@@ -118,12 +122,12 @@ export function registerTopicExecutionRoutes(
 
   app.put("/v1/engines/defaults", async (request, reply) => {
     if (!authorized(request)) return reply.code(401).send({ error: "Runtime authorization required" });
-    const body = request.body as { conversation?: unknown; approvalReviewer?: unknown; personEvolution?: unknown } | null;
+    const body = request.body as { conversation?: unknown; taskWorker?: unknown; approvalReviewer?: unknown; personEvolution?: unknown } | null;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return reply.code(400).send({ error: "Invalid engine defaults payload" });
     }
     const keys = Object.keys(body);
-    if (keys.length === 0 || keys.some(key => !["conversation", "approvalReviewer", "personEvolution"].includes(key))) {
+    if (keys.length === 0 || keys.some(key => !["conversation", "taskWorker", "approvalReviewer", "personEvolution"].includes(key))) {
       return reply.code(400).send({ error: "Invalid engine defaults payload" });
     }
     if (!isPersonEntityEnabled() && body.personEvolution !== undefined) {
@@ -134,6 +138,12 @@ export function registerTopicExecutionRoutes(
       const result = updateGlobalDefaultExecutionRoute(body.conversation);
       if (result === "unavailable") return reply.code(409).send({ error: "Selected conversation engine is not registered" });
       if (result === "invalid") return reply.code(400).send({ error: "Invalid conversation model ID" });
+    }
+    if (body.taskWorker !== undefined) {
+      if (!validRouteSelection(body.taskWorker)) return reply.code(400).send({ error: "Invalid task worker engine selection" });
+      const result = updateTaskWorkerExecutionRoute(body.taskWorker);
+      if (result === "unavailable") return reply.code(409).send({ error: "Selected task worker engine is not registered" });
+      if (result === "invalid") return reply.code(400).send({ error: "Invalid task worker model ID" });
     }
     if (body.approvalReviewer !== undefined) {
       if (!validRouteSelection(body.approvalReviewer)) return reply.code(400).send({ error: "Invalid approval reviewer engine selection" });

@@ -81,6 +81,8 @@ function applyConfig(file: string): void {
   const defaultMapping: Record<string, string> = {
     conversation_engine: "LARK_AGENT_DEFAULT_EXECUTION_ENGINE",
     conversation_model: "LARK_AGENT_DEFAULT_EXECUTION_MODEL",
+    task_worker_engine: "LARK_AGENT_TASK_WORKER_ENGINE",
+    task_worker_model: "LARK_AGENT_TASK_WORKER_MODEL",
     approval_reviewer_engine: "LARK_AGENT_APPROVAL_REVIEWER_ENGINE",
     approval_reviewer_model: "LARK_AGENT_APPROVAL_REVIEWER_MODEL"
   };

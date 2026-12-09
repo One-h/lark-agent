@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { CodexAppServerClient, unicodeSafePrefix, type CodexAppServerNotification, type CodexAppServerRequest } from "@lark-agent/adapter-codex-app-server";
-import type { ExecutionEngine, ExecutionEngineEvent, ExecutionEngineSession, ExecutionNativeApproval, ExecutionTurnResult, LarkExecutionPolicy } from "@lark-agent/conversation-runtime";
+import { validLarkCodexModel, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionEngineSession, type ExecutionNativeApproval, type ExecutionTurnResult, type LarkExecutionPolicy } from "@lark-agent/conversation-runtime";
 
 const textLimit = 24_000;
 const rpcTimeout = 10_000;
@@ -110,7 +110,7 @@ async function mcpEntries(client: CodexAppServerClient, cwd: string): Promise<Re
 
 // The host owns the trusted client and isolated restricted client lifetimes.
 export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: readonly string[] = [],
-  restrictedPool?: ReturnType<typeof createTaskRestrictedCodexPool>, supportsTaskLarkTools = false): ExecutionEngine {
+  restrictedPool?: ReturnType<typeof createTaskRestrictedCodexPool>, supportsTaskLarkTools = false, allowAnyValidModel = false): ExecutionEngine {
   const configuredModels = [...models];
   const ownedThreads = new Set<string>();
   return {
@@ -123,7 +123,11 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
       if (!supportsPolicy(policy) || (mcpServers?.length && !larkToolsRequested)) {
         throw new Error("Codex task engine cannot enforce requested execution policy or MCP servers");
       }
-      if (model !== null && !configuredModels.includes(model)) throw new Error("Codex task model is not configured");
+      if (model !== null) {
+        if (configuredModels.length > 0 ? !configuredModels.includes(model) : (!allowAnyValidModel || !validLarkCodexModel(model))) {
+          throw new Error("Codex task model is not configured");
+        }
+      }
       signal.throwIfAborted();
       const { cwd, sandbox } = policy;
       const restricted = policy.trustScope === "untrusted";

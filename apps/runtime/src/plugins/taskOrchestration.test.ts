@@ -603,3 +603,37 @@ test("artifact freezing tolerates trailing spaces, plus signs, png/html, >4MB fi
   await tick(f2, 3);
   assert.match(f2.sent[0], /产物引用无法验证（产物文件不存在）/);
 });
+
+test("dispatch uses configured defaultWorker when worker is omitted or partial, and respects explicit overrides", async t => {
+  let defaultRoute: { engine: string; model?: string | null } = { engine: "agy", model: "gemini-4-neon-high" };
+  const f = fixture(t);
+  const service = new TaskOrchestration({
+    db: f.db,
+    host: f.host,
+    workspace: () => f.dir,
+    defaultWorker: () => defaultRoute,
+    allows: () => true,
+    send: (_id, body) => ({ receipt: `om_${body.length}` }),
+    report: () => {}
+  });
+  t.after(() => service.close());
+
+  // 1. Omitting worker inherits configured external engine + model (agy)
+  await service.command({ ...origin, messageId: 201 }, { action: "dispatch", goal: "Run with default agy" }, approved);
+  await service.tick();
+  assert.equal(f.starts[0].engineId, "agy");
+  assert.equal(f.starts[0].model, "gemini-4-neon-high");
+
+  // 2. Switching default to codex + model: omitting model with matching engine still inherits configured model
+  defaultRoute = { engine: "codex", model: "gpt-6.1-terra" };
+  await service.command({ ...origin, messageId: 202 }, { action: "dispatch", goal: "Run with default codex", worker: { engine: "codex" } }, approved);
+  await service.tick();
+  assert.equal(f.starts[1].engineId, "codex");
+  assert.equal(f.starts[1].model, "gpt-6.1-terra");
+
+  // 3. Explicit engine + model overrides defaultWorker
+  await service.command({ ...origin, messageId: 203 }, { action: "dispatch", goal: "Explicit claude", worker: { engine: "claude", model: "claude-sonnet-4-5" } }, approved);
+  await service.tick();
+  assert.equal(f.starts[2].engineId, "claude");
+  assert.equal(f.starts[2].model, "claude-sonnet-4-5");
+});
