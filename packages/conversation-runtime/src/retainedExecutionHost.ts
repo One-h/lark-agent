@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { createConnection } from "node:net";
 import path from "node:path";
 import { z } from "zod";
+import { validLarkCodexModel } from "./context.js";
 import type { ExecutionEngine } from "./executionEngines.js";
 import { engineImageBytes, larkExecutionPolicy } from "./executionEngines.js";
 import { retainedForegroundMcpPrompt, retainedTaskMcpPrompt } from "./retainedForegroundMcp.js";
@@ -198,7 +199,9 @@ export async function listenRetainedExecutionHost(options: {
         || !timingSafeEqual(Buffer.from(call.resumeProof, "hex"), Buffer.from(proof(taskScope, call.sessionId), "hex"))))
         return send(422, { error: "cannot prove the original task session and workspace" });
       const policy = larkExecutionPolicy(cwd, call.trusted);
-      if (!engine || !engine.supportsPolicy(policy) || engine.descriptor.id === "codex" && call.model !== null && !engine.descriptor.models.includes(call.model)) {
+      if (!engine || !engine.supportsPolicy(policy)
+        || (engine.descriptor.id === "codex" && call.model !== null
+          && (engine.descriptor.models.length > 0 ? !engine.descriptor.models.includes(call.model) : !validLarkCodexModel(call.model)))) {
         return send(422, { error: "engine cannot enforce requested execution policy" });
       }
       const duration = call.deadline ? Date.parse(call.deadline) - Date.now() : undefined;

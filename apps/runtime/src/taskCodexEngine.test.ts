@@ -436,3 +436,36 @@ test("retained host scopes the operator gateway to an active foreground invocati
     assert.equal((await call("attach", "foreground")).foregroundLarkToolsActive, undefined);
   } finally { await host.close(); }
 });
+
+test("retained host accepts valid explicit Codex task models when no static allowlist is set", { timeout: 10_000 }, async t => {
+  const f = await fixture(t);
+  const engine = createTaskCodexEngine(f.client, [], undefined, false, true);
+  const socketPath = path.join(f.root, "codex-unlisted.sock"), token = "isolated-fixture-token-for-retained-host";
+  const host = await listenRetainedExecutionHost({ socketPath, token, workspace: f.root, engines: [engine] });
+  try {
+    const retained = new RetainedExecutionClient({ socketPath, token, engineIds: ["codex"] });
+    const { generation } = await retained.call<HostStatus>({ method: "status" });
+    await assert.rejects(
+      retained.call({ method: "start", generation, id: "bad-model", engineId: "codex", text: "hi", model: "bad model!", sessionId: null, trusted: true }),
+      { status: 422 }
+    );
+    const identity = { generation, id: "explicit-codex-model" };
+    assert.deepEqual(
+      await retained.call({ method: "start", ...identity, engineId: "codex", text: "run task", model: "gpt-6.1-terra", sessionId: null, trusted: true }),
+      { started: true }
+    );
+    const thread = await f.nth("thread/start");
+    assert.equal((thread.params as { model?: string }).model, "gpt-6.1-terra");
+    f.thread(thread, "task-thread-terra", { model: "gpt-6.1-terra" });
+    const turn = await f.nth("turn/start");
+    assert.equal((turn.params as { model?: string }).model, "gpt-6.1-terra");
+    f.notify("item/completed", { threadId: "task-thread-terra", turnId: "t1", item: { type: "agentMessage", phase: "final_answer", text: "Result: done\nok" } });
+    f.notify("turn/completed", { threadId: "task-thread-terra", turn: { id: "t1", status: "completed" } });
+    f.reply(turn, { turn: { id: "t1", status: "inProgress" } });
+    const snapshot = await until(async () => {
+      const value = await retained.call<Snapshot>({ method: "attach", ...identity, afterSequence: 0 });
+      return value.status.state === "finished" ? value : undefined;
+    });
+    assert.deepEqual(snapshot.status, { state: "finished", sessionId: "task-thread-terra", result: { status: "completed", text: "Result: done\nok" } });
+  } finally { await host.close(); }
+});
