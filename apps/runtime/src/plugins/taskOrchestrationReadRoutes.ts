@@ -3,6 +3,23 @@ import type Database from "better-sqlite3";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
 import { z } from "zod";
+import { validTaskArtifactFileName } from "./taskArtifacts.js";
+
+const asciiFileNamePattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/;
+function encodeRfc5987(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, char => "%" + char.charCodeAt(0).toString(16).toUpperCase());
+}
+function attachmentContentDisposition(name: string): string {
+  if (asciiFileNamePattern.test(name)) return `attachment; filename="${name}"`;
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : "";
+  const stem = (dot > 0 ? name.slice(0, dot) : name)
+    .replace(/[^A-Za-z0-9_.-]+/g, "_")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, 64);
+  const fallback = `${stem || "artifact"}${ext}`;
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeRfc5987(name)}`;
+}
 
 const positiveId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const listQuery = z.strictObject({
@@ -105,11 +122,11 @@ export function registerTaskOrchestrationReadRoutes(app: FastifyInstance, db: Da
         JOIN lark_orchestration_jobs j ON j.id=a.result_id AND j.task_id=t.id AND j.kind='worker'
         WHERE t.id=? AND a.result_id=? AND a.rowid=? AND length(a.bytes)<=4194304`)
         .get(taskId, resultId, artifactId) as { name: string; bytes: Buffer; checksum: string } | undefined;
-      if (!file || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}$/.test(file.name)) return reply.code(404).send({ error: "File not found" });
+      if (!file || !validTaskArtifactFileName(file.name)) return reply.code(404).send({ error: "File not found" });
       if (createHash("sha256").update(file.bytes).digest("hex") !== file.checksum)
         return reply.code(409).send({ error: "Frozen file checksum mismatch" });
       return reply.type("application/octet-stream").header("X-Content-Type-Options", "nosniff")
-        .header("Content-Disposition", `attachment; filename="${file.name}"`).send(file.bytes);
+        .header("Content-Disposition", attachmentContentDisposition(file.name)).send(file.bytes);
     });
   });
 }

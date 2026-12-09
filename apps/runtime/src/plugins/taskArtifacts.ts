@@ -4,10 +4,15 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import path from "node:path";
 
 export type TaskArtifact = { name: string; checksum: string; bytes: Buffer | null; commit: string | null };
-const fileName = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\.(?:md|txt|csv|tsv|json|pdf|xlsx|ods)$/i;
+const fileName = /^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,95}\.(?:md|txt|csv|tsv|json|pdf|xlsx|ods)$/iu;
+const maxFileNameBytes = 240;
 const idPattern = /^[0-9a-f-]{36}$/;
 const maxBytes = 4 * 1024 * 1024;
 const checksum = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+export function validTaskArtifactFileName(name: string): boolean {
+  return fileName.test(name) && !name.includes("..") && Buffer.byteLength(name, "utf8") <= maxFileNameBytes;
+}
 
 export class TaskArtifacts {
   constructor(private readonly base: string) {}
@@ -47,7 +52,7 @@ export class TaskArtifacts {
         artifacts.push({ name: value, checksum: value, bytes: null, commit: value });
         continue;
       }
-      if (!fileName.test(value)) throw new Error("A file must be named within the designated task directory");
+      if (!validTaskArtifactFileName(value)) throw new Error("A file must be named within the designated task directory");
       const directory = this.workerDirectory(id);
       const source = path.join(directory, value);
       const fd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -83,7 +88,7 @@ export class TaskArtifacts {
         if (type.trim() !== "commit") throw new Error("Frozen Git commit is not available in the reviewer workspace");
         return "Git commit: " + artifact.commit;
       }
-      if (!fileName.test(artifact.name) || !artifact.bytes || checksum(artifact.bytes) !== artifact.checksum)
+      if (!validTaskArtifactFileName(artifact.name) || !artifact.bytes || checksum(artifact.bytes) !== artifact.checksum)
         throw new Error("Task artifact integrity check failed");
       const target = path.join(this.directory(reviewId, "reviewer"), artifact.name);
       try { writeFileSync(target, artifact.bytes, { flag: "wx", mode: 0o400 }); }

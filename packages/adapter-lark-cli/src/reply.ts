@@ -93,7 +93,8 @@ function uploadedFileKey(stdout: string): string | null {
 }
 
 export async function uploadLarkReplyFile(name: string, bytes: Buffer, signal: AbortSignal): Promise<string> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\.(?:md|txt|csv|tsv|json|pdf|xlsx|ods)$/i.test(name)
+  if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,95}\.(?:md|txt|csv|tsv|json|pdf|xlsx|ods)$/iu.test(name)
+    || name.includes("..") || Buffer.byteLength(name, "utf8") > 240
     || !bytes.length || bytes.length > 4 * 1024 * 1024) throw new Error("Invalid task reply file");
   const dir = await mkdtemp(path.join(os.tmpdir(), "lark-reply-file-"));
   try {

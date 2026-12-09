@@ -519,3 +519,41 @@ test("dynamic concurrency limits and authorizeOperation route worker approvals w
     { id: "req-deny", allow: false }
   ]);
 });
+
+test("Chinese/Unicode task artifact filenames freeze, upload, and download via RFC 5987 Content-Disposition", async t => {
+  const f = fixture(t, { artifacts: true });
+  f.db.exec(`CREATE TABLE lark_messages (id INTEGER PRIMARY KEY, chat_type TEXT, received_at TEXT);
+    CREATE TABLE contacts (open_id TEXT PRIMARY KEY, name TEXT);
+    INSERT INTO lark_messages VALUES(1,'group','2026-01-01T00:00:00Z');
+    INSERT INTO contacts VALUES('requester','Fixture Requester');`);
+  const app = Fastify();
+  t.after(() => app.close());
+  const headers = { authorization: "Bearer test-runtime-token" };
+  registerTaskOrchestrationReadRoutes(app, f.db, request => request.headers.authorization === headers.authorization);
+
+  const issued = await f.service.command(origin, dispatch, approved);
+  await tick(f);
+  const resultId = String(f.starts[0].id);
+  const unicodeName = "三仓独立复审汇总.md";
+  writeFileSync(path.join(f.artifacts.workerDirectory(resultId), unicodeName), "# 复审结论\n无阻塞项\n");
+  f.finish(0, `Result: deliver\n三仓独立复审已完成。\nArtifact: file ${unicodeName}`);
+  await tick(f, 3);
+
+  const detail = (await app.inject({ url: `/v1/orchestration-tasks/${taskId(issued)}`, headers })).json();
+  assert.equal(detail.status, "finished");
+  assert.equal(detail.result.artifacts[0].name, unicodeName);
+  const download = await app.inject({
+    url: `/v1/orchestration-tasks/${taskId(issued)}/results/${resultId}/files/${detail.result.artifacts[0].id}`,
+    headers
+  });
+  assert.equal(download.statusCode, 200);
+  assert.equal(
+    download.headers["content-disposition"],
+    `attachment; filename="artifact.md"; filename*=UTF-8''${encodeURIComponent(unicodeName)}`
+  );
+  assert.equal(download.body, "# 复审结论\n无阻塞项\n");
+
+  assert.throws(() => f.artifacts.freeze(resultId, "Artifact: file ../escape.md", f.dir), /designated task directory/);
+  assert.throws(() => f.artifacts.freeze(resultId, "Artifact: file bad..name.md", f.dir), /designated task directory/);
+  assert.throws(() => f.artifacts.freeze(resultId, `Artifact: file ${"中".repeat(81)}.md`, f.dir), /designated task directory/);
+});
