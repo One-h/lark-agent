@@ -115,6 +115,21 @@ const taskOrigin = (task: Task): TaskOrigin => ({ messageId: task.message_id, ch
 const reviewStatus = (label: string) => label === "pass" ? "accepted" : label === "changes requested" ? "changes_requested" : "awaiting_review";
 
 // The retained host owns running engines. This module owns admission, correlations and delivery.
+function formatArtifactErrorReason(error: unknown): string {
+  const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (code === "ENOENT") return "产物文件不存在";
+  if (code === "ELOOP" || message.includes("link or ownership")) return "不支持符号链接、硬链接或非本人文件";
+  if (message.includes("size limit") || message.includes("empty")) return "文件为空或超过 25 MB 上限";
+  if (message.includes("Too many")) return "产物数量超过上限（最多 4 个）";
+  if (message.includes("Duplicate")) return "存在重复的产物声明";
+  if (message.includes("Invalid task artifact declaration")) return "Artifact 声明格式无效";
+  if (message.includes("designated task directory")) return "文件名或扩展名不受支持";
+  if (message.includes("Git artifact") || message.includes("commit")) return "Git 提交未在工作区仓库中找到";
+  if (message.includes("changed while freezing")) return "冻结期间文件发生变化";
+  return "产物校验未通过";
+}
+
 export class TaskOrchestration {
   private readonly db: Database.Database;
   private readonly lifetime = new AbortController();
@@ -518,15 +533,15 @@ export class TaskOrchestration {
   private finish(job: Job, state: string, sessionId: string | null, text?: string, proof?: string) {
     let output = resultLine(text ?? "", "result");
     let artifacts: TaskArtifact[] = [];
-    let artifactError = false;
-    if (job.kind === "worker" && output.label === "deliver" && /^Artifact:/im.test(output.body)) {
+    let artifactError: string | null = null;
+    if (job.kind === "worker" && output.label === "deliver" && /^\s*Artifact:/im.test(output.body)) {
       try {
         if (!this.options.artifacts) throw new Error("Task file staging is unavailable");
         const frozen = this.options.artifacts.freeze(job.clarification && job.parent_id ? job.parent_id : job.id,
           output.body, job.workspace ?? this.options.workspace());
         output = { ...output, body: frozen.text };
         artifacts = frozen.artifacts;
-      } catch (error) { this.options.report(error); artifactError = true; }
+      } catch (error) { this.options.report(error); artifactError = formatArtifactErrorReason(error); }
     }
     this.db.transaction(() => {
       const result = job.kind === "worker" && output.label && !artifactError ? "Result: " + output.label + "\n" + output.body : text ?? null;
@@ -568,7 +583,7 @@ export class TaskOrchestration {
       if (state !== "completed" || !text || artifactError) {
         this.setStatus(task.id, "blocked");
         if (visible) this.notify(job.id, task.id, "任务 " + task.id + (artifactError
-          ? " 的产物引用无法验证，未交付或送审。"
+          ? ` 的产物引用无法验证（${artifactError}），未交付或送审。`
           : " 未得到可交付的结果。不会自动重跑。"));
         return;
       }

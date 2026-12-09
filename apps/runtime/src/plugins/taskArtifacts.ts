@@ -1,17 +1,55 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 export type TaskArtifact = { name: string; checksum: string; bytes: Buffer | null; commit: string | null };
-const fileName = /^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,95}\.(?:md|txt|csv|tsv|json|pdf|xlsx|ods)$/iu;
+const fileName = /^[\p{L}\p{N}][\p{L}\p{N}_.+()-]{0,95}\.(?:md|txt|csv|tsv|json|pdf|xlsx|xls|ods|docx|pptx|png|jpg|jpeg|webp|gif|svg|html|htm|zip)$/iu;
 const maxFileNameBytes = 240;
 const idPattern = /^[0-9a-f-]{36}$/;
-const maxBytes = 4 * 1024 * 1024;
+export const maxTaskArtifactBytes = 25 * 1024 * 1024;
 const checksum = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 export function validTaskArtifactFileName(name: string): boolean {
   return fileName.test(name) && !name.includes("..") && Buffer.byteLength(name, "utf8") <= maxFileNameBytes;
+}
+
+function isGitCommitInDir(repoDir: string, sha: string): boolean {
+  try {
+    const actual = execFileSync("git", ["--no-optional-locks", "-C", repoDir, "cat-file", "-t", sha],
+      { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] });
+    return actual.trim() === "commit";
+  } catch {
+    return false;
+  }
+}
+
+function candidateChildGitRepos(parent: string, skip?: Set<string>): string[] {
+  try {
+    const entries = readdirSync(parent, { withFileTypes: true });
+    const repos: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".") || skip?.has(entry.name)) continue;
+      const full = path.join(parent, entry.name);
+      if (existsSync(path.join(full, ".git"))) repos.push(full);
+    }
+    return repos;
+  } catch {
+    return [];
+  }
+}
+
+function gitCommitExistsInWorkspace(workspace: string, sha: string): boolean {
+  if (isGitCommitInDir(workspace, sha)) return true;
+  const runtimesDir = path.join(workspace, "runtimes");
+  const candidates = [
+    ...candidateChildGitRepos(runtimesDir, new Set(["worktrees"])),
+    ...candidateChildGitRepos(workspace, new Set(["runtimes", "node_modules"]))
+  ];
+  for (const repoDir of candidates) {
+    if (isGitCommitInDir(repoDir, sha)) return true;
+  }
+  return false;
 }
 
 export class TaskArtifacts {
@@ -38,17 +76,16 @@ export class TaskArtifacts {
     const artifacts: TaskArtifact[] = [];
     const content: string[] = [];
     for (const line of text.split(/\r?\n/)) {
-      if (!/^Artifact:/i.test(line)) { content.push(line); continue; }
+      const trimmed = line.trim();
+      if (!/^Artifact:/i.test(trimmed)) { content.push(line); continue; }
       if (artifacts.length >= 4) throw new Error("Too many declared task artifacts");
-      const match = /^Artifact: (file|git) (\S+)$/.exec(line);
+      const match = /^Artifact:\s+(file|git)\s+(\S+)$/.exec(trimmed);
       if (!match) throw new Error("Invalid task artifact declaration");
       const [, kind, value] = match;
       if (artifacts.some(artifact => artifact.name === value)) throw new Error("Duplicate task artifact");
       if (kind === "git") {
         if (!/^[a-f0-9]{40}$|^[a-f0-9]{64}$/.test(value)) throw new Error("A Git artifact needs a full commit object ID");
-        const actual = execFileSync("git", ["--no-optional-locks", "-C", workspace, "cat-file", "-t", value],
-          { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
-        if (actual.trim() !== "commit") throw new Error("The Git artifact is not a commit");
+        if (!gitCommitExistsInWorkspace(workspace, value)) throw new Error("The Git artifact commit was not found in the workspace");
         artifacts.push({ name: value, checksum: value, bytes: null, commit: value });
         continue;
       }
@@ -58,8 +95,10 @@ export class TaskArtifacts {
       const fd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const before = fstatSync(fd);
-        if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.() || before.size < 1 || before.size > maxBytes)
-          throw new Error("Unsupported task file, link, ownership or size");
+        if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.())
+          throw new Error("Unsupported task file, link or ownership");
+        if (before.size < 1 || before.size > maxTaskArtifactBytes)
+          throw new Error("Task file exceeds size limit or is empty");
         const bytes = Buffer.alloc(before.size + 1);
         let count = 0;
         while (count < bytes.length) {
@@ -83,9 +122,7 @@ export class TaskArtifacts {
   reviewInput(reviewId: string, artifacts: readonly TaskArtifact[], workspace: string): string {
     return artifacts.map(artifact => {
       if (artifact.commit) {
-        const type = execFileSync("git", ["--no-optional-locks", "-C", workspace, "cat-file", "-t", artifact.commit],
-          { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
-        if (type.trim() !== "commit") throw new Error("Frozen Git commit is not available in the reviewer workspace");
+        if (!gitCommitExistsInWorkspace(workspace, artifact.commit)) throw new Error("Frozen Git commit is not available in the reviewer workspace");
         return "Git commit: " + artifact.commit;
       }
       if (!validTaskArtifactFileName(artifact.name) || !artifact.bytes || checksum(artifact.bytes) !== artifact.checksum)

@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
 import { z } from "zod";
-import { validTaskArtifactFileName } from "./taskArtifacts.js";
+import { maxTaskArtifactBytes, validTaskArtifactFileName } from "./taskArtifacts.js";
 
 const asciiFileNamePattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/;
 function encodeRfc5987(value: string): string {
@@ -120,7 +120,7 @@ export function registerTaskOrchestrationReadRoutes(app: FastifyInstance, db: Da
       const file = db.prepare(`SELECT a.name, a.bytes, a.checksum FROM lark_orchestration_artifacts a
         JOIN lark_orchestration_tasks t ON t.current_result=a.result_id
         JOIN lark_orchestration_jobs j ON j.id=a.result_id AND j.task_id=t.id AND j.kind='worker'
-        WHERE t.id=? AND a.result_id=? AND a.rowid=? AND length(a.bytes)<=4194304`)
+        WHERE t.id=? AND a.result_id=? AND a.rowid=? AND length(a.bytes)<=${maxTaskArtifactBytes}`)
         .get(taskId, resultId, artifactId) as { name: string; bytes: Buffer; checksum: string } | undefined;
       if (!file || !validTaskArtifactFileName(file.name)) return reply.code(404).send({ error: "File not found" });
       if (createHash("sha256").update(file.bytes).digest("hex") !== file.checksum)

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -556,4 +557,49 @@ test("Chinese/Unicode task artifact filenames freeze, upload, and download via R
   assert.throws(() => f.artifacts.freeze(resultId, "Artifact: file ../escape.md", f.dir), /designated task directory/);
   assert.throws(() => f.artifacts.freeze(resultId, "Artifact: file bad..name.md", f.dir), /designated task directory/);
   assert.throws(() => f.artifacts.freeze(resultId, `Artifact: file ${"中".repeat(81)}.md`, f.dir), /designated task directory/);
+});
+
+test("artifact freezing tolerates trailing spaces, plus signs, png/html, >4MB files, multi-repo git commits, and surfaces error reasons", async t => {
+  const f = fixture(t, { artifacts: true });
+  const childRepo = path.join(f.dir, "runtimes", "demo-repo");
+  mkdirSync(childRepo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: childRepo });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: childRepo });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: childRepo });
+  writeFileSync(path.join(childRepo, "README.md"), "hello\n");
+  execFileSync("git", ["add", "README.md"], { cwd: childRepo });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: childRepo });
+  const commitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: childRepo, encoding: "utf8" }).trim();
+
+  await f.service.command(origin, dispatch, approved);
+  await tick(f);
+  const jobId = String(f.starts[0].id);
+  const workerDir = f.artifacts.workerDirectory(jobId);
+  writeFileSync(path.join(workerDir, "美区343图文_D+1_2026-12-01至12-07.xlsx"), Buffer.alloc(5 * 1024 * 1024, 0x41));
+  writeFileSync(path.join(workerDir, "trend-chart.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  writeFileSync(path.join(workerDir, "report.html"), "<h1>ok</h1>");
+  f.finish(0, [
+    "Result: deliver",
+    "已完成复审与导出。",
+    "Artifact: file 美区343图文_D+1_2026-12-01至12-07.xlsx  ",
+    "Artifact: file trend-chart.png  ",
+    "Artifact: file report.html",
+    `Artifact: git ${commitSha}  `
+  ].join("\n"));
+  await tick(f, 5);
+  assert.equal(f.db.prepare("SELECT status FROM lark_orchestration_tasks").pluck().get(), "finished");
+  assert.deepEqual(f.files.map(o => o.name), [
+    "美区343图文_D+1_2026-12-01至12-07.xlsx",
+    "trend-chart.png",
+    "report.html"
+  ]);
+  assert.match(f.sent[0], new RegExp(`Git: ${commitSha}`));
+
+  // Missing file surfaces a clear Chinese reason instead of an opaque error
+  const f2 = fixture(t, { artifacts: true });
+  await f2.service.command({ ...origin, messageId: 2 }, dispatch, approved);
+  await tick(f2);
+  f2.finish(0, "Result: deliver\nBody\nArtifact: file missing.md");
+  await tick(f2, 3);
+  assert.match(f2.sent[0], /产物引用无法验证（产物文件不存在）/);
 });
