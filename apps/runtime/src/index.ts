@@ -1,3 +1,4 @@
+import { isProgressQuestion, progressForQuestion, updatedProgress } from "./plugins/taskProgress.js";
 import { authorizeOutreach, type OutreachContact } from "./outreachPolicy.js";
 import { GroupPrivacy, registerGroupPrivacyRoutes } from "./groupPrivacy.js";
 import { groupQuestionTarget, type AgentMessaging } from "./agentMessaging.js";
@@ -218,6 +219,17 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     && store.setting("personEntityEnabled", config.personEntityEnabled === true ? "true" : "false") === "true";
   const runPersonJobs = () => configuredPersonEntityEnabled() && config.mode === "active";
   configureConversationRuntime({ database: store.db, groupPrivacyEnforced: store.setting("groupPrivacy.enabled", "false") === "true", mode: config.mode, larkStickerDirectory: path.join(dataDirectory, "stickers"), repoRoot: process.cwd(), workspaceRoot, taskOutputDir: path.join(dataDirectory, "tasks"), approverId, trustedSenderIds: [...trustedSenderIds], runtimeUrl, runtimeToken: attachmentRuntimeToken, mcpToken, textReplySender: config.textReplySender, reactionSender: config.reactionSender, progressSender: config.progressSender, progressUpdater: config.progressUpdater,
+    taskProgress: (message, phase) => {
+      if (!taskOrchestration || !message.chat_id || !message.sender_id || message.sender_type !== "user"
+        || !["p2p","mention","topic"].includes(message.reply_trigger)) return;
+      if (phase === "inbound" && (message.listener_verified !== 1 || message.message_type !== "text"
+        || !isProgressQuestion(message.content ?? ""))) return;
+      const origin = { messageId: message.id, senderId: message.sender_id, chatId: message.chat_id,
+        threadId: message.thread_id, trusted: isTrustedLarkSender(message.sender_id), policy: taskPolicy(message.sender_id) };
+      if (!taskAllowed(origin)) return;
+      return phase === "inbound" ? progressForQuestion(store.db, origin, message.reply_to_message_id)
+        : updatedProgress(store.db, origin);
+    },
     personEntityEnabled: configuredPersonEntityEnabled(), workerOwnsReply: (messageId, turnId) => taskOrchestration?.ownsForegroundReply(messageId, turnId) ?? false });
   if (runPersonJobs()) anchorGroupDigestWatermark();
   const progress = pluginHost.mount("progress-cards", () => mountProgressCardsPlugin(store.db));
@@ -293,7 +305,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (runtimeClosing.signal.aborted) return false;
     const source = taskSource(origin.messageId);
     return Boolean(source?.direction === "inbound" && source.sender_type === "user" && source.chat_id === origin.chatId
-      && source.sender_id === origin.senderId && source.reply_trigger !== "owner_mention"
+      && source.sender_id === origin.senderId && (!origin.threadId || source.thread_id === origin.threadId) && source.reply_trigger !== "owner_mention"
       && (config.taskOrchestrationChatIds?.includes(source.chat_id)
         || ((source.chat_type === "group" || source.chat_type === "p2p") && taskOrchestrationGlobalEnabled()))
       && (!conversationConfig.groupPrivacyEnforced || source.chat_type === "p2p")
@@ -1564,6 +1576,10 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
           if (!taskAllowed(origin))
             throw new TaskCommandError({ reason: "task_access_denied", message: "当前会话无权使用任务委托。" });
           if (!await active()) throw new TaskCommandError({ reason: "turn_inactive", message: "原回合已失效。" });
+          // A changed revision already makes this command ineligible at commit.
+          // Invalidate its pending card at the next approval sweep instead of waiting ten minutes.
+          const stillApplicable = () => current() && (!("expectedRevision" in parsed)
+            || taskOrchestration.revisionCurrent(parsed.taskId, parsed.expectedRevision));
           const result = await taskOrchestration.command(origin, parsed, async intent => {
             if (origin.trusted) return "approved";
             if (!approverId || !current()) return "failed";
@@ -1571,13 +1587,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
               originalMessage: source.content ?? "", operation: "Delegate task: " + intent, operationIntent: intent,
               operationKind: "capability", cwd: workspaceRoot } as const;
             const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval({ ...approval, wholeTask: true }), lifetime);
-            if (!await active()) return "failed";
+            if (!await active() || !stillApplicable()) return "failed";
             if (review.approved && review.scope === "turn" && store.setting("turnAutoApprovalEnabled", "false") === "true") {
               if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId);
               return "approved";
             }
             const outcome = await awaitApproval({ messageId: origin.messageId, turnId: context.turnId,
-              capabilityId: "lark.task.orchestration", operation: approval.operation }, lifetime, approval, () => {}, current, true);
+              capabilityId: "lark.task.orchestration", operation: approval.operation }, lifetime, approval, () => {}, stillApplicable, true);
             return outcome === "approved" || outcome === "rejected" || outcome === "expired" ? outcome : "failed";
           }, async () => {
             if (beforeCommit) await beforeCommit(lifetime);

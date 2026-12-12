@@ -7,6 +7,7 @@ import { test } from "node:test";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
 import { TaskOrchestration, type TaskEngineHost, type TaskOrigin } from "./taskOrchestration.js";
+import { progressForQuestion, updatedProgress } from "./taskProgress.js";
 import { TaskArtifacts } from "./taskArtifacts.js";
 import { registerTaskOrchestrationReadRoutes } from "./taskOrchestrationReadRoutes.js";
 
@@ -24,6 +25,7 @@ function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boo
   const steering: Record<string, unknown>[] = [];
   const native = new Map<string, Native>();
   const sent: string[] = [];
+  const targets: number[] = [], readTargets: number[] = [];
   const files: { name: string; bytes: Buffer }[] = [];
   const postedFiles: string[] = [];
   const artifacts = new TaskArtifacts(path.join(dir, "artifacts"));
@@ -69,17 +71,17 @@ function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boo
     handoffProgress: (_message, _turn, _engine, state) => { options.handoffProgress?.push(state); },
     ...(options.concurrent ? { concurrency: { global: 2, perEngine: 1 } } : {}),
     ...(options.artifacts ? { artifacts } : {}),
-    send: (_id, text) => { sent.push(text); return { receipt: sendReceipt }; },
+    send: (id, text) => { targets.push(id); sent.push(text); return { receipt: sendReceipt }; },
     upload: async (name, bytes) => { files.push({ name, bytes }); return "file_fixture"; },
-    sendFile: (_id, fileKey) => { postedFiles.push(fileKey); return { receipt: sendReceipt }; },
-    readback: async () => returnedReceipt, report: () => {} });
+    sendFile: (id, fileKey) => { targets.push(id); postedFiles.push(fileKey); return { receipt: sendReceipt }; },
+    readback: async id => { readTargets.push(id); return returnedReceipt; }, report: () => {} });
   let service = mount();
   const finish = (index: number, text: string) => {
     const state = native.get(String(starts[index].id))!;
     state.status = { ...state.status, state: "finished", result: { status: "completed", text } };
   };
   t.after(() => { service.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { db, host, get service() { return service; }, starts, steering, native, sent, answers, finish, files, postedFiles, artifacts, dir,
+  return { db, host, get service() { return service; }, starts, steering, native, sent, targets, readTargets, answers, finish, files, postedFiles, artifacts, dir,
     revision(id: string) {
       return db.prepare("SELECT task_revision FROM lark_orchestration_tasks WHERE id=?").pluck().get(id) as number;
     },
@@ -249,6 +251,7 @@ test("the original worker receives follow-up and can finish without an artifact 
   assert.equal(f.steering.length, 1);
   assert.equal(f.starts.length, 1);
   assert.match(f.sent[0], /No further work/);
+  assert.deepEqual(f.targets, [2]);
 });
 
 test("unsupported steering opens the next turn in the same worker session, once", async t => {
@@ -672,4 +675,81 @@ test("dispatch uses configured defaultWorker when worker is omitted or partial, 
   await service.tick();
   assert.equal(f.starts[2].engineId, "claude");
   assert.equal(f.starts[2].model, "claude-sonnet-4-5");
+});
+
+test("a pending scope change cannot mask a new worker report or replay it on timeout", async t => {
+  const f = fixture(t);
+  const id = taskId(await f.service.command(origin, dispatch, approved));
+  await tick(f);
+  f.db.exec(`CREATE TABLE lark_messages(id INTEGER PRIMARY KEY, chat_id TEXT, sender_id TEXT, thread_id TEXT,
+    direction TEXT, reply_trigger TEXT, message_id TEXT);
+    INSERT INTO lark_messages VALUES(1,'chat','requester',NULL,'inbound','mention','original');
+    INSERT INTO lark_messages VALUES(2,'chat','requester',NULL,'inbound','mention','next');`);
+  const next = { ...origin, messageId: 2 };
+  const revision = f.revision(id);
+  let expire!: () => void;
+  const waiting = f.service.command(next, { action: "follow_up", taskId: id, expectedRevision: revision,
+    text: "Investigate and fix", expandsScope: true }, () => new Promise(resolve => { expire = () => resolve("expired"); }));
+  assert.match(progressForQuestion(f.db, origin, null)!, /正在执行[\s\S]*等待授权/);
+  assert.equal(progressForQuestion(f.db, { ...origin, senderId: "other" }, null), undefined);
+  assert.equal(progressForQuestion(f.db, { ...origin, threadId: "other" }, null), undefined);
+  assert.equal(updatedProgress(f.db, next), undefined);
+  f.finish(0, "Result: blocked\n656 条已入队，剩余项目待核。");
+  await tick(f, 2);
+  assert.equal(f.service.revisionCurrent(id, revision), false);
+  expire();
+  assert.equal((await waiting as { status: string }).status, "expired");
+  assert.match(updatedProgress(f.db, next)!, /审批超时[\s\S]*656 条已入队/);
+  assert.equal(updatedProgress(f.db, { ...next, policy: "revoked" }), undefined);
+  assert.match(progressForQuestion(f.db, { ...origin, messageId: 3 }, null)!, /656 条已入队/);
+  const status = await f.service.command(next, { action: "list", taskId: id }, async () => assert.fail("read-only"));
+  assert.match(JSON.stringify(status), /656 条已入队/);
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.sent.length, 1);
+  f.restart();
+  assert.match(updatedProgress(f.db, next)!, /656 条已入队/);
+  await f.service.command({ ...origin, messageId: 3 }, { action: "follow_up", taskId: id, expectedRevision: f.revision(id),
+    text: "Read new totals", expandsScope: false }, approved);
+  assert.doesNotMatch(JSON.stringify(await f.service.command(next, { action: "list", taskId: id }, approved)), /656 条已入队/);
+  assert.doesNotMatch(progressForQuestion(f.db, next, null)!, /656/);
+});
+
+test("a follow-up freezes text, attachment and receipt readback to its own source across restart", async t => {
+  const f = fixture(t, { artifacts: true });
+  const id = taskId(await f.service.command(origin, dispatch, approved));
+  await tick(f);
+  f.finish(0, "Result: done\nOriginal");
+  await tick(f, 2);
+  assert.deepEqual(f.targets, [1]);
+  await f.service.command({ ...origin, messageId: 8 }, { action: "follow_up", taskId: id, expectedRevision: f.revision(id),
+    text: "Update report", expandsScope: false }, async () => assert.fail("already in scope"));
+  await tick(f);
+  writeFileSync(path.join(f.artifacts.workerDirectory(String(f.starts[1].id)), "report.csv"), "rows,1");
+  f.uncertainSend();
+  f.finish(1, "Result: deliver\nUpdated\nArtifact: file report.csv");
+  await tick(f, 3);
+  assert.deepEqual(f.targets, [1, 8, 8]);
+  f.restart();
+  f.db.prepare("UPDATE lark_orchestration_outbox SET attempted_at='2000-01-01' WHERE state='sending'").run();
+  f.readback();
+  await tick(f, 2);
+  assert.deepEqual(f.readTargets, [8, 8]);
+  assert.deepEqual(f.targets, [1, 8, 8]);
+  assert.equal(f.db.prepare("SELECT message_id FROM lark_orchestration_tasks").pluck().get(), 1);
+});
+
+test("old pending sends keep the original anchor on migration and never resend", async t => {
+  const f = fixture(t);
+  await f.service.command(origin, dispatch, approved);
+  await tick(f);
+  f.uncertainSend();
+  f.finish(0, "Result: done\nOld result");
+  await tick(f, 2);
+  f.db.exec("ALTER TABLE lark_orchestration_outbox DROP COLUMN reply_source_id");
+  f.restart();
+  f.db.prepare("UPDATE lark_orchestration_outbox SET attempted_at='2000-01-01'").run();
+  f.readback();
+  await tick(f);
+  assert.deepEqual(f.targets, [1]);
+  assert.deepEqual(f.readTargets, [1]);
 });

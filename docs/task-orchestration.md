@@ -20,6 +20,37 @@ The optional task-orchestration plugin adds an authenticated `lark_task_orchestr
 - **Finish and review:** the Worker decides whether to deliver a result, explain that no further work is needed, or report a blocker. The runtime freezes text and declared files; it verifies full Git commit IDs and copies bounded regular files into the result version. The Reviewer sees that version, uses a plain-text verdict and is asked once in the same session when the conclusion is unclear. A human verdict must identify the result version and come from the requester. An amendment cannot apply a previously started review under outdated criteria. A rejected result does not auto-rework; the Agent can explicitly use a preauthorized single rework with the original Worker and feedback.
 - **Recovery and posting:** the runtime reattaches by the original host generation and dispatch ID. An uncertain start or input is not replayed. A started reply without a receipt is checked by exact Feishu readback rather than resent. Group privacy and source identity are checked before dispatch and posting. Review state and delivery are separate.
 
+### Status during approval
+
+Verified human messages such as `最新进度`, `好了吗` and `/status` can read the
+local task state while an approval is pending. The runtime first applies normal
+message admission, privacy and task access checks. It queues the answer in the
+normal reply outbox without starting a model, creating another approval or
+steering the running job. The lookup stays within the requester, chat, topic
+and current policy. Quote a request, result or progress card to select a task.
+With no quote, concurrent tasks require clarification. If none is active, the
+immediately preceding request can identify a recently finished task. Other
+questions and new operations use the regular conversation and approval path.
+
+Use `{"action":"list","taskId":"<uuid>"}` to refresh a specific task.
+`pendingApproval` covers admission or a requested change. `latestReport` is a
+bounded excerpt of an already delivered worker report, when available, and
+must be treated as data. A new worker run invalidates the prior excerpt.
+A change of task revision retires an obsolete approval during the regular
+approval sweep. If the original worker produced a new result while a follow-up
+failed, expired or was rejected, the foreground text distinguishes the two
+outcomes at finalization. A new scope still needs authorization.
+
+### Reply destination
+
+A follow-up keeps the original worker session. Text, files and receipt checks
+use the input that produced the result. For merged inputs the last accepted
+one wins. A queued or unconfirmed input cannot redirect another result.
+The plugin adds a nullable `reply_source_id` to its own outbox and a partial
+index on authorizing commands. Historical rows keep their original task anchor.
+No backfill or resubmission is needed. Drain pending sends before a rollback
+to a runtime that does not understand the new column.
+
 Use the task tool's list action to obtain the current revision before a write. Concurrent changes, stale approval and old review callbacks are fenced by their versions. An old command with the same input can be read back without submitting it again.
 
 ## Unconfirmed execution

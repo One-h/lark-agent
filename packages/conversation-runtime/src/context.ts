@@ -52,9 +52,10 @@ export type LarkProgressSender = typeof sendLarkProgressCard;
 export type LarkProgressUpdater = typeof updateLarkProgressCard;
 export let larkProgressSender: LarkProgressSender = sendLarkProgressCard;
 export let larkProgressUpdater: LarkProgressUpdater = updateLarkProgressCard;
+export let larkTaskProgress: (message: LarkMessageRow, phase: "inbound" | "final") => string | undefined = () => undefined;
 export let larkWorkerOwnsReply = (_messageId: number, _turnId: string): boolean => false;
 
-export function configureConversationRuntime(input: { database: Database.Database; mode?: "shadow" | "active"; larkStickerDirectory: string; repoRoot: string; workspaceRoot?: string; taskOutputDir?: string; approverId?: string; trustedSenderIds?: string[]; model?: string; runtimeUrl?: string; runtimeToken?: string; mcpToken?: string; textReplySender?: LarkTextReplySender; mediaReplySender?: typeof sendLarkMediaReply; reactionSender?: LarkReactionSender; groupPrivacyEnforced?: boolean; personEntityEnabled?: boolean; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; workerOwnsReply?: typeof larkWorkerOwnsReply }): void {
+export function configureConversationRuntime(input: { database: Database.Database; mode?: "shadow" | "active"; larkStickerDirectory: string; repoRoot: string; workspaceRoot?: string; taskOutputDir?: string; approverId?: string; trustedSenderIds?: string[]; model?: string; runtimeUrl?: string; runtimeToken?: string; mcpToken?: string; textReplySender?: LarkTextReplySender; mediaReplySender?: typeof sendLarkMediaReply; reactionSender?: LarkReactionSender; groupPrivacyEnforced?: boolean; personEntityEnabled?: boolean; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; taskProgress?: typeof larkTaskProgress; workerOwnsReply?: typeof larkWorkerOwnsReply }): void {
   db = input.database;
   config.groupPrivacyEnforced = input.groupPrivacyEnforced ?? false;
   config.personEntityEnabled = input.personEntityEnabled === true;
@@ -74,6 +75,7 @@ export function configureConversationRuntime(input: { database: Database.Databas
   larkReactionSender = input.reactionSender ?? sendLarkReaction;
   larkProgressSender = input.progressSender ?? sendLarkProgressCard;
   larkProgressUpdater = input.progressUpdater ?? updateLarkProgressCard;
+  larkTaskProgress = input.taskProgress ?? (() => undefined);
   larkWorkerOwnsReply = input.workerOwnsReply ?? (() => false);
 }
 

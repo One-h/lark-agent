@@ -57,7 +57,7 @@ import { codexModelForMessage, externalExecutionForMessage, loadTopicExecutionSe
 import { isLarkModelCapacityError, larkCapacityRetryDelayMs } from "./capacityRecovery.js";
 import { isNativeThreadArchived, isNativeThreadLoaded, isNativeThreadMissingError, nativeThreadArchiveSafety, nativeThreadNeedsUnarchive } from "./nativeThreadState.js";
 import { captureLarkExecutionConfig, recordLarkExecutionConfig, type LarkExecutionConfig } from "./executionConfig.js";
-import { larkWorkerOwnsReply } from "./context.js";
+import { larkTaskProgress, larkWorkerOwnsReply } from "./context.js";
 import { readNativeTurnState } from "./nativeTurnState.js";
 import { queueLarkCompletionReactions, retryPendingLarkCompletionReactions } from "./completionReactions.js";
 import { quarantineLarkExecution, readCompleteTurnItems, reconcileInterruptedNativeTurns, reconcileLarkCrash, uncertainDelivery } from "./crashRecovery.js";
@@ -1213,6 +1213,17 @@ export function retryPendingLarkTextReplies(limit = 10): number {
   `).all(nowIso(), limit) as Array<{ id: number }>;
   for (const row of rows) deliverQueuedLarkTextReply(row.id);
   return rows.length + retryLarkMediaFailureNotices(limit);
+}
+
+// Called inside admission, after normal privacy and claim checks. Delivery runs after commit.
+export function stageTaskProgressReply(source: LarkMessageRow): (() => void) | undefined {
+  if (!source.message_id || source.listener_verified !== 1) return;
+  const text = larkTaskProgress(source, "inbound");
+  if (!text) return;
+  if (!db.prepare(`UPDATE lark_messages SET codex_status='answered',codex_dispatch_phase='finalized',
+    codex_reply=?,codex_finished_at=? WHERE id=? AND codex_status='queued'`).run(text, nowIso(), source.id).changes) return;
+  queueLarkTextReply(source, formatLarkFinalReply(source, text), larkReplyIdempotencyKey("taskprogress", source.message_id), undefined, true);
+  return () => deliverStagedLarkReply(source.id, []);
 }
 
 export function stageGroupModelCommandReply(source: LarkMessageRow, text: string): () => void {
@@ -2382,6 +2393,8 @@ function finishRun(
   const otherDeliveryIds = new Map<PreparedLarkCodexMessage, number[]>();
   let finalStatus = status;
   let finalError = error;
+  if (reply && sendReply && !delegated && !approvalOutcome && !mediaResult.media.length && !otherAttachments.size && !validationErrors.length)
+    reply = larkTaskProgress(target.row, "final") ?? reply;
   if (reply) {
     run.memberReplies.set(target.row.id, reply);
   }
@@ -5164,6 +5177,7 @@ function stageExternalTopicMessage(message: LarkMessageRow, status: "answered" |
     text = "";
     if (status !== "failed") status = "no_reply";
   }
+  if (text && !final?.media?.media.length) text = larkTaskProgress(message, "final") ?? text;
   updateCodexState(message.id, { status, reply: text || null, error, finishedAt: nowIso() });
   db.prepare("UPDATE lark_messages SET codex_dispatch_phase='finalized' WHERE id=?").run(message.id);
   if (!text && !final?.media?.media.length) {

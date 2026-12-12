@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
 import type { LarkWorkerProgressState } from "@lark-agent/adapter-lark-cli";
+import { deliveredReport } from "./taskProgress.js";
 import { TaskArtifacts, type TaskArtifact } from "./taskArtifacts.js";
 
 const engine = z.enum(["codex", "claude", "dsh", "opencode", "agy"]);
@@ -17,7 +18,7 @@ export const taskCommand = z.discriminatedUnion("action", [
     delivery: z.literal("worker_only").optional(),
     reviewer: reviewer.optional(), constraints: resourceList, deliverables: resourceList, resources: resourceList,
     workspace: z.string().trim().min(1).max(1024).optional(), allowReworkOnce: z.boolean().default(false) }),
-  z.strictObject({ action: z.literal("list") }),
+  z.strictObject({ action: z.literal("list"), taskId: z.uuid().optional() }),
   z.strictObject({ action: z.literal("accept"), ...versioned, resultId: z.uuid(),
     verdict, reason: z.string().trim().min(1).max(3000) }),
   z.strictObject({ action: z.literal("follow_up"), ...versioned,
@@ -45,7 +46,7 @@ type Task = {
   spec: string; worker_session: string | null; worker_proof: string | null; current_result: string | null; status: string;
   uncertainty_reason: string | null; thread_id: string | null; task_revision: number; contract_revision: number; review_revision: number; rework_used: number;
 };
-type Event = { id: string; task_id: string; body: string; attempted_at: string; artifact_id: string | null; artifact_name: string | null; file_key: string | null };
+type Event = { reply_source_id: number | null; id: string; task_id: string; body: string; attempted_at: string; artifact_id: string | null; artifact_name: string | null; file_key: string | null };
 type Snapshot = {
   engineId: string;
   nativeIdentity?: { sessionId: string; turnId: string | null };
@@ -229,13 +230,14 @@ export class TaskOrchestration {
         lark_orchestration_jobs: { task_revision: "INTEGER NOT NULL DEFAULT 1", contract_revision: "INTEGER NOT NULL DEFAULT 1",
           review_revision: "INTEGER NOT NULL DEFAULT 0", resume_session: "TEXT", clarification: "INTEGER NOT NULL DEFAULT 0", workspace: "TEXT",
           native_session_id: "TEXT", native_turn_id: "TEXT", resume_proof: "TEXT" },
-        lark_orchestration_outbox: { artifact_id: "TEXT", artifact_name: "TEXT", file_key: "TEXT" }
+        lark_orchestration_outbox: { reply_source_id: "INTEGER", artifact_id: "TEXT", artifact_name: "TEXT", file_key: "TEXT" }
       };
       for (const [table, columns] of Object.entries(migrations)) {
         const present = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(column => column.name));
         for (const [name, declaration] of Object.entries(columns)) if (!present.has(name))
           this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);
       }
+      this.db.exec("CREATE INDEX IF NOT EXISTS lark_orchestration_pending_command ON lark_orchestration_commands(task_id) WHERE status='authorizing'");
       this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS lark_orchestration_one_active_task
         ON lark_orchestration_jobs(task_id) WHERE state='submitted'`);
       this.db.exec(`INSERT OR IGNORE INTO lark_orchestration_contracts(task_id,revision,source_id,spec,approval)
@@ -261,17 +263,29 @@ export class TaskOrchestration {
       continuation?.resume ?? null, continuation?.proof ?? null, continuation?.clarification ?? 0);
     return id;
   }
-  private notify(id: string, taskId: string, body: string) {
-    this.db.prepare("INSERT OR IGNORE INTO lark_orchestration_outbox(id,task_id,body,state) VALUES(?,?,?,'queued')").run(id, taskId, body);
+  // Freeze the platform reply anchor before any I/O. Old outbox rows were sent against task.message_id.
+  private notify(id: string, taskId: string, sourceId: number, body: string) {
+    this.db.prepare("INSERT OR IGNORE INTO lark_orchestration_outbox(id,task_id,reply_source_id,body,state) VALUES(?,?,?,?,'queued')")
+      .run(id, taskId, sourceId, body);
   }
+  private resultSource(job: Pick<Job, "id" | "task_id" | "source_id">): number {
+    return this.db.prepare(`SELECT source_id FROM lark_orchestration_jobs
+      WHERE task_id=? AND parent_id=? AND kind='worker' AND state='accepted'
+      ORDER BY rowid DESC LIMIT 1`).pluck().get(job.task_id, job.id) as number | undefined ?? job.source_id;
+  }
+
   private setStatus(id: string, status: string) {
     this.db.prepare("UPDATE lark_orchestration_tasks SET status=? WHERE id=?").run(status, id);
   }
 
   private markUncertain(task: Task, job: Job, reason: Uncertainty, visible: boolean) {
     this.db.prepare("UPDATE lark_orchestration_tasks SET status='uncertain',uncertainty_reason=? WHERE id=?").run(reason, task.id);
-    if (visible) this.notify(job.id, task.id, "任务 " + task.id + " · " + uncertaintyMessages[reason]
+    if (visible) this.notify(job.id, task.id, this.resultSource(job), "任务 " + task.id + " · " + uncertaintyMessages[reason]
       + "未重复执行。可独立只读核查实际结果。");
+  }
+
+  revisionCurrent(id: string, revision: number) {
+    return this.task(id)?.task_revision === revision;
   }
 
   activeJobCount() {
@@ -356,12 +370,17 @@ export class TaskOrchestration {
     if (request.action === "list") {
       if (!await beforeCommit()) throw new Error("The original task request is no longer active");
       const rows = this.db.prepare("SELECT id,status,uncertainty_reason,current_result AS resultId,task_revision AS revision,contract_revision AS contractRevision,"
-        + " (SELECT state FROM lark_orchestration_outbox o WHERE o.task_id=t.id ORDER BY o.rowid DESC LIMIT 1) AS deliveryStatus"
-        + " FROM lark_orchestration_tasks t WHERE chat_id=? AND sender_id=? AND policy=? AND (thread_id IS NULL OR thread_id IS ?)"
-        + " ORDER BY rowid DESC LIMIT 20").all(origin.chatId, origin.senderId, origin.policy, origin.threadId ?? null) as
+        + " EXISTS(SELECT 1 FROM lark_orchestration_commands c WHERE c.task_id=t.id AND c.status='authorizing') AS pendingApproval,"
+        + " CASE WHEN status NOT IN ('running','queued') THEN"
+        + " (SELECT state FROM lark_orchestration_outbox o WHERE o.task_id=t.id ORDER BY o.rowid DESC LIMIT 1) END AS deliveryStatus"
+        + " FROM lark_orchestration_tasks t WHERE chat_id=? AND sender_id=? AND policy=?"
+        + (request.taskId ? " AND thread_id IS ? AND id=?" : " AND (thread_id IS NULL OR thread_id IS ?)")
+        + " ORDER BY rowid DESC LIMIT 20").all(origin.chatId, origin.senderId, origin.policy, origin.threadId ?? null,
+          ...(request.taskId ? [request.taskId] : [])) as
         { id: string; status: string; resultId: string | null; uncertainty_reason: string | null }[];
       return rows.map(({ uncertainty_reason, ...row }) => ({
         ...row, ...taskDiagnostics(row.status, uncertainty_reason),
+        ...(request.taskId && { latestReport: deliveredReport(this.db, row.id) }),
         ...(row.status === "changes_requested" && { reviewFeedback: this.feedback(row.resultId)?.slice(0, 800) })
       }));
     }
@@ -407,7 +426,7 @@ export class TaskOrchestration {
       }
       this.db.prepare("INSERT INTO lark_orchestration_commands(source_id,task_id,action,request_hash,status) VALUES(?,?,?,?,'authorizing')")
         .run(origin.messageId, task.id, request.action, hash);
-      return { id: task.id, revision: task.task_revision, previous: undefined };
+      return { id: task.id, revision: task.task_revision, priorResultId: task.current_result, previous: undefined };
     })();
     if (command.previous) {
       if (!await beforeCommit()) throw new Error("The original task request is no longer active");
@@ -460,7 +479,7 @@ export class TaskOrchestration {
       if (authorization === "approved") {
         if (request.action === "dispatch") {
           this.storeContract(task, spec, origin.messageId, false);
-          if (this.options.admissionNotice && spec.delivery !== "worker_only") this.notify("admission:" + task.id, task.id, "已接单 · 任务 " + task.id);
+          if (this.options.admissionNotice && spec.delivery !== "worker_only") this.notify("admission:" + task.id, task.id, origin.messageId, "已接单 · 任务 " + task.id);
         } else this.db.prepare("UPDATE lark_orchestration_tasks SET task_revision=task_revision+1 WHERE id=?").run(task.id);
         if (request.action === "amend_review") {
           this.storeContract(task, { ...spec, reviewer: request.reviewer ?? undefined }, origin.messageId, true);
@@ -473,7 +492,7 @@ export class TaskOrchestration {
           this.db.prepare("INSERT INTO lark_orchestration_acceptance VALUES(?,?,?,?)")
             .run(request.resultId, origin.messageId, request.verdict, request.reason);
           this.setStatus(task.id, reviewStatus(request.verdict));
-          if (this.options.admissionNotice) this.notify("requester-accept:" + task.id + ":" + origin.messageId, task.id,
+          if (this.options.admissionNotice) this.notify("requester-accept:" + task.id + ":" + origin.messageId, task.id, origin.messageId,
             "任务 " + task.id + " · 已记录验收：" + request.verdict + "\n" + request.reason);
         } else if (request.action === "amend_review") {
           const result = task.current_result ? this.db.prepare("SELECT id,result FROM lark_orchestration_jobs WHERE id=?")
@@ -495,7 +514,10 @@ export class TaskOrchestration {
         }
       } else if (request.action === "dispatch") this.setStatus(command.id, authorization);
       const response = { taskId: command.id, status: authorization, revision: task.task_revision,
-        contractRevision: task.contract_revision, ...(reason ? { reason } : {}), ...taskDiagnostics(task.status, task.uncertainty_reason) };
+        contractRevision: task.contract_revision, ...(reason ? { reason } : {}),
+        ...(request.action === "follow_up" && authorization !== "approved" && {
+          priorResultId: command.priorResultId, taskStatus: task.status, resultId: task.current_result
+        }), ...taskDiagnostics(task.status, task.uncertainty_reason) };
       this.db.prepare("UPDATE lark_orchestration_commands SET status=?,response_json=? WHERE source_id=? AND task_id=? AND action=?")
         .run(authorization, JSON.stringify(response), origin.messageId, command.id, request.action);
       return response;
@@ -504,13 +526,20 @@ export class TaskOrchestration {
     return response;
   }
 
+  private canDeliver(task: Task, sourceId: number) {
+    const owner = taskOrigin(task);
+    return this.options.allows(owner, "deliver") && (sourceId === task.message_id
+      || this.options.allows({ ...owner, messageId: sourceId }, "deliver"));
+  }
+
   private async flush() {
     const signal = this.lifetime.signal;
     const events = this.db.prepare("SELECT * FROM lark_orchestration_outbox WHERE state='queued' ORDER BY rowid LIMIT 16").all() as Event[];
     for (const event of events) {
       const task = this.task(event.task_id);
+      const sourceId = event.reply_source_id ?? task.message_id;
       if (signal.aborted) return;
-      if (!this.options.allows(taskOrigin(task), "deliver")) continue;
+      if (!this.canDeliver(task, sourceId)) continue;
       let key = event.file_key ?? undefined;
       if (event.artifact_id && !key) {
         if (!this.options.upload || !this.options.sendFile) continue;
@@ -531,14 +560,14 @@ export class TaskOrchestration {
           this.reportHandoff(event.task_id);
           continue;
         }
-        if (!this.options.allows(taskOrigin(task), "deliver")) continue;
+        if (!this.canDeliver(task, sourceId)) continue;
       }
       if (!this.db.prepare("UPDATE lark_orchestration_outbox SET state='sending',attempted_at=? WHERE id=? AND state='queued'")
         .run(new Date().toISOString(), event.id).changes) continue;
       try {
         const sendKey = digest(event.id).slice(0, 50);
-        const sent = key ? this.options.sendFile?.(task.message_id, key, sendKey)
-          : this.options.send(task.message_id, event.body, sendKey);
+        const sent = key ? this.options.sendFile?.(sourceId, key, sendKey)
+          : this.options.send(sourceId, event.body, sendKey);
         const receipt = sent?.receipt;
         if (receipt) this.db.prepare("UPDATE lark_orchestration_outbox SET state='sent',receipt=? WHERE id=?").run(receipt, event.id);
       } catch (error) { this.options.report(error); }
@@ -551,12 +580,13 @@ export class TaskOrchestration {
       AND attempted_at<=? AND checks<3 AND (checked_at IS NULL OR checked_at<=?) ORDER BY rowid LIMIT 4`).all(cutoff, cutoff) as Event[];
     for (const event of uncertain) {
       const task = this.task(event.task_id);
+      const sourceId = event.reply_source_id ?? task.message_id;
       if (signal.aborted) return;
-      if (!this.options.allows(taskOrigin(task), "deliver")) continue;
+      if (!this.canDeliver(task, sourceId)) continue;
       this.db.prepare("UPDATE lark_orchestration_outbox SET checks=checks+1,checked_at=? WHERE id=?")
         .run(new Date().toISOString(), event.id);
       try {
-        const id = await this.options.readback(task.message_id, event.body, event.attempted_at, signal, event.file_key ?? undefined);
+        const id = await this.options.readback(sourceId, event.body, event.attempted_at, signal, event.file_key ?? undefined);
         if (signal.aborted) return;
         if (id) this.db.prepare("UPDATE lark_orchestration_outbox SET state='sent',receipt=? WHERE id=?").run(id, event.id);
       } catch (error) { if (!signal.aborted) this.options.report(error); }
@@ -569,14 +599,14 @@ export class TaskOrchestration {
       .all(resultId) as TaskArtifact[];
   }
 
-  private publishResult(eventId: string, task: Task, resultId: string, brief: string) {
+  private publishResult(eventId: string, task: Task, sourceId: number, resultId: string, brief: string) {
     const artifacts = this.frozen(resultId);
     const commits = artifacts.filter(item => item.commit).map(item => "Git: " + item.commit);
     const body = [brief, ...commits].filter(Boolean).join("\n");
-    if (body) this.notify(eventId, task.id, body);
+    if (body) this.notify(eventId, task.id, sourceId, body);
     for (const item of artifacts) if (item.bytes) this.db.prepare(
-      "INSERT OR IGNORE INTO lark_orchestration_outbox(id,task_id,body,state,artifact_id,artifact_name) VALUES(?,?,?,'queued',?,?)")
-      .run(eventId + ":" + item.name, task.id, "", resultId, item.name);
+      "INSERT OR IGNORE INTO lark_orchestration_outbox(id,task_id,reply_source_id,body,state,artifact_id,artifact_name) VALUES(?,?,?,?,'queued',?,?)")
+      .run(eventId + ":" + item.name, task.id, sourceId, "", resultId, item.name);
   }
 
   private queueReview(task: Task, sourceId: number, resultId: string, result: string) {
@@ -585,7 +615,7 @@ export class TaskOrchestration {
     this.setStatus(task.id, "awaiting_review");
     if (reviewer.engine === "requester") {
       if (this.options.allows(taskOrigin(task), "deliver")) this.publishResult("request-review:" + task.review_revision + ":" + resultId,
-        task, resultId, "任务 " + task.id + " · 待你验收\n" + result + "\n结果版本：" + resultId);
+        task, sourceId, resultId, "任务 " + task.id + " · 待你验收\n" + result + "\n结果版本：" + resultId);
     } else {
       this.enqueue(task, sourceId, "reviewer", reviewer, reviewerPrompt(reviewer.criteria, result), { resultId });
     }
@@ -635,7 +665,7 @@ export class TaskOrchestration {
           { resultId: job.parent_id!, resume: sessionId, proof, clarification: 1 });
           return;
         }
-        if (visible) this.publishResult(job.id, task, job.parent_id!, "任务 " + task.id + "\n" + resultLine(worker, "result").body
+        if (visible) this.publishResult(job.id, task, job.source_id, job.parent_id!, "任务 " + task.id + "\n" + resultLine(worker, "result").body
           + "\n\n复核：" + label + (explicit ? "\n" + verdict.body : "\n未取得可确认的验收结论。"));
         return;
       }
@@ -643,7 +673,7 @@ export class TaskOrchestration {
         .run(sessionId, proof ?? null, task.id);
       if (state !== "completed" || !text || artifactError) {
         this.setStatus(task.id, "blocked");
-        if (visible) this.notify(job.id, task.id, "任务 " + task.id + (artifactError
+        if (visible) this.notify(job.id, task.id, this.resultSource(job), "任务 " + task.id + (artifactError
           ? ` 的产物引用无法验证（${artifactError}），未交付或送审。`
           : " 未得到可交付的结果。不会自动重跑。"));
         return;
@@ -658,11 +688,11 @@ export class TaskOrchestration {
         this.setStatus(task.id, "awaiting_worker_clarification");
         if (job.clarification === 0 && sessionId && this.options.allows(taskOrigin(task), "execute")
           && !this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE task_id=? AND kind='worker' AND state='queued'").get(task.id)) {
-          this.enqueue(this.task(task.id), job.source_id, "worker", this.spec(task).worker,
+          this.enqueue(this.task(task.id), this.resultSource(job), "worker", this.spec(task).worker,
             "Clarify your existing result only; do not run tools or do new work. Say whether to submit it for review, conclude without review, or report a blocker. "
             + "Begin with Result: deliver, Result: done, or Result: blocked. Include the existing result and any intended artifact declarations.",
           { resultId: job.id, clarification: 1 });
-        } else if (visible) this.notify(job.id, task.id, "任务 " + task.id + " 尚未明确提交验收。已记录原回复，不会将它算作通过。\n" + output.body);
+        } else if (visible) this.notify(job.id, task.id, this.resultSource(job), "任务 " + task.id + " 尚未明确提交验收。已记录原回复，不会将它算作通过。\n" + output.body);
         return;
       }
       for (const item of artifacts) this.db.prepare("INSERT INTO lark_orchestration_artifacts VALUES(?,?,?,?,?)")
@@ -671,9 +701,9 @@ export class TaskOrchestration {
         .run(job.id, output.label === "blocked" ? "blocked" : "finished", task.id);
       const current = this.task(task.id);
       if (this.spec(current).reviewer && output.label === "deliver" && (output.body || artifacts.length)
-        && this.options.allows(taskOrigin(task), "execute")) this.queueReview(current, job.source_id, job.id, output.body);
+        && this.options.allows(taskOrigin(task), "execute")) this.queueReview(current, this.resultSource(job), job.id, output.body);
       else if (visible && (output.body || artifacts.length || this.spec(current).delivery === "worker_only"))
-        this.publishResult(job.id, task, job.id, this.spec(current).delivery === "worker_only"
+        this.publishResult(job.id, task, this.resultSource(job), job.id, this.spec(current).delivery === "worker_only"
           ? output.body || (artifacts.length ? "" : "Worker 未返回可交付的结果。") : "任务 " + task.id + "\n" + output.body);
     })();
     this.reportHandoff(job.task_id);
@@ -709,12 +739,9 @@ export class TaskOrchestration {
 
   // Keep the task's original delivery anchor. Only the current input may authorize outreach.
   workerRequestSource(jobId: string): number | undefined {
-    return this.db.prepare(`SELECT COALESCE((
-      SELECT s.source_id FROM lark_orchestration_jobs s
-      WHERE s.parent_id=j.id AND s.task_id=j.task_id AND s.kind='worker' AND s.state='accepted'
-      ORDER BY s.rowid DESC LIMIT 1), j.source_id)
-      FROM lark_orchestration_jobs j WHERE j.id=? AND j.kind='worker' AND j.state='submitted'
-        AND j.clarification=0`).pluck().get(jobId) as number | undefined;
+    const job = this.db.prepare(`SELECT id,task_id,source_id FROM lark_orchestration_jobs
+      WHERE id=? AND kind='worker' AND state='submitted' AND clarification=0`).get(jobId) as Job | undefined;
+    return job && this.resultSource(job);
   }
 
   async confirmActiveWorkerJob(jobId: string, generation: string, signal?: AbortSignal): Promise<boolean> {
@@ -879,7 +906,7 @@ export class TaskOrchestration {
           this.db.prepare("UPDATE lark_orchestration_jobs SET state='failed' WHERE id=? AND state='queued'").run(job.id);
           this.setStatus(task.id, job.kind === "reviewer" ? "awaiting_review" : "blocked");
           if (this.options.allows(taskOrigin(task), "deliver"))
-            this.notify(job.id + ":artifact", task.id, `任务 ${task.id} 无法准备输入或读取产物，未启动该回合。`);
+            this.notify(job.id + ":artifact", task.id, job.source_id, `任务 ${task.id} 无法准备输入或读取产物，未启动该回合。`);
           this.reportHandoff(task.id);
           continue;
         }
@@ -905,7 +932,7 @@ export class TaskOrchestration {
               this.db.prepare("UPDATE lark_orchestration_jobs SET state='failed' WHERE id=? AND state='submitted'").run(job.id);
               this.setStatus(task.id, job.kind === "reviewer" ? "awaiting_review" : "blocked");
               if (this.options.allows(taskOrigin(task), "deliver"))
-                this.notify(job.id + ":policy", task.id, "任务 " + task.id + " 的引擎无法确认原会话、工作区或执行权限，未启动。");
+                this.notify(job.id + ":policy", task.id, job.source_id, "任务 " + task.id + " 的引擎无法确认原会话、工作区或执行权限，未启动。");
             })();
             this.reportHandoff(task.id);
             continue;

@@ -7,7 +7,7 @@ import test from "node:test";
 import Fastify from "fastify";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { config, configuredTrustedExecutionEnabled, enqueueLarkCodexReply, larkCodexSessionKeyForMessage, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, saveConversationPersona, updateConversationExecutionSettings, uploadLarkStickers, type ExecutionEngine } from "@lark-agent/conversation-runtime";
+import { claimLarkCodexReply, stageTaskProgressReply, type LarkMessageRow, config, configuredTrustedExecutionEnabled, enqueueLarkCodexReply, larkCodexSessionKeyForMessage, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, saveConversationPersona, updateConversationExecutionSettings, uploadLarkStickers, type ExecutionEngine } from "@lark-agent/conversation-runtime";
 import { codexAppServer, larkAgentToolsMcpServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
 import { createRuntime } from "./index.js";
 import { buildLarkExecutionApprovalCard } from "@lark-agent/adapter-lark-cli";
@@ -465,6 +465,26 @@ test("delegation MCP uses the source identity and does not start before the orig
     finally { config.groupPrivacyEnforced = false; }
     const call = runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call", headers, payload });
     const approval = await waitFor(() => cards[0]);
+    // An independent, verified progress request can finish while the write card is still pending.
+    insert.run(3, "om_progress", now, now);
+    const db = runtime.store.db;
+    const query = () => db.prepare("SELECT * FROM lark_messages WHERE id=3").get() as LarkMessageRow;
+    db.prepare("UPDATE lark_messages SET content='@助手 最新进度',reply_to_message_id='om_task' WHERE id=3").run();
+    assert.equal(claimLarkCodexReply(3), true);
+    assert.equal(stageTaskProgressReply(query()), undefined);
+    db.prepare("UPDATE lark_messages SET listener_verified=1,reply_to_message_id='om_other' WHERE id=3").run();
+    assert.equal(stageTaskProgressReply(query()), undefined);
+    db.prepare("UPDATE lark_messages SET reply_to_message_id='om_task',content='继续执行' WHERE id=3").run();
+    assert.equal(stageTaskProgressReply(query()), undefined);
+    db.prepare("UPDATE lark_messages SET content='@助手 最新进度' WHERE id=3").run();
+    const afterCommit = db.transaction(() => stageTaskProgressReply(query()))();
+    assert.ok(afterCommit);
+    assert.equal(query().reply_status, "pending");
+    afterCommit();
+    assert.equal(query().reply_status, "sent");
+    assert.match(String(query().codex_reply), /等待授权/);
+    assert.equal(runtime.store.approval(approval)?.status, "pending");
+    assert.equal(cards.length, 1);
     runtime.tickPlugins();
     assert.equal(starts.length, 0);
     assert.equal((await runtime.app.inject({ method: "POST", url: `/v1/approvals/${approval}/approve`, headers: auth })).statusCode, 200);
@@ -705,5 +725,61 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     await client.close(); await app.app.close(); app.stop();
     if (oldExecutable === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = oldExecutable;
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a newer result retires a pending expansion and replaces stale foreground progress before delivery", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-task-update-"));
+  let prompt = "", release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const sent: string[] = [], cards: number[] = [];
+  const engine: ExecutionEngine = {
+    descriptor: { id: "fixture", label: "Fixture", models: [] }, supportsLarkMcp: true, supportsPolicy: () => true,
+    async open() { return { id: "fixture-session", close() {}, async run(text) {
+      prompt = text; await held; return { status: "completed", text: "仍然入队 0 条" };
+    } }; }
+  };
+  const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root,
+    trustedSenderIds: ["ou_owner"], approverId: "ou_owner", runtimeToken: "fixture-host-token",
+    executionEngines: [engine], taskOrchestrationEnabled: true, taskOrchestrationChatIds: ["oc_fixture"],
+    taskEngineHost: { supports: () => true, async call<T>() { return null as T; } },
+    approvalCardSender: (_id, card) => { cards.push(card.approvalId); return { ok: true, messageId: "om_task_card" }; },
+    approvalCardUpdater: () => {},
+    textReplySender: (_id, text) => { sent.push(text); return { ok: true, messageId: "om_reply", chatId: "oc_fixture", messageAt: null, messageType: "text" }; },
+    reactionSender: () => ({ ok: true }) });
+  try {
+    const db = runtime.store.db, now = new Date().toISOString(), task = randomUUID(), job = randomUUID();
+    const insert = db.prepare(`INSERT INTO lark_messages(id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,
+      content,mentioned,reply_trigger,reply_status,codex_status,raw_json,received_at,created_at)
+      VALUES(?,?,'oc_fixture','group','ou_requester','user','text',?,1,'mention','skipped','skipped','{}',?,?)`);
+    insert.run(1, "om_first", "开始处理", now, now);
+    assert.equal(updateConversationExecutionSettings("oc_fixture", { engineId: "fixture", model: null }), "ok");
+    insert.run(2, "om_next", "查明原因并处理", now, now);
+    const policy = createHash("sha256").update(JSON.stringify([root, "ou_owner", false, configuredTrustedExecutionEnabled()])).digest("hex");
+    db.prepare(`INSERT INTO lark_orchestration_tasks(id,message_id,chat_id,sender_id,trusted,policy,spec,status)
+      VALUES(?,1,'oc_fixture','ou_requester',0,?,?,'running')`).run(task, policy, JSON.stringify({ worker: { engine: "claude" } }));
+    assert.equal(enqueueLarkCodexReply(2), true);
+    const token = (await waitFor(() => prompt || undefined)).match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
+    const secret = larkAgentToolsMcpServer()?.env.find(e => e.name === "LARK_AGENT_MCP_TOKEN")?.value;
+    assert(token && secret);
+    const pending = runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call",
+      headers: { authorization: "Bearer " + secret }, payload: { tool: "lark_task_orchestration", contextToken: token,
+        input: { action: "follow_up", taskId: task, text: "核查后补交", expandsScope: true, expectedRevision: 1 } } });
+    const approval = await waitFor(() => cards[0]);
+    db.prepare(`INSERT INTO lark_orchestration_jobs(id,task_id,source_id,kind,route,prompt,state,result)
+      VALUES(?,?,1,'worker','{}','fixture','completed','Result: blocked')`).run(job, task);
+    db.prepare("UPDATE lark_orchestration_tasks SET current_result=?,status='blocked',task_revision=2 WHERE id=?").run(job, task);
+    db.prepare(`INSERT INTO lark_orchestration_outbox(id,task_id,reply_source_id,body,state,receipt,attempted_at)
+      VALUES(?,?,1,'已入队 656 条，另有缺口','sent','om_report',?)`).run(job, task, now);
+    runtime.expireApprovals();
+    assert.equal(runtime.store.approval(approval)?.status, "failed");
+    assert.equal(JSON.parse((await pending).json().text).status, "failed");
+    release();
+    const answer = await waitFor(() => sent[0]);
+    assert.match(answer, /未追加执行[\s\S]*656 条/);
+    assert.doesNotMatch(answer, /入队 0 条/);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM lark_orchestration_jobs").pluck().get(), 1);
+  } finally {
+    release(); await runtime.app.close(); runtime.stop(); fs.rmSync(root, { recursive: true, force: true });
   }
 });

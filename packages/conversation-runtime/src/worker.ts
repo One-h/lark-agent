@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { defaultLarkAcknowledgeReactionEmoji, isLarkReactionEmojiType, larkReactionEmojiTypes } from "@lark-agent/adapter-lark-cli";
 import { config, db, getAppSettings, larkReactionSender, nowIso, type LarkMessageRow } from "./context.js";
 import { ensureOwnerMentionAssist, observeOwnerAssistContext, ownerMentionAssistSettings, ownerAssistSourceAllowed } from "./ownerMentionAssist.js";
-import { appendOwnerAssistContext, claimLarkCodexReply, decideLarkExecutionApprovalFromCard, scheduleLarkCodexReply, stageGroupModelCommandReply } from "./responder.js";
+import { appendOwnerAssistContext, claimLarkCodexReply, decideLarkExecutionApprovalFromCard, scheduleLarkCodexReply, stageTaskProgressReply, stageGroupModelCommandReply } from "./responder.js";
 import { parseGroupModelCommand, applyGroupModelCommand } from "./groupModelCommand.js";
 import { applyLarkRoute } from "./runtimeHooks.js";
 import { backfillLarkContactsFromMessageMentions, upsertLarkContactsFromMentions } from "./contacts.js";
@@ -378,12 +378,14 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
     if (insert.changes > 0 && shouldRespond && messageId) {
       const persisted = db.prepare("SELECT * FROM lark_messages WHERE message_id=?").get(messageId) as LarkMessageRow;
       if (ownerMentioned) ensureOwnerMentionAssist(persisted);
-      if (claimLarkCodexReply(persisted.id)) queuedId = persisted.id;
-      else db.prepare("UPDATE lark_messages SET reply_status='skipped' WHERE id=? AND codex_status='skipped' AND reply_status='pending'").run(persisted.id);
+      if (claimLarkCodexReply(persisted.id)) {
+        deliverCommand = stageTaskProgressReply(persisted);
+        if (!deliverCommand) queuedId = persisted.id;
+      } else db.prepare("UPDATE lark_messages SET reply_status='skipped' WHERE id=? AND codex_status='skipped' AND reply_status='pending'").run(persisted.id);
     }
     return { insert, queuedId, externallyRouted: routed, shouldRespond };
   })();
-  if (modelCommand) { deliverCommand?.(); return; }
+  if (modelCommand || deliverCommand) { deliverCommand?.(); return; }
   if (insert.changes === 0) {
     const keyColumn = messageId ? "message_id" : "event_id";
     const keyValue = messageId ?? eventId;
