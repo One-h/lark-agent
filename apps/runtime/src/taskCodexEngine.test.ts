@@ -28,7 +28,7 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>): Pro
   }
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, options: { unarchiveError?: string } = {}) {
   const root = mkdtempSync("/tmp/lark-task-codex-");
   const socketPath = path.join(root, "c.sock");
   const server = http.createServer();
@@ -45,7 +45,14 @@ async function fixture(t: TestContext) {
     socket.on("message", data => {
       const call = JSON.parse(data.toString()) as Call;
       if (call.method === "initialize" || call.method === "thread/unsubscribe") reply(call, {});
-      else if (call.method === "thread/archive" || call.method === "thread/unarchive") { archiveCalls.push(call); reply(call, {}); }
+      else if (call.method === "thread/archive" || call.method === "thread/unarchive") {
+        archiveCalls.push(call);
+        if (call.method === "thread/unarchive" && options.unarchiveError) {
+          send({ id: call.id, error: { code: -32600, message: options.unarchiveError } });
+        } else {
+          reply(call, {});
+        }
+      }
       else if (!call.method) serverResponses.push(call);
       else if (call.method !== "initialized") calls.push(call);
     });
@@ -468,4 +475,22 @@ test("retained host accepts valid explicit Codex task models when no static allo
     });
     assert.deepEqual(snapshot.status, { state: "finished", sessionId: "task-thread-terra", result: { status: "completed", text: "Result: done\nok" } });
   } finally { await host.close(); }
+});
+
+test("Codex resume proceeds when thread/unarchive reports no archived rollout and still fails closed on unexpected errors", { timeout: 10_000 }, async t => {
+  const f = await fixture(t, { unarchiveError: "no archived rollout found for thread id resumed-unarchived" });
+  const engine = createTaskCodexEngine(f.client);
+  const opening = engine.open({ sessionId: "resumed-unarchived", model: null, policy: larkExecutionPolicy(f.root, true), signal: new AbortController().signal });
+  f.read(await f.nth("thread/read"), "resumed-unarchived");
+  f.thread(await f.nth("thread/resume"), "resumed-unarchived");
+  const session = await opening;
+  assert.equal(session.id, "resumed-unarchived");
+  session.close();
+
+  const f2 = await fixture(t, { unarchiveError: "database locked" });
+  const engine2 = createTaskCodexEngine(f2.client);
+  await assert.rejects(
+    engine2.open({ sessionId: "resumed-locked", model: null, policy: larkExecutionPolicy(f2.root, true), signal: new AbortController().signal }),
+    /database locked/
+  );
 });

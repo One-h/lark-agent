@@ -186,7 +186,7 @@ export function createTaskCodexEngine(baseClient: CodexAppServerClient, models: 
             await client.requestIfRunning("thread/unarchive", { threadId: sessionId }, rpcTimeout);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            if (!/not archived|already active/i.test(message)) throw error;
+            if (!/not archived|already active|no archived rollout/i.test(message)) throw error;
           }
           const existing = await client.requestIfRunning<{ thread?: NativeThread }>("thread/read", { threadId: sessionId, includeTurns: false }, rpcTimeout);
           if (existing?.thread?.id !== sessionId || !sameDirectory(existing.thread.cwd, cwd)) {

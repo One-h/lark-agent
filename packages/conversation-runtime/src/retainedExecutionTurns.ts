@@ -16,6 +16,7 @@ type Status = { state: "starting" } | { state: "active"; sessionId: string }
   | { state: "failed"; sessionId: string | null; diagnostic?: AcpFailure }
   | { state: "acknowledged"; sessionId: string | null };
 type Turn = {
+  id: string;
   engineId: string;
   status: Status;
   controller: AbortController;
@@ -44,7 +45,7 @@ export class RetainedExecutionTurns {
       throw new Error("Execution host is at capacity");
     }
     const turn: Turn = {
-      engineId: engine.descriptor.id, status: { state: "starting" }, controller: new AbortController(),
+      id, engineId: engine.descriptor.id, status: { state: "starting" }, controller: new AbortController(),
       events: [], retainedTextChars: 0, sequence: 0, approvals: new Map(), inputs: new Map(), done: Promise.resolve()
     };
     this.turns.set(id, turn);
@@ -102,7 +103,7 @@ export class RetainedExecutionTurns {
     const turn = this.turns.get(id);
     if (!turn) {
       if (this.turns.size >= this.limits.rememberedIds) return false;
-      this.turns.set(id, { engineId: "", status: { state: "acknowledged", sessionId: null }, controller: new AbortController(),
+      this.turns.set(id, { id, engineId: "", status: { state: "acknowledged", sessionId: null }, controller: new AbortController(),
         events: [], retainedTextChars: 0, sequence: 0, approvals: new Map(), inputs: new Map(), done: Promise.resolve() });
       return true;
     }
@@ -188,6 +189,10 @@ export class RetainedExecutionTurns {
       }, images);
       terminal = { state: "finished", sessionId: session.id, result };
     } catch (error) {
+      if (!turn.controller.signal.aborted) {
+        const reason = error instanceof Error ? error.message : String(error ?? "unknown");
+        console.warn(`[retained-turn] failed id=${turn.id} engine=${engine.descriptor.id} error=${reason.replace(/\s+/g, " ").slice(0, 240)}`);
+      }
       terminal = { state: "failed", sessionId: session?.id ?? null,
         ...(!turn.controller.signal.aborted && error instanceof AcpExecutionError && { diagnostic: error.diagnostic }) };
     }

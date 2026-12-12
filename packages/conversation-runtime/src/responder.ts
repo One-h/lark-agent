@@ -2608,7 +2608,7 @@ async function unarchiveLarkThread(threadId: string): Promise<void> {
     await codexAppServer.request("thread/unarchive", { threadId }, 10_000);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!/not archived|already active/i.test(message)) {
+    if (!/not archived|already active|no archived rollout/i.test(message)) {
       throw error;
     }
   }
