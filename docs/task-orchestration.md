@@ -1,6 +1,6 @@
 # Delegated Tasks
 
-The optional task-orchestration plugin adds an authenticated `lark_task_orchestration` tool to the existing Lark MCP catalog. Simple Q&A or short foreground replies are answered directly; tasks that go beyond direct Q&A and require multi-step execution to produce an independent deliverable or conclusion (such as research, data reconciliation/reports, code investigation/changes, independent verification, parallel work, or a more suitable engine) default to delegation (`delivery: "worker_only"` when a single Worker delivers directly). Explicit engine assignments and requests not to delegate take precedence. Follow-ups go to the original Worker. The scheduler does not classify requests or relax permissions.
+The optional task-orchestration plugin adds an authenticated `lark_task_orchestration` tool to the existing Lark MCP catalog. Simple Q&A or short foreground replies are answered directly; tasks that go beyond direct Q&A and require multi-step execution to produce an independent deliverable or conclusion (such as research, data reconciliation/reports, code investigation/changes, independent verification, parallel work, or a more suitable engine) default to delegation (`delivery: "worker_only"` when a single Worker delivers directly). Explicit engine assignments and requests not to delegate take precedence. Follow-ups go to the original Worker when the task can be resumed. The scheduler does not classify requests or relax permissions.
 
 ## Pilot Setup
 
@@ -21,6 +21,23 @@ The optional task-orchestration plugin adds an authenticated `lark_task_orchestr
 - **Recovery and posting:** the runtime reattaches by the original host generation and dispatch ID. An uncertain start or input is not replayed. A started reply without a receipt is checked by exact Feishu readback rather than resent. Group privacy and source identity are checked before dispatch and posting. Review state and delivery are separate.
 
 Use the task tool's list action to obtain the current revision before a write. Concurrent changes, stale approval and old review callbacks are fenced by their versions. An old command with the same input can be read back without submitting it again.
+
+## Unconfirmed execution
+
+When `list` reports `uncertain`, read `reason`, `message`, `canFollowUp`, `canRetry` and `suggestedAction`.
+A changed host generation, a missing or mismatched snapshot, an unavailable receipt and an
+unconfirmed follow-up have distinct reasons. Older rows without evidence report
+`execution_unconfirmed`. A sent notification only confirms delivery of that notification.
+
+For a status request, check the underlying records independently within the current user's
+scope. If delegation is needed, send a new read-only verification goal with the relevant
+identifiers and an explicit prohibition on writes. Do not resubmit the original goal.
+The usual authorization and access checks apply.
+
+A native confirmation for an unresumable task can release a matching error receipt only.
+The original command never reaches the worker queue. If a client shows a generic rejection,
+check `lark_approval_status` in the same turn. It separates `toolFailures` from approval
+`outcomes`. Only a recorded human rejection establishes a manual refusal.
 
 ## Operator Readback
 

@@ -167,7 +167,7 @@ export function listLarkMcpTools(includeHostCapabilities: boolean) {
   const inputSchema = (input: Record<string, unknown>) => ({ type: "object", additionalProperties: false,
     properties: { context_token: { type: "string", pattern: "^[A-Za-z0-9_-]{32}$" }, input }, required: ["context_token", "input"] });
   return [
-    { name: approvalStatusToolName, description: "读取当前飞书回合的实际审批结果，区分超时、人工拒绝、策略拦截和失效；不授予权限。",
+    { name: approvalStatusToolName, description: "读取当前飞书回合的实际审批结果与工具预检错误，区分超时、人工拒绝、策略拦截和系统异常。",
       inputSchema: inputSchema({ type: "object", properties: {}, additionalProperties: false }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } },
     { name: conversationExecutionToolName, description: conversationExecutionDescription,
@@ -241,6 +241,9 @@ type PreparedLarkCodexMessage = {
   activityVersion: number;
 };
 
+type McpPreflightFailure = {
+  reason: string; message: string; canFollowUp?: boolean; canRetry?: boolean; suggestedAction?: string;
+};
 type ActiveLarkCodexRun = {
   socketRecovery?: { requests: Set<string>; restored: boolean; terminalRead?: "pending" | "complete" };
   executionConfig: LarkExecutionConfig;
@@ -271,6 +274,7 @@ type ActiveLarkCodexRun = {
   pendingSteers: number;
   hostToolCalls: Set<AbortController>;
   pendingApprovalIds: Set<number>;
+  mcpFailures?: (McpPreflightFailure & { messageId: number; tool: string })[];
   approvalAudit: Map<string, ExecutionApprovalAudit & { messageId: number | null }>;
   authRetryAttempted: boolean;
   authRecovering: boolean;
@@ -3752,7 +3756,9 @@ export function readLarkMcpApprovalStatus(context: NonNullable<ReturnType<typeof
     approved: "本轮有操作获批，不表示全部操作获批或已成功执行。",
     pending: "本轮有申请仍在等待审批。"
   };
-  return { success: true, text: JSON.stringify({ outcomes: [...statuses].filter(status => Object.hasOwn(messages, status))
+  const toolFailures = run?.mcpFailures?.filter(entry => entry.messageId === context.larkMessageId)
+    .map(({ messageId, ...failure }) => failure);
+  return { success: true, text: JSON.stringify({ ...(toolFailures?.length && { toolFailures }), outcomes: [...statuses].filter(status => Object.hasOwn(messages, status))
     .map(status => ({ status, message: messages[status] })) }) };
 }
 
@@ -3868,7 +3874,7 @@ function handleLarkMcpConfirmation(request: CodexAppServerRequest): boolean {
     || Object.keys(tool).some(key => !["context_token", "input"].includes(key)) || !("input" in tool)
     || typeof tool.context_token !== "string" || !config.larkAgentRuntimeUrl || !config.larkAgentMcpToken
     || typeof params.threadId !== "string" || typeof params.turnId !== "string") {
-    respond(false);
+    codexAppServer.rejectRequest(request.id, -32602, JSON.stringify({ reason: "invalid_confirmation", message: "工具确认参数或配置无效。" }));
     return true;
   }
   const contextToken = tool.context_token;
@@ -3876,21 +3882,48 @@ function handleLarkMcpConfirmation(request: CodexAppServerRequest): boolean {
   const run = [...activeLarkCodexRuns.values()].find(candidate => candidate.threadId === params.threadId && candidate.turnId === turnId);
   const context = getLarkMcpToolContext(contextToken);
   if (!run || !context?.native || context.turnId !== turnId || context.native !== approvalRunMember(run)) {
-    respond(false);
+    codexAppServer.rejectRequest(request.id, -32000, JSON.stringify({ reason: "turn_inactive", message: "工具确认与当前回合不匹配。" }));
     return true;
   }
   const controller = new AbortController();
   run.hostToolCalls.add(controller);
+  const toolName = meta.tool_name;
+  const remember = (diagnostic: McpPreflightFailure) => {
+    const failures = run.mcpFailures ??= [];
+    failures.push({ messageId: context.larkMessageId, tool: toolName, ...diagnostic });
+    if (failures.length > 8) failures.shift();
+  };
+  const fail = (diagnostic: McpPreflightFailure) => {
+    remember(diagnostic);
+    // The native confirmation protocol has no reason field on decline. Keep a
+    // turn-scoped copy for clients that replace JSON-RPC errors with generic text.
+    codexAppServer.rejectRequest(request.id, -32000, JSON.stringify(diagnostic));
+  };
   void (async () => {
     try {
       const response = await postHostJson(new URL("/v1/internal/mcp/tools/approve", config.larkAgentRuntimeUrl).href, {
         tool: meta.tool_name, input: tool.input, contextToken, threadId: params.threadId, turnId
       }, { authorization: `Bearer ${config.larkAgentMcpToken}` }, controller.signal);
-      const body = JSON.parse(response.body) as { approved?: boolean };
+      const body = JSON.parse(response.body) as { approved?: boolean; approvalStatus?: string;
+        diagnosticOnly?: boolean; diagnostic?: McpPreflightFailure };
       const live = getLarkMcpToolContext(contextToken);
-      respond(response.ok && body.approved === true && !controller.signal.aborted && live?.native === context.native && live?.turnId === turnId);
+      if (controller.signal.aborted || live?.native !== context.native || live?.turnId !== turnId)
+        return fail({ reason: "turn_inactive", message: "原回合已失效，未放行操作。" });
+      if (response.ok && body.approved === true) return respond(true);
+      if (response.ok && toolName === "lark_task_orchestration" && body.diagnosticOnly === true
+        && body.diagnostic?.canFollowUp === false && body.diagnostic.canRetry === false) {
+        remember(body.diagnostic);
+        return respond(true); // Only release the bound, non-executable error receipt.
+      }
+      if (body.approvalStatus === "rejected") return respond(false);
+      if (body.approvalStatus === "blocked" || body.approvalStatus === "expired" || body.approvalStatus === "failed")
+        return fail({ reason: body.approvalStatus, message: new LarkApprovalError(body.approvalStatus).message });
+      if (toolName === "lark_task_orchestration" && body.diagnostic) return fail(body.diagnostic);
+      if (response.status === 403) return fail({ reason: "access_denied", message: "当前身份无权使用此工具。" });
+      if (response.status === 400) return fail({ reason: "invalid_input", message: "工具参数无效，请核对输入。" });
+      fail({ reason: "preflight_failed", message: "工具预检未通过，未确认人工拒绝。请先核查操作状态。" });
     } catch {
-      respond(false);
+      fail({ reason: "preflight_unavailable", message: "无法获取工具预检结果，请核查状态，勿重复提交。" });
     } finally { run.hostToolCalls.delete(controller); }
   })().catch(() => console.warn("lark_mcp_confirmation_callback_failed"));
   return true;

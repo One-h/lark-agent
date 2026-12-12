@@ -47,7 +47,7 @@ import { approvalPlanToolName, confirmExternalLarkMcpTurn, confirmExternalLarkNa
   approvalStatusToolName, boundedReadNamespace, hasWholeTurnReadScope, readLarkMcpApprovalStatus, supplementalReadScope, wholeTurnScope } from "@lark-agent/conversation-runtime";
 import { McpApprovalBridge, mcpApprovalKey } from "./mcpApprovalBridge.js";
 import { ForgeHostReceipts } from "./forgeHostReceipts.js";
-import { TaskOrchestration, taskCommand, taskInputSchema, type TaskEngineHost, type TaskOrigin } from "./plugins/taskOrchestration.js";
+import { TaskCommandError, TaskOrchestration, taskCommand, taskInputSchema, type TaskEngineHost, type TaskOrigin } from "./plugins/taskOrchestration.js";
 import { registerTaskOrchestrationReadRoutes } from "./plugins/taskOrchestrationReadRoutes.js";
 import { TaskArtifacts } from "./plugins/taskArtifacts.js";
 import { RetainedExecutionClient } from "@lark-agent/conversation-runtime";
@@ -1081,6 +1081,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       listenerRunning, approvalListenerRunning, dependencies: { larkCli },
       activeTurns: larkCodexAppServerStatus().activeTurns,
       activeOwnerAssists: activeOwnerAssistRequests(),
+      activeTaskJobs: taskOrchestration?.activeJobCount() ?? 0,
       delivery: {
         pendingText: (store.db.prepare("SELECT count(*) AS count FROM lark_messages WHERE reply_status='pending' AND reply_delivery_text IS NOT NULL").get() as { count: number }).count,
         failedText: (store.db.prepare("SELECT count(*) AS count FROM lark_messages WHERE reply_status='failed' AND reply_delivery_text IS NOT NULL").get() as { count: number }).count
@@ -1360,8 +1361,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     request.raw.once("aborted", aborted); reply.raw.once("close", closed);
     if (request.raw.aborted) controller.abort();
     try { return await callback(controller.signal); }
-    catch (error) { return reply.code(409).send({ error: error instanceof Error ? error.message : String(error),
-      ...(error instanceof LarkApprovalError ? { approvalStatus: error.status } : {}) }); }
+    catch (error) {
+      if (error instanceof TaskCommandError)
+        return reply.code(409).send({ error: JSON.stringify(error.diagnostic), diagnostic: error.diagnostic });
+      return reply.code(409).send({ error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof LarkApprovalError ? { approvalStatus: error.status } : {}) });
+    }
     finally { request.raw.off("aborted", aborted); reply.raw.off("close", closed); }
   };
   const capabilityRoute = async (request: FastifyRequest, reply: FastifyReply) => {
@@ -1394,6 +1399,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         "Dispatch records the goal, constraints, deliverables, resources and Worker; the existing skill controls worktree use. " +
         "Read list for the current revision before an update. Follow up with the original Worker; reserve rework for an explicit agent decision " +
         "within an unused preauthorized allowance. Only use accept or amend_review for the requester's explicit instruction. " +
+        "The follow-up rule excludes uncertain tasks. Verify their status independently with read-only checks. Never replay them. " +
         "When the Worker alone will answer the user's request and there is no separate review, set delivery to worker_only. " +
         "After admission, finish the foreground without a public answer: the progress card shows the handoff and the Worker delivers. " +
         "For independent subtasks or reviews, omit delivery and continue your own analysis or synthesis. The runtime handles the dispatch receipt.",
@@ -1522,7 +1528,9 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (payload.tool === "lark_task_orchestration") {
       if (!taskOrchestration) return reply.code(404).send({ error: "Task orchestration is disabled" });
       return withToolConnection(request, reply, async requestSignal => {
-        const parsed = taskCommand.parse(payload.input);
+        const input = taskCommand.safeParse(payload.input);
+        if (!input.success) return reply.code(400).send({ error: "无效的任务参数。" });
+        const parsed = input.data;
         const source = taskSource(context.larkMessageId);
         if (!source?.sender_id || source.sender_id !== context.senderId || source.chat_id !== context.chatId)
           throw new Error("Task source is no longer current");
@@ -1538,7 +1546,9 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         const run = async (signal: AbortSignal, beforeCommit?: (signal: AbortSignal) => Promise<void>) => {
           const lifetime = AbortSignal.any([signal, runtimeClosing.signal]);
           const active = async () => !lifetime.aborted && current() && await confirmContext() && current();
-          if (!await active()) throw new Error("The original task request is no longer active");
+          if (!taskAllowed(origin))
+            throw new TaskCommandError({ reason: "task_access_denied", message: "当前会话无权使用任务委托。" });
+          if (!await active()) throw new TaskCommandError({ reason: "turn_inactive", message: "原回合已失效。" });
           const result = await taskOrchestration.command(origin, parsed, async intent => {
             if (origin.trusted) return "approved";
             if (!approverId || !current()) return "failed";
@@ -1558,9 +1568,27 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
             if (beforeCommit) await beforeCommit(lifetime);
             return active();
           });
+          if (beforeCommit && "status" in result && (result.status === "rejected" || result.status === "expired"))
+            throw new LarkApprovalError(result.status);
           return result;
         };
-        if (prepare) return { approved: await mcpApprovals.prepare(key, requestSignal, run) };
+        if (prepare) {
+          // Native Codex flattens even JSON-RPC errors during confirmation into a
+          // user rejection. For terminal tasks only, stage the fixed error as the
+          // entire result of the matching call. No command remains to execute.
+          let diagnostic: TaskCommandError["diagnostic"] | undefined;
+          const ready = await mcpApprovals.prepare(key, requestSignal, async (signal, release) => {
+            try { return await run(signal, release); }
+            catch (error) {
+              if (error instanceof TaskCommandError && error.diagnostic.canFollowUp === false) {
+                diagnostic = error.diagnostic;
+                await release(signal);
+              }
+              throw error;
+            }
+          });
+          return ready && diagnostic ? { approved: false, diagnosticOnly: true, diagnostic } : { approved: ready };
+        }
         const result = await (mcpApprovals.take(key, requestSignal) ?? run(requestSignal));
         return { success: true, text: JSON.stringify(result) };
       });

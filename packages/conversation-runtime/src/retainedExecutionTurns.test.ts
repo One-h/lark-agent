@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
@@ -116,6 +116,7 @@ test("retained steering survives a new subscriber and settles before the termina
       const snapshot = await attach();
       return snapshot.status.state === "active" ? snapshot : undefined;
     });
+    assert.equal(host.unacknowledgedTurns, 1);
     assert.deepEqual(active.inputs, []);
     await assert.rejects(steer("invalid/id", "first"), { status: 400 });
     await assert.rejects(client.call({ ...identity, generation: randomUUID(), method: "steer", inputId: "first", text: "first" }), { status: 409 });
@@ -149,13 +150,53 @@ test("retained steering survives a new subscriber and settles before the termina
     assert.deepEqual(await steer("uncertain", "duplicate"), { id: "uncertain", state: "uncertain" });
     assert.deepEqual(await steer("idle", "duplicate"), { id: "idle", state: "notAccepted" });
     assert.deepEqual(submitted, ["first", "uncertain", "idle"]);
+    assert.equal(host.unacknowledgedTurns, 1, "terminal receipt must survive until acknowledged");
     assert.deepEqual(await recovered.call({ ...identity, method: "acknowledge" }), { acknowledged: true });
+    assert.equal(host.unacknowledgedTurns, 0);
     assert.deepEqual((await attach(active.sequence)).inputs, finished.inputs);
   } finally {
     result.resolve({ status: "cancelled" });
     first.resolve("injected");
     uncertain.resolve("idle");
     await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("engine host refuses shutdown during execution and until its receipt is acknowledged", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync("/tmp/lark-stop-");
+  const socketPath = path.join(root, "engine.sock"), token = randomBytes(32).toString("hex");
+  const child = spawn(process.execPath, ["--import", "tsx", "apps/runtime/src/engineHost.ts"], {
+    env: { PATH: process.env.PATH, LARK_AGENT_ENGINE_HOST_SOCKET: socketPath, LARK_AGENT_ENGINE_HOST_TOKEN: token,
+      LARK_AGENT_WORKSPACE_ROOT: root, LARK_AGENT_DSH_ACP_NATIVE_LAUNCHER: launcher(root, "dsh", false),
+      LARK_AGENT_DSH_ACP_RESTRICTED_LAUNCHER: launcher(root, "dsh", true) }, stdio: ["ignore", "ignore", "pipe"]
+  });
+  const exited = once(child, "exit");
+  let warnings = "";
+  child.stderr.on("data", data => { warnings += data; });
+  try {
+    await eventually(async () => existsSync(socketPath) || undefined);
+    const client = new RetainedExecutionClient({ socketPath, token, engineIds: ["dsh"] });
+    const { generation } = await client.call<{ generation: string }>({ method: "status" });
+    const ref = { generation, id: "check-shutdown" };
+    await client.call({ ...ref, method: "start", engineId: "dsh", model: null, sessionId: null,
+      trusted: false, text: "fixture", images: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }] });
+    const attach = () => client.call<Snapshot>({ ...ref, method: "attach", afterSequence: 0 });
+    const permission = await eventually(async () => (await attach()).approvals[0]);
+    child.kill("SIGTERM");
+    await eventually(async () => warnings.includes("shutdown deferred") || undefined);
+    assert.equal((await attach()).status.state, "active");
+    warnings = "";
+    await client.call({ ...ref, method: "answerApproval", requestId: permission.id, allow: true });
+    await eventually(async () => (await attach()).status.state === "finished" || undefined);
+    child.kill("SIGINT");
+    await eventually(async () => warnings.includes("shutdown deferred") || undefined);
+    assert.deepEqual(await client.call({ ...ref, method: "acknowledge" }), { acknowledged: true });
+    child.kill("SIGTERM");
+    assert.equal((await exited)[0], 0);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
     rmSync(root, { recursive: true, force: true });
   }
 });

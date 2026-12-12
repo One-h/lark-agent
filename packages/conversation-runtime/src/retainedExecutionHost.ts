@@ -144,7 +144,7 @@ export async function listenRetainedExecutionHost(options: {
       if (call.method === "status") {
         const fixedAvailable = pinnedWorkspace(options.workspace, fixedWorkspace);
         const fixed = capabilities(fixedAvailable && options.workspace, false);
-        return send(200, { generation: hostGeneration, workspace: options.workspace,
+        return send(200, { generation: hostGeneration, workspace: options.workspace, unacknowledgedTurns: turns.unacknowledgedCount,
           engines: fixed.map(engine => fixedAvailable && supportsForegroundMcp(engine.id)
             ? { ...engine, foregroundLarkTools: true, foregroundMediaTools: Boolean(options.foregroundMediaMcpServer) } : engine),
           taskWorkspaces: [{ cwd: options.workspace, engines: fixed }, ...[...taskWorkspaces].flatMap(([cwd, identity]) => {
@@ -230,6 +230,7 @@ export async function listenRetainedExecutionHost(options: {
     });
   });
   return {
+    get unacknowledgedTurns() { return turns.unacknowledgedCount; },
     async close() {
       foregroundTurns.clear();
       const closed = new Promise<void>(resolve => server.close(() => resolve()));

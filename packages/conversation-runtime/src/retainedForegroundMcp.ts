@@ -1,6 +1,9 @@
 import { createHmac } from "node:crypto";
 
 export const larkTaskDispatchGuidance =
+  "追问已有任务时先用 list 核对状态。若为 uncertain 或 canFollowUp=false，禁止 follow_up 和重放原操作。" +
+  "用户要求查证时，按当前授权独立只读核查，必要时新建仅核查的 dispatch，明确对象和禁止写入，不复制原执行指令。" +
+  "无查看权限时说明缺口。deliveryStatus 仅表示通知投递。以下续接规则仅适用于可续接任务。\n" +
   "简单问答或只需当前会话简短处理的请求直接答；凡是超出直接问答、需要多步执行并产出独立交付物或结论的任务（如调研、数据核对出表、代码排查与修改、独立查证、并行分工或换引擎更合适），优先在原任务范围内下派，单 Worker 直接交付时设 delivery=\"worker_only\"。" +
   "用户指定执行引擎或要求不下派时，按用户要求处理；未指定引擎时选已知可用且适合的引擎。" +
   "已有任务的补充交给原 Worker。下派不意味着额外加验收或扩大授权。";
@@ -37,7 +40,7 @@ export function retainedTaskMcpPrompt(text: string, controlKey: string, generati
 
 export function larkMcpToolsInstruction(token?: string, trusted = false): string {
   if (!token) return "";
-  const outcome = trusted ? "用户要求调整会话引擎或模型时，用 lark_conversation_execution 查询和设置；要求查询、开启或退出当前话题续聊时，用 lark_topic_enrollment 操作，均以工具读回的配置为准。" : "工具仅返回 declined 或「用户拒绝」而没有明确来源时，用 lark_approval_status（input={}）核实结果。超时没有人工决定；可交付已完成的部分。仅在确认人工拒绝时称为人工拒绝。";
+  const outcome = trusted ? "用户要求调整会话引擎或模型时，用 lark_conversation_execution 查询和设置；要求查询、开启或退出当前话题续聊时，用 lark_topic_enrollment 操作，均以工具读回的配置为准。" : "工具预检异常、仅返回 declined 或「用户拒绝」而没有明确来源时，用 lark_approval_status（input={}）核实 toolFailures 和审批记录。超时没有人工决定；可交付已完成的部分。仅在确认人工拒绝时称为人工拒绝。";
   return `发布、PR 评审、Issue 分析、待办、飞书消息等能力通过 lark_tools MCP 直接调用。工具参数使用本轮 context_token=${token}，业务参数放在 input 内；令牌不可对外展示，不使用历史令牌。任务计划只用于安排工作，不是工具调用的前置步骤。按实际工具结果继续，不把未执行说成已完成。${outcome}\n若有 lark_task_orchestration：${larkTaskDispatchGuidance}`;
 }
 

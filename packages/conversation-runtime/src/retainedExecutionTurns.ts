@@ -36,11 +36,15 @@ export class RetainedExecutionTurns {
 
   constructor(private readonly limits = { turns: 64, eventsPerTurn: 512, rememberedIds: 16_384 }) {}
 
+  get unacknowledgedCount() {
+    return [...this.turns.values()].filter(turn => turn.status.state !== "acknowledged").length;
+  }
+
   start(id: string, engine: ExecutionEngine, options: OpenOptions, text: string, duration?: number, images?: EngineImage[]): void {
     if (this.stopping) throw new Error("Execution host is stopping");
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(id) || this.turns.has(id)) throw new Error("Invalid or existing execution turn ID");
     if (this.turns.size >= this.limits.rememberedIds
-      || [...this.turns.values()].filter(turn => turn.status.state !== "acknowledged").length >= this.limits.turns) {
+      || this.unacknowledgedCount >= this.limits.turns) {
       throw new Error("Execution host is at capacity");
     }
     const turn: Turn = {
