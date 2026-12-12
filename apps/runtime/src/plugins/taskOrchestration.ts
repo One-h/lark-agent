@@ -43,7 +43,7 @@ type Job = {
 type Task = {
   id: string; message_id: number; chat_id: string; sender_id: string; trusted: number; policy: string;
   spec: string; worker_session: string | null; worker_proof: string | null; current_result: string | null; status: string;
-  thread_id: string | null; task_revision: number; contract_revision: number; review_revision: number; rework_used: number;
+  uncertainty_reason: string | null; thread_id: string | null; task_revision: number; contract_revision: number; review_revision: number; rework_used: number;
 };
 type Event = { id: string; task_id: string; body: string; attempted_at: string; artifact_id: string | null; artifact_name: string | null; file_key: string | null };
 type Snapshot = {
@@ -132,6 +132,29 @@ function formatArtifactErrorReason(error: unknown): string {
   return "产物校验未通过";
 }
 
+const uncertaintyMessages = {
+  engine_host_generation_changed: "执行宿主已更换，原任务的执行结果无法确认。",
+  engine_snapshot_missing: "执行宿主没有返回原任务的记录，执行结果无法确认。",
+  engine_snapshot_mismatch: "执行引擎与原任务不匹配，执行结果无法确认。",
+  engine_receipt_unavailable: "原任务的引擎回执已不可读取，执行结果无法确认。",
+  follow_up_unconfirmed: "无法确认补充指令是否已送达原执行者。",
+  execution_unconfirmed: "原任务的执行结果无法确认，未记录具体原因。"
+};
+type Uncertainty = keyof typeof uncertaintyMessages;
+
+export function taskDiagnostics(status: string, storedReason: string | null) {
+  if (status !== "uncertain") return;
+  const reason = storedReason && Object.hasOwn(uncertaintyMessages, storedReason)
+    ? storedReason as Uncertainty : "execution_unconfirmed";
+  return { reason, message: uncertaintyMessages[reason], canFollowUp: false, canRetry: false,
+    suggestedAction: "不要续接或重放原任务。用户要求查证时，在当前授权范围内独立只读核对实际业务记录。通知送达不代表业务成功。" };
+}
+
+// Only fixed, user-safe diagnostics cross the MCP confirmation boundary.
+export class TaskCommandError extends Error {
+  constructor(readonly diagnostic: { reason: string; message: string; canFollowUp?: boolean; canRetry?: boolean; suggestedAction?: string }) { super(diagnostic.message); }
+}
+
 export class TaskOrchestration {
   private readonly db: Database.Database;
   private readonly lifetime = new AbortController();
@@ -200,7 +223,7 @@ export class TaskOrchestration {
       const migrations = {
         lark_orchestration_tasks: { thread_id: "TEXT", task_revision: "INTEGER NOT NULL DEFAULT 1",
           contract_revision: "INTEGER NOT NULL DEFAULT 1", review_revision: "INTEGER NOT NULL DEFAULT 1",
-          rework_used: "INTEGER NOT NULL DEFAULT 0", worker_proof: "TEXT" },
+          rework_used: "INTEGER NOT NULL DEFAULT 0", worker_proof: "TEXT", uncertainty_reason: "TEXT" },
         lark_orchestration_jobs: { task_revision: "INTEGER NOT NULL DEFAULT 1", contract_revision: "INTEGER NOT NULL DEFAULT 1",
           review_revision: "INTEGER NOT NULL DEFAULT 0", resume_session: "TEXT", clarification: "INTEGER NOT NULL DEFAULT 0", workspace: "TEXT",
           native_session_id: "TEXT", native_turn_id: "TEXT", resume_proof: "TEXT" },
@@ -241,6 +264,16 @@ export class TaskOrchestration {
   }
   private setStatus(id: string, status: string) {
     this.db.prepare("UPDATE lark_orchestration_tasks SET status=? WHERE id=?").run(status, id);
+  }
+
+  private markUncertain(task: Task, job: Job, reason: Uncertainty, visible: boolean) {
+    this.db.prepare("UPDATE lark_orchestration_tasks SET status='uncertain',uncertainty_reason=? WHERE id=?").run(reason, task.id);
+    if (visible) this.notify(job.id, task.id, "任务 " + task.id + " · " + uncertaintyMessages[reason]
+      + "未重复执行。可独立只读核查实际结果。");
+  }
+
+  activeJobCount() {
+    return this.db.prepare("SELECT count(*) FROM lark_orchestration_jobs WHERE state='submitted'").pluck().get() as number;
   }
 
   private usable(host: HostStatus, route: Route, trusted: boolean, workspace?: string): boolean {
@@ -320,13 +353,15 @@ export class TaskOrchestration {
       throw new Error("Worker-only delivery needs a bound foreground turn and no separate review");
     if (request.action === "list") {
       if (!await beforeCommit()) throw new Error("The original task request is no longer active");
-      const rows = this.db.prepare("SELECT id,status,current_result AS resultId,task_revision AS revision,contract_revision AS contractRevision,"
+      const rows = this.db.prepare("SELECT id,status,uncertainty_reason,current_result AS resultId,task_revision AS revision,contract_revision AS contractRevision,"
         + " (SELECT state FROM lark_orchestration_outbox o WHERE o.task_id=t.id ORDER BY o.rowid DESC LIMIT 1) AS deliveryStatus"
         + " FROM lark_orchestration_tasks t WHERE chat_id=? AND sender_id=? AND policy=? AND (thread_id IS NULL OR thread_id IS ?)"
         + " ORDER BY rowid DESC LIMIT 20").all(origin.chatId, origin.senderId, origin.policy, origin.threadId ?? null) as
-        { id: string; status: string; resultId: string | null }[];
-      return rows.map(row => row.status === "changes_requested"
-        ? { ...row, reviewFeedback: this.feedback(row.resultId)?.slice(0, 800) } : row);
+        { id: string; status: string; resultId: string | null; uncertainty_reason: string | null }[];
+      return rows.map(({ uncertainty_reason, ...row }) => ({
+        ...row, ...taskDiagnostics(row.status, uncertainty_reason),
+        ...(row.status === "changes_requested" && { reviewFeedback: this.feedback(row.resultId)?.slice(0, 800) })
+      }));
     }
     if (request.action === "dispatch" && !this.db.prepare("SELECT 1 FROM lark_orchestration_tasks WHERE message_id=?").get(origin.messageId)) {
       if (workerPrompt(request).length > 22_000) throw new Error("The delegated task text exceeds the engine input budget");
@@ -341,9 +376,10 @@ export class TaskOrchestration {
       let task = request.action === "dispatch"
         ? this.db.prepare("SELECT * FROM lark_orchestration_tasks WHERE message_id=?").get(origin.messageId) as Task | undefined
         : this.task(request.taskId);
-      if (task && !this.sameOwner(task, origin)) throw new Error("Task is not accessible");
+      const inaccessible = () => new TaskCommandError({ reason: "task_access_denied", message: "Task is not accessible" });
+      if (task && !this.sameOwner(task, origin)) throw inaccessible();
       if (!task) {
-        if (request.action !== "dispatch") throw new Error("Task is not accessible");
+        if (request.action !== "dispatch") throw inaccessible();
         const id = randomUUID();
         this.db.prepare("INSERT INTO lark_orchestration_tasks(id,message_id,chat_id,sender_id,trusted,policy,spec,status,thread_id)"
           + " VALUES(?,?,?,?,?,?,?,'authorizing',?)").run(id, origin.messageId, origin.chatId, origin.senderId,
@@ -360,9 +396,13 @@ export class TaskOrchestration {
         return { id: task.id, revision: task.task_revision, previous };
       }
       if (request.action !== "dispatch" && request.expectedRevision !== task.task_revision)
-        throw new Error("Task revision changed; list the task before retrying");
-      if (request.action !== "dispatch" && ["authorizing", "rejected", "expired", "failed", "uncertain"].includes(task.status))
-        throw new Error("Task has no recoverable or authorized worker");
+        throw new TaskCommandError({ reason: "task_revision_changed", message: "Task revision changed; list the task before retrying" });
+      if (request.action !== "dispatch") {
+        const diagnostic = taskDiagnostics(task.status, task.uncertainty_reason);
+        if (diagnostic) throw new TaskCommandError(diagnostic);
+        if (["authorizing", "rejected", "expired", "failed"].includes(task.status))
+          throw new TaskCommandError({ reason: "task_" + task.status, message: "Task has no recoverable or authorized worker" });
+      }
       this.db.prepare("INSERT INTO lark_orchestration_commands(source_id,task_id,action,request_hash,status) VALUES(?,?,?,?,'authorizing')")
         .run(origin.messageId, task.id, request.action, hash);
       return { id: task.id, revision: task.task_revision, previous: undefined };
@@ -393,6 +433,10 @@ export class TaskOrchestration {
       let task = this.task(command.id);
       const spec = this.spec(task);
       let reason: string | undefined;
+      if (authorization === "approved" && task.status === "uncertain") {
+        authorization = "failed";
+        reason = "Task became uncertain while awaiting authorization";
+      }
       if (authorization === "approved" && (!this.sameOwner(task, origin) || task.task_revision !== command.revision)) {
         authorization = "failed";
         reason = "Task revision changed before authorization completed";
@@ -449,7 +493,7 @@ export class TaskOrchestration {
         }
       } else if (request.action === "dispatch") this.setStatus(command.id, authorization);
       const response = { taskId: command.id, status: authorization, revision: task.task_revision,
-        contractRevision: task.contract_revision, ...(reason ? { reason } : {}) };
+        contractRevision: task.contract_revision, ...(reason ? { reason } : {}), ...taskDiagnostics(task.status, task.uncertainty_reason) };
       this.db.prepare("UPDATE lark_orchestration_commands SET status=?,response_json=? WHERE source_id=? AND task_id=? AND action=?")
         .run(authorization, JSON.stringify(response), origin.messageId, command.id, request.action);
       return response;
@@ -545,7 +589,7 @@ export class TaskOrchestration {
     }
   }
 
-  private finish(job: Job, state: string, sessionId: string | null, text?: string, proof?: string) {
+  private finish(job: Job, state: "completed" | "failed" | Uncertainty, sessionId: string | null, text?: string, proof?: string) {
     let output = resultLine(text ?? "", "result");
     let artifacts: TaskArtifact[] = [];
     let artifactError: string | null = null;
@@ -560,14 +604,14 @@ export class TaskOrchestration {
     }
     this.db.transaction(() => {
       const result = job.kind === "worker" && output.label && !artifactError ? "Result: " + output.label + "\n" + output.body : text ?? null;
+      const uncertain = state !== "completed" && state !== "failed";
       if (!this.db.prepare("UPDATE lark_orchestration_jobs SET state=?,session_id=?,result=?,needs_ack=? WHERE id=? AND state='submitted'")
-        .run(state, sessionId, result, Number(state !== "uncertain"), job.id).changes) return;
+        .run(uncertain ? "uncertain" : state, sessionId, result, Number(!uncertain), job.id).changes) return;
       const task = this.task(job.task_id);
       const visible = this.options.allows(taskOrigin(task), "deliver");
-      if (state === "uncertain") {
+      if (uncertain) {
         if (job.kind === "reviewer" && (task.current_result !== job.parent_id || job.review_revision !== task.review_revision)) return;
-        this.setStatus(task.id, "uncertain");
-        if (visible) this.notify(job.id, task.id, "任务 " + task.id + " 的引擎回执无法确认，未重复执行。");
+        this.markUncertain(task, job, state, visible);
         return;
       }
       if (job.kind === "reviewer") {
@@ -605,8 +649,7 @@ export class TaskOrchestration {
       const pending = this.db.prepare("SELECT state FROM lark_orchestration_jobs WHERE parent_id=? AND state IN ('steering','uncertain') LIMIT 1")
         .pluck().get(job.id);
       if (pending) {
-        this.setStatus(task.id, "uncertain");
-        if (visible) this.notify(job.id, task.id, "任务 " + task.id + " 的补充输入是否已送达无法确认，未重复提交。");
+        this.markUncertain(task, job, "follow_up_unconfirmed", visible);
         return;
       }
       if (this.spec(task).reviewer && !["deliver", "done", "blocked"].includes(output.label)) {
@@ -690,6 +733,17 @@ export class TaskOrchestration {
       }
       await this.flush();
       if (signal.aborted) return;
+      // A replacement host cannot acknowledge the previous generation's receipts.
+      // Stale entries must not crowd the current host out of the bounded retry queue.
+      if (this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE needs_ack=1 LIMIT 1").get()) {
+        try {
+          const host = await this.options.host.call<HostStatus>({ method: "status" }, signal);
+          if (signal.aborted) return;
+          if (host.generation) this.db.prepare("UPDATE lark_orchestration_jobs SET needs_ack=0 WHERE needs_ack=1 AND generation<>?")
+            .run(host.generation);
+        } catch { /* Still try the original acknowledgements on a transient status failure. */ }
+      }
+      if (signal.aborted) return;
       const acks = this.db.prepare("SELECT id,generation FROM lark_orchestration_jobs WHERE needs_ack=1 LIMIT 8").all() as Job[];
       for (const job of acks) {
         try { await this.acknowledge(job, signal); }
@@ -706,7 +760,8 @@ export class TaskOrchestration {
           const task = this.task(job.task_id);
           if (!snapshot || snapshot.engineId !== (JSON.parse(job.route) as Route).engine
             || snapshot.status.state === "acknowledged") {
-            this.finish(job, "uncertain", null);
+            this.finish(job, !snapshot ? "engine_snapshot_missing" : snapshot.status.state === "acknowledged"
+              ? "engine_receipt_unavailable" : "engine_snapshot_mismatch", null);
             continue;
           }
           for (const pending of snapshot.approvals) {
@@ -757,7 +812,7 @@ export class TaskOrchestration {
           this.options.report(error);
           try {
             const host = await this.options.host.call<{ generation: string }>({ method: "status" }, signal);
-            if (!signal.aborted && host.generation !== job.generation) this.finish(job, "uncertain", null);
+            if (!signal.aborted && host.generation !== job.generation) this.finish(job, "engine_host_generation_changed", null);
           } catch { /* Connection failure alone does not prove loss of the original run. */ }
         }
       }

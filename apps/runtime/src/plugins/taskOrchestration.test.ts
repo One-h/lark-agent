@@ -284,10 +284,46 @@ test("receipt readback never resends, and a lost engine generation never replays
   assert.equal(f.db.prepare("SELECT receipt FROM lark_orchestration_outbox").pluck().get(), "om_readback");
   await f.service.command({ ...origin, messageId: 2 }, dispatch, approved);
   await tick(f);
+  assert.equal(f.service.activeJobCount(), 1);
   f.replaceHost();
   await tick(f, 2);
+  assert.equal(f.service.activeJobCount(), 0);
   assert.equal(f.starts.length, 2);
   assert.equal(f.db.prepare("SELECT status FROM lark_orchestration_tasks WHERE message_id=2").pluck().get(), "uncertain");
+  f.restart();
+  const list = async () => (await f.service.command(origin, { action: "list" }, approved) as Record<string, unknown>[])[0];
+  const row = await list();
+  assert.equal(row.reason, "engine_host_generation_changed");
+  assert.equal(row.canFollowUp, false);
+  assert.equal(row.canRetry, false);
+  assert.match(String(row.suggestedAction), /独立只读/);
+  assert.match(f.sent.at(-1)!, /宿主已更换/);
+  const follow = { action: "follow_up", taskId: row.id, expectedRevision: row.revision, text: "verify", expandsScope: false };
+  await assert.rejects(f.service.command({ ...origin, messageId: 3 }, follow, approved), /宿主已更换/);
+  await assert.rejects(f.service.command({ ...origin, senderId: "other", messageId: 3 }, follow, approved), /not accessible/);
+  f.db.prepare("UPDATE lark_orchestration_tasks SET uncertainty_reason=NULL WHERE message_id=2").run();
+  assert.equal((await list()).reason, "execution_unconfirmed");
+  await f.service.command({ ...origin, messageId: 3 }, { ...dispatch, goal: "Read-only check of existing records" }, approved);
+  await tick(f);
+  assert.equal(f.starts.length, 3);
+  assert.equal(f.starts[2].sessionId, null);
+  assert.doesNotMatch(String(f.starts[2].text), /Research three approaches/);
+});
+
+test("a lost host during follow-up authorization cannot reopen a task or starve new receipt retries", async t => {
+  const f = fixture(t);
+  const id = taskId(await f.service.command(origin, dispatch, approved));
+  await tick(f);
+  const follow = await f.service.command({ ...origin, messageId: 2 },
+    { action: "follow_up", taskId: id, expectedRevision: 1, text: "extra scope", expandsScope: true },
+    async () => { f.replaceHost(); await tick(f); return "approved"; });
+  assert.equal((follow as { status: string }).status, "failed");
+  assert.equal(f.db.prepare("SELECT status FROM lark_orchestration_tasks").pluck().get(), "uncertain");
+  assert.equal(f.db.prepare("SELECT count(*) FROM lark_orchestration_jobs").pluck().get(), 1);
+  f.db.exec("UPDATE lark_orchestration_jobs SET needs_ack=1");
+  await tick(f);
+  assert.equal(f.db.prepare("SELECT needs_ack FROM lark_orchestration_jobs").pluck().get(), 0);
+  assert.equal(f.starts.length, 1);
 });
 
 test("approval of dispatch cannot silently elevate a restricted engine or cross task owners", async t => {

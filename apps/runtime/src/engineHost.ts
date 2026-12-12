@@ -89,6 +89,12 @@ const host = await listenRetainedExecutionHost({ socketPath, token, workspace, e
 let closing = false;
 function close() {
   if (closing) return;
+  // Check and initiate shutdown in one event-loop turn. stop() seals admission
+  // synchronously, so a late start cannot slip past the idle check.
+  if (host.unacknowledgedTurns > 0) {
+    console.warn("Engine host shutdown deferred. Wait for active turns and pending receipts, then signal again.");
+    return;
+  }
   closing = true;
   void host.close().catch(() => { process.exitCode = 1; }).finally(() => { codex?.stop(); restrictedCodex?.close(); });
 }

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import Fastify from "fastify";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { config, enqueueLarkCodexReply, larkCodexSessionKeyForMessage, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, saveConversationPersona, updateConversationExecutionSettings, uploadLarkStickers, type ExecutionEngine } from "@lark-agent/conversation-runtime";
+import { config, configuredTrustedExecutionEnabled, enqueueLarkCodexReply, larkCodexSessionKeyForMessage, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, saveConversationPersona, updateConversationExecutionSettings, uploadLarkStickers, type ExecutionEngine } from "@lark-agent/conversation-runtime";
 import { codexAppServer, larkAgentToolsMcpServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
 import { createRuntime } from "./index.js";
 import { buildLarkExecutionApprovalCard } from "@lark-agent/adapter-lark-cli";
@@ -77,6 +78,8 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
   const cards: Array<{ approvalId: number; taskPlan?: string; operationPreview?: string }> = [];
   const app = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root, trustedSenderIds: ["ou_owner"],
     runtimeToken: "fixture-host-token", approverId: "ou_owner", hostBaseUrl: hostUrl,
+    taskOrchestrationEnabled: true, taskOrchestrationChatIds: ["oc_fixture"],
+    taskEngineHost: { supports: () => true, async call() { throw new Error("Unexpected engine call"); } },
     groupQuestionCli: async args => {
       if (args[1] === "chats") return { data: { chat_mode: "group" } };
       assert.equal(args[args.indexOf("--chat-id") + 1], "oc_builders");
@@ -100,7 +103,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await app.app.inject({ method: "POST", url: "/v1/capabilities/register", headers: auth,
       payload: { capabilities: catalog } })).statusCode, 200);
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ["lark_approval_status", "lark_conversation_execution", "lark_topic_enrollment", "lark__message__send", "lark__chat__create", "lark__chat__list_managed", "lark__group__ask", "lark__group__ask_reply",
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ["lark_approval_status", "lark_task_orchestration", "lark_conversation_execution", "lark_topic_enrollment", "lark__message__send", "lark__chat__create", "lark__chat__list_managed", "lark__group__ask", "lark__group__ask_reply",
       ...capableIds.map(id => id.replaceAll(".", "__"))].sort());
     const inspectTool = tools.find(t => t.name === "forge__deploy__inspect");
     assert.deepEqual(inspectTool?.inputSchema.properties?.input, catalog[0].inputSchema);
@@ -146,7 +149,35 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
         _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "forge__deploy__production", tool_params: { context_token, input } }, ...params }
     });
     await confirm("confirm-stale", { turnId: "old-turn" });
-    assert.deepEqual((await waitFor(() => confirmations().find(r => r.id === "confirm-stale"))).result, { action: "decline", content: null });
+    assert.match((await waitFor(() => confirmations().find(r => r.id === "confirm-stale"))).error.message, /turn_inactive/);
+    assert.equal(cards.length, 0);
+    const taskId = randomUUID();
+    const policy = createHash("sha256").update(JSON.stringify([root, "ou_owner", false, configuredTrustedExecutionEnabled()])).digest("hex");
+    app.store.db.prepare(`INSERT INTO lark_orchestration_tasks
+      (id,message_id,chat_id,sender_id,trusted,policy,spec,status,uncertainty_reason)
+      VALUES(?,90,'oc_fixture','ou_requester',0,?,'{}','uncertain','engine_host_generation_changed')`).run(taskId, policy);
+    const follow = { action: "follow_up", taskId, expectedRevision: 1, expandsScope: false, text: "Check status privately" };
+    await confirm("confirm-uncertain", { _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "lark_task_orchestration",
+      tool_params: { context_token, input: follow } } });
+    const failure = await waitFor(() => confirmations().find(r => r.id === "confirm-uncertain"));
+    assert.equal(failure.result.action, "accept", "allow the client to retrieve only the staged error");
+    assert.equal(app.store.db.prepare("SELECT count(*) FROM lark_orchestration_commands").pluck().get(), 0);
+    const unrelated = await call("lark_task_orchestration", { ...follow, taskId: randomUUID() });
+    assert.match(JSON.stringify(unrelated.content), /task_access_denied/);
+    await confirm("confirm-other", { _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "lark_task_orchestration",
+      tool_params: { context_token, input: { ...follow, taskId: randomUUID() } } } });
+    const forbidden = await waitFor(() => confirmations().find(r => r.id === "confirm-other"));
+    assert.equal(forbidden.result, undefined);
+    assert.equal(JSON.parse(forbidden.error.message).reason, "task_access_denied");
+    const directFailure = await call("lark_task_orchestration", follow);
+    assert.equal(directFailure.isError, true);
+    assert.match(JSON.stringify(directFailure.content), /engine_host_generation_changed/);
+    assert.match(JSON.stringify(directFailure.content), /canFollowUp/);
+    const status = await call("lark_approval_status", {});
+    assert.match(JSON.stringify(status.content), /engine_host_generation_changed/);
+    assert.match(JSON.stringify(status.content), /task_access_denied/);
+    assert.doesNotMatch(JSON.stringify(status.content), /rejected|Check status privately/);
+    assert.equal(app.store.db.prepare("SELECT count(*) FROM lark_orchestration_jobs").pluck().get(), 0);
     assert.equal(cards.length, 0);
     await confirm("confirm-valid");
     const card = await waitFor(() => cards[0]);
@@ -439,7 +470,9 @@ test("delegation MCP uses the source identity and does not start before the orig
     assert.equal(starts.length, 1);
     assert.equal((starts[0] as { trusted?: boolean }).trusted, false);
     assert.equal((await switchGlobal(false)).json().taskOrchestrationGlobalEnabled, false);
-    assert.equal((await list()).statusCode, 409);
+    const denied = await list();
+    assert.equal(denied.statusCode, 409);
+    assert.equal(denied.json().diagnostic.reason, "task_access_denied");
   } finally { finish(); await runtime.app.close(); runtime.stop(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 

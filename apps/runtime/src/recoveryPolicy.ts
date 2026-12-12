@@ -1,4 +1,4 @@
-export type RecoverySample = { ok: boolean; activeTurns: number };
+export type RecoverySample = { ok: boolean; activeTurns: number; activeTaskJobs?: number; activeOwnerAssists?: number };
 
 // Missing health is not evidence that a possibly-running paid task is idle.
 // Restart only after repeated failures, with a shared startup/restart budget.
@@ -22,7 +22,8 @@ export class RecoveryPolicy {
   observe(sample: RecoverySample | null, now: number): boolean {
     if (sample?.ok) { this.failures = 0; return false; }
     this.failures++;
-    if (!sample || sample.activeTurns !== 0 || this.failures < 3 || !this.reserveStart(now)) return false;
+    if (!sample || sample.activeTurns !== 0 || (sample.activeTaskJobs ?? 0) !== 0
+      || (sample.activeOwnerAssists ?? 0) !== 0 || this.failures < 3 || !this.reserveStart(now)) return false;
     this.failures = 0;
     return true;
   }

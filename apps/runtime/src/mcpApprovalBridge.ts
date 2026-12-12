@@ -22,7 +22,8 @@ export class McpApprovalBridge {
     if (request.aborted || this.pending.has(key)) return false;
     const controller = new AbortController();
     let decision!: (approved: boolean) => void;
-    const ready = new Promise<boolean>(resolve => { decision = resolve; });
+    let failed!: (error: unknown) => void;
+    const ready = new Promise<boolean>((resolve, reject) => { decision = resolve; failed = reject; });
     let dispatch!: () => void;
     const dispatched = new Promise<void>(resolve => { dispatch = resolve; });
     let timer: NodeJS.Timeout | undefined;
@@ -41,7 +42,12 @@ export class McpApprovalBridge {
         entry.state = "ready";
         decision(true);
       });
-    })).finally(() => {
+    })).catch(error => {
+      // Once dispatched, only take() observes execution errors. Before that, preserve
+      // the failure for the runtime to classify instead of simulating a user decline.
+      failed(error);
+      throw error;
+    }).finally(() => {
       decision(false);
       clearTimeout(timer);
       if (this.pending.get(key) === entry) this.pending.delete(key);

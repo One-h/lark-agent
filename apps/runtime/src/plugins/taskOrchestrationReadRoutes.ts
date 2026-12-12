@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { taskDiagnostics } from "./taskOrchestration.js";
 import { z } from "zod";
 import { maxTaskArtifactBytes, validTaskArtifactFileName } from "./taskArtifacts.js";
 
@@ -29,14 +30,14 @@ const listQuery = z.strictObject({
 const detailParams = z.object({ taskId: z.uuid() });
 const fileParams = detailParams.extend({ resultId: z.uuid(), artifactId: positiveId });
 const pageSize = 50;
-const taskFields = `SELECT t.id, t.message_id AS messageId, t.status, t.spec,
+const taskFields = `SELECT t.id, t.message_id AS messageId, t.status, t.spec, t.uncertainty_reason,
   t.current_result AS resultId, t.review_revision AS reviewRevision,
   m.chat_type AS chatType, m.received_at AS requestedAt, c.name AS requesterName
   FROM lark_orchestration_tasks t
   LEFT JOIN lark_messages m ON m.id=t.message_id
   LEFT JOIN contacts c ON c.open_id=t.sender_id`;
 type TaskRow = {
-  id: string; messageId: number; status: string; spec: string; resultId: string | null; reviewRevision: number;
+  id: string; messageId: number; status: string; uncertainty_reason: string | null; spec: string; resultId: string | null; reviewRevision: number;
   chatType: string | null; requestedAt: string | null; requesterName: string | null;
 };
 const engineInfo = z.object({ engine: z.string(), model: z.string().optional() });
@@ -46,7 +47,7 @@ type JobRow = { id: string; state: string; route: string };
 
 function summary(row: TaskRow) {
   const spec = taskSpec.parse(JSON.parse(row.spec));
-  return { id: row.id, messageId: row.messageId, status: row.status, chatType: row.chatType,
+  return { id: row.id, messageId: row.messageId, status: row.status, ...taskDiagnostics(row.status, row.uncertainty_reason), chatType: row.chatType,
     requestedAt: row.requestedAt, requesterName: row.requesterName, worker: spec.worker,
     goal: unicodeSafePrefix(spec.goal, 200) };
 }

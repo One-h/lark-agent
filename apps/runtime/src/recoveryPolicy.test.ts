@@ -5,6 +5,8 @@ import { RecoveryPolicy } from "./recoveryPolicy.js";
 test("recovery only restarts confirmed idle failures and is bounded to three starts per hour", () => {
   const guard = new RecoveryPolicy();
   for (let i = 0; i < 5; i++) assert.equal(guard.observe({ ok: false, activeTurns: 1 }, 100_000 + i), false);
+  assert.equal(guard.observe({ ok: false, activeTurns: 0, activeTaskJobs: 1 }, 105_000), false);
+  assert.equal(guard.observe({ ok: false, activeTurns: 0, activeOwnerAssists: 1 }, 106_000), false);
   assert.equal(guard.observe(null, 110_000), false, "unknown active-turn state must not be killed");
   assert.equal(guard.observe({ ok: true, activeTurns: 0 }, 120_000), false);
   assert.equal(guard.observe({ ok: false, activeTurns: 0 }, 130_000), false);

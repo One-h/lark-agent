@@ -9,6 +9,15 @@ Its shutdown drains local turns and in-flight submissions, but detaches
 already journaled turns owned by an independent engine. Do not restart the
 engine hosts or stop the whole process tree during a hot handoff.
 
+Before planned maintenance, wait for `activeTurns`, `activeOwnerAssists` and
+`activeTaskJobs` in the runtime's `/v1/health` to reach zero. Background jobs
+can outlive the conversation that dispatched them. For a separate engine-host
+upgrade, also check `unacknowledgedTurns` in the private host status. The
+host defers SIGINT and SIGTERM while work or receipts remain. Keep the runtime
+connected so it can collect results, then signal the host again when idle and
+verify it exited before starting a replacement. Killing a tmux session or
+forcing a process to exit can still lose in-memory turns.
+
 - The Codex adapter can connect to an operator-owned App Server over its Unix
   WebSocket instead of spawning a stdio child. Closing the socket client does
   not stop the App Server. Both the configured and resolved socket directories
