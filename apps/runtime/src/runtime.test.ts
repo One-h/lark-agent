@@ -370,7 +370,7 @@ test("proactive sends are persisted once and exposed through message DTOs", asyn
     runtime.store.setSetting("trustedExecutionEnabled", "true");
     const now = new Date().toISOString();
     runtime.store.db.prepare("INSERT INTO contacts (open_id,name,aliases,email,department,p2p_chat_id,updated_at) VALUES (?,?,?,?,?,?,?)").run("ou_contact", "Alice", "[]", null, null, "oc_contact", now);
-    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-proactive", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "send" } })).json() as { id: number };
+    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-proactive", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "给 Alice 发消息：hello" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET codex_status='running',codex_turn_id='turn-proactive' WHERE id=?").run(inbound.id);
     const pending = runtime.app.inject({ headers: { authorization: "Bearer test-token" }, method: "POST", url: "/v1/internal/capabilities/lark.message.send/execute", payload: { input: { recipient: "Alice", text: "hello" }, context: { larkMessageId: inbound.id, chatId: "oc_owner", trustScope: "trusted", turnId: "turn-proactive" } } });
     assert.equal((await pending).statusCode, 200);
@@ -413,7 +413,7 @@ test("proactive delivery remains successful when outbound recording fails", asyn
     runtime.store.setSetting("trustedExecutionEnabled", "true");
     const now = new Date().toISOString();
     runtime.store.db.prepare("INSERT INTO contacts (open_id,name,aliases,email,department,p2p_chat_id,updated_at) VALUES (?,?,?,?,?,?,?)").run("ou_contact", "Alice", "[]", null, null, "oc_contact", now);
-    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-proactive-record-failure", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "send" } })).json() as { id: number };
+    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-proactive-record-failure", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "给 Alice 发消息：hello" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET codex_status='running',codex_turn_id='turn-proactive-record-failure' WHERE id=?").run(inbound.id);
     runtime.store.db.exec("CREATE TRIGGER reject_outbound_record BEFORE INSERT ON lark_messages WHEN NEW.direction='outbound' BEGIN SELECT RAISE(FAIL, 'simulated outbound record failure'); END");
     const pending = runtime.app.inject({ headers: { authorization: "Bearer test-token" }, method: "POST", url: "/v1/internal/capabilities/lark.message.send/execute", payload: { input: { recipient: "Alice", text: "hello" }, context: { larkMessageId: inbound.id, chatId: "oc_owner", trustScope: "trusted", turnId: "turn-proactive-record-failure" } } });

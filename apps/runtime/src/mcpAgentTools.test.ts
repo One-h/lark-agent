@@ -273,6 +273,9 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal(cards.length, 2);
     const groupQuestion = { text: "What is the warehouse status?" };
     assert.equal((await call("lark__group__ask", { ...groupQuestion, chatId: "oc_other" }, ownerToken)).isError, true);
+    assert.equal((await call("lark__group__ask", groupQuestion, ownerToken)).isError, true);
+    assert.equal(questionsSent, 0);
+    app.store.db.prepare("UPDATE lark_messages SET content='请跨群询问仓库状态' WHERE id=?").run(ownerId);
     const asked = call("lark__group__ask", groupQuestion, ownerToken);
     const groupCard = await waitFor(() => cards[2]);
     assert.equal(questionsSent, 0);

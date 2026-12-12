@@ -2,7 +2,7 @@
 
 `ownerMessageFastPathEnabled` defaults to false. Enabling it through authenticated
 `PATCH /v1/settings` pins `ownerMessageFastPathOwnerId` to the current approver.
-Disable the same setting to restore approval for all outbound messages. Changing
+Disable the same setting to remove the owner exemption. Changing
 the approver alone never transfers the exemption to another person.
 
 Only `lark.message.send` can use this exemption. All of these must hold:
@@ -16,14 +16,13 @@ Only `lark.message.send` can use this exemption. All of these must hold:
 - The outgoing text exactly matches the source, is at most 100 characters, and
   matches a conservative ordinary-message allowlist. Initially this covers
   short greetings/acknowledgements, simple time notifications and gift-origin
-  phrases. Sensitive terms and unsupported free-form content retain approval.
+  phrases. Sensitive terms and unsupported free-form content cannot use this exemption.
 
-This is intentionally not a claim to classify arbitrary sensitive prose. No
-extra model review, broad trusted-user grant, user-identity send, API permission
-change or external-user exception is introduced. Quoted/forwarded directives,
-group requests, multi-recipient requests, non-owner requests, inactive/external
-or duplicate contacts, edited message bodies and stale turns keep the existing
-human approval flow. Other capabilities are unchanged.
+The [shared outreach policy](shared-tool-mcp.md) checks user intent before
+this exemption or any trusted-session behavior. An ambiguous contact,
+changed literal text or missing instruction prevents sending. If the request
+passes that check but falls outside this exemption, normal session and
+approval rules apply.
 
 Successful invocations retain the normal platform receipt and add
 `_authorization.mode=explicit-owner-message` and `policyVersion=1` to their stored

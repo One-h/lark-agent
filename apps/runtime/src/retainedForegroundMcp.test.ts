@@ -292,6 +292,9 @@ if(args.includes("+messages-resources-download")){
     assert.equal(getLarkMcpToolContext(contextToken)?.turnId, original.codex_turn_id);
     const question = { tool: "lark__group__ask", input: { text: "Fixture question" } };
     assert.equal((await invoke(mcpBearer, { ...question, input: { ...question.input, chatId: "oc_other" } })).statusCode, 409);
+    assert.equal((await invoke(mcpBearer, question)).statusCode, 409);
+    assert.equal(questionCards.length, 0);
+    runtime.store.db.prepare("UPDATE lark_messages SET content='请跨群提问：Fixture question' WHERE id=10").run();
     const ask = invoke(mcpBearer, question);
     const card = await until(() => questionCards[0], "manual approval for the configured destination");
     const approve = (action: string) => runtime.app.inject({ method: "POST", url: `/v1/approvals/${card}/${action}`,

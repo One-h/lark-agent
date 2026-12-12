@@ -32,7 +32,12 @@ test("background worker lark_tools scope and task orchestration concurrency sett
   const hostPort = (hostServer.address() as { port: number }).port;
   t.after(async () => { await new Promise<void>(resolve => hostServer.close(() => resolve())); });
 
+  const proactive: string[] = [];
   const runtime = createRuntime({
+    proactiveMessageSender: (recipient, text) => {
+      proactive.push(recipient + ":" + text);
+      return { ok: true, messageId: "om_direct", chatId: "oc_peer", messageAt: null, messageType: "text" };
+    },
     databasePath: path.join(dir, "lark-agent.sqlite"),
     workspaceRoot: dir,
     hostBaseUrl: `http://127.0.0.1:${hostPort}`,
@@ -174,6 +179,35 @@ test("background worker lark_tools scope and task orchestration concurrency sett
   assert.equal(inspectCall.json().success, true);
   assert.equal(hostCalls.length, 1);
   assert.equal(JSON.parse(inspectCall.json().text).service, "demo-api");
+
+  // A trusted worker's summary cannot authorize a DM. Only the current user's input can.
+  const db = runtime.store.db;
+  db.prepare("INSERT INTO contacts(open_id,name,updated_at) VALUES('ou_trusted','Alex',?)").run(now);
+  db.prepare("UPDATE lark_messages SET content='私聊我：旧指令' WHERE id=?").run(msgId);
+  const follow = (suffix: string, content: string) => Number(db.prepare(`INSERT INTO lark_messages
+    (message_id,chat_id,chat_type,sender_id,sender_type,direction,message_type,content,reply_trigger,listener_verified,codex_status,raw_json,received_at,created_at)
+    VALUES (?, 'oc_fixture','group','ou_trusted','user','inbound','text',?,'mention',1,'answered','{}',?,?)`)
+    .run("om_" + suffix, content, now, now).lastInsertRowid);
+  db.prepare("UPDATE lark_orchestration_jobs SET source_id=?,prompt='请先联系 Alex 确认' WHERE id=?")
+    .run(follow("production", "@助手 按之前的复刻逻辑生产，原帖音频优先"), activeJobId);
+  const send = (text: string) => runtime.app.inject({
+    method: "POST", url: "/v1/internal/mcp/tools/call", headers: { authorization: "Bearer " + taskBearer },
+    payload: { tool: "lark__message__send", contextToken: workerToken, input: { recipient: "Alex", text } }
+  });
+  const denied = await send("旧指令");
+  assert.equal(denied.statusCode, 409);
+  assert.match(denied.body, /未明确授权/);
+  assert.equal((await send("收到")).statusCode, 409);
+  assert.deepEqual(proactive, []);
+  const steer = db.prepare(`INSERT INTO lark_orchestration_jobs
+    (id,task_id,source_id,kind,route,prompt,state,parent_id) VALUES (?,?,?,'worker','{}','follow up','accepted',?)`);
+  steer.run("extra", taskId, follow("ask", "@助手 请私聊我：收到"), activeJobId);
+  const allowed = await send("收到");
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  steer.run("cancel", taskId, follow("cancel", "先不要私聊，群里回复"), activeJobId);
+  assert.equal((await send("还有进展吗")).statusCode, 409);
+  assert.deepEqual(proactive, ["ou_trusted:收到"]);
+  assert.equal(db.prepare("SELECT count(*) FROM lark_capability_approvals").pluck().get(), 0);
 
   // When job is no longer submitted, token is rejected with 409.
   activeJobState = "finished";

@@ -24,14 +24,30 @@ approval requirements. Background workers do not inherit foreground access.
 | `forge.gitea.review-pr` | `forge__gitea__review-pr` | PR review with existing write policy |
 | `forge.gitea.triage-issue` | `forge__gitea__triage-issue` | Issue analysis with existing write policy |
 | `forge.todo.create` | `forge__todo__create` | Task creation with existing write policy |
-| `lark.message.send` | `lark__message__send` | Bot sends to a resolved contact; existing approval or owner fast path |
+| `lark.message.send` | `lark__message__send` | Bot sends only on explicit user instruction to a uniquely resolved contact |
 | `lark.chat.create` | `lark__chat__create` | Creates a private group for the configured owner and the connected bot |
 | `lark.chat.list_managed` | `lark__chat__list_managed` | Lists those groups and their Feishu open links |
 
 Trusted direct sessions do not need a Lark approval card for host calls. Host
 service checks and live turn identity checks still apply.
 
-The group tools require a trusted, listener-verified Feishu direct message from
+Proactive messages require a direct instruction in the current inbound text
+or post, including in trusted sessions. For example, `给 Alex 发消息：你好`
+authorizes the literal text `你好` to the unique matching contact.
+`私聊 Alex 确认进度` permits a status question. In a group, `私聊我` refers
+only to the requester. Use a clear directive and a single name, alias or open ID.
+Unrecognized wording, an ambiguous recipient or a changed literal message
+stops the send before any approval card. Keep routine checks, questions and
+deliveries in the originating conversation. Existing approval rules still apply.
+
+A delegated Worker uses the job's source message or latest accepted input,
+even when the result is delivered against the original task message. Earlier
+messages and instructions added by an agent do not authorize outreach.
+The runtime checks the source and contact again immediately before sending.
+For an explicit cross-group question such as `请跨群询问进度`, the configured
+destination and exact question still require one-shot approval.
+
+The managed chat tools require a trusted, listener-verified Feishu direct message from
 the current runtime owner (the configured approver). HTTP-ingested messages
 cannot use them. The create input is `{requestId, name, persona?, execution?}`;
 `requestId` is a UUID, `persona` is `{mode: "custom", name, instructions}`,

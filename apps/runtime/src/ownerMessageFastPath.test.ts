@@ -52,17 +52,26 @@ test("trusted sessions do not need cards; untrusted and stale contexts retain th
     }
     const cases = [
       { enabled: false }, { sender: "ou_trusted" }, { sender: "ou_other", scope: "untrusted" },
-      { chatType: "group" }, { messageType: "post" }, { text: "hello" },
+      { chatType: "group" }, { messageType: "post" }, { text: "hello", blocked: true },
       { original: "跟示例同事说：我的工资是10000", text: "我的工资是10000" },
-      { original: "帮我给他发个问候", text: "hello" },
-      { original: "跟示例同事、示例用户说：test", text: "test" },
+      { original: "帮我给他发个问候", text: "hello", blocked: true },
+      { original: "跟示例同事、示例用户说：test", text: "test", blocked: true },
       { recipient: "外部同事", original: "跟外部同事说：test", text: "test" },
-      { recipient: "同名同事", original: "跟同名同事说：test", text: "test" },
+      { recipient: "同名同事", original: "跟同名同事说：test", text: "test", blocked: true },
+      { chatType: "group", original: "@助手 按之前的复刻逻辑生产，原帖音频优先", blocked: true },
+      { original: "核实示例同事的任务进度", blocked: true },
+      { original: "不要私聊示例同事", blocked: true },
+      { original: "给示例同事发布视频", blocked: true },
+      { original: "给示例同事发消息失败了，查一下", blocked: true },
+      { original: "请私聊示例同事确认进度", recipient: "ou_contact", text: "进度如何？" },
+      { original: "给外部同事发消息：你好", blocked: true },
+      { recipient: "ou_duplicate1", original: "跟同名同事说：你好", blocked: true },
+      { original: "他刚才说‘私聊示例同事’是什么意思？", blocked: true },
       { callTurn: "different-turn" }, { status: "answered" }, { approver: "ou_new_owner" }
     ];
     let expectedCards = 0, expectedSends = 0;
     for (const [i, entry] of cases.entries()) {
-      const c = entry as { enabled?: boolean; sender?: string; scope?: string; chatType?: string; messageType?: string; text?: string; original?: string; recipient?: string; callTurn?: string; status?: string; approver?: string };
+      const c = entry as { blocked?: boolean; enabled?: boolean; sender?: string; scope?: string; chatType?: string; messageType?: string; text?: string; original?: string; recipient?: string; callTurn?: string; status?: string; approver?: string };
       runtime.store.setSetting("ownerMessageFastPathEnabled", String(c.enabled ?? true));
       if (c.approver) {
         runtime.store.db.prepare("UPDATE lark_messages SET codex_status='answered' WHERE codex_status='running'").run();
@@ -81,7 +90,7 @@ test("trusted sessions do not need cards; untrusted and stale contexts retain th
       assert.notEqual(result.statusCode, 200, JSON.stringify(c));
       if (!c.callTurn && c.status !== "answered") {
         if (c.scope === "untrusted") expectedCards++;
-        else expectedSends++;
+        else if (!c.blocked) expectedSends++;
       }
       assert.equal(cards, expectedCards, JSON.stringify(c));
       assert.equal(sends, expectedSends, JSON.stringify(c));

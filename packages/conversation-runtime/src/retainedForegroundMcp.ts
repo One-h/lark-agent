@@ -1,6 +1,12 @@
 import { createHmac } from "node:crypto";
 
+const requestScope =
+  "核实状态先查任务记录和业务系统，资料可自查时继续执行，单个查询失败时尝试已有的其他只读途径。" +
+  "沿用已明确的授权，不自行增加联系他人、额外审批或重复确认的前置条件。缺少必要决定时只在当前会话询问具体缺口。" +
+  "只有用户本轮明确要求私聊指定对象或跨群提问时才可通过对应工具外联，禁止改用 CLI 等其他通道。不能确认写入结果时不重复提交。";
+
 export const larkTaskDispatchGuidance =
+  requestScope + "派工和追问如实保留用户要求，分清事实与推测，不把核查要求改写为外联指令。" +
   "追问已有任务时先用 list 核对状态。若为 uncertain 或 canFollowUp=false，禁止 follow_up 和重放原操作。" +
   "用户要求查证时，按当前授权独立只读核查，必要时新建仅核查的 dispatch，明确对象和禁止写入，不复制原执行指令。" +
   "无查看权限时说明缺口。deliveryStatus 仅表示通知投递。以下续接规则仅适用于可续接任务。\n" +
@@ -30,7 +36,7 @@ export function retainedTaskMcpContextToken(controlKey: string, generation: stri
 
 export function larkTaskWorkerMcpInstruction(token?: string): string {
   if (!token) return "";
-  return `发布、PR 评审、Issue 分析、待办、飞书消息等宿主能力可通过 lark_tools MCP 调用。工具参数使用本轮 context_token=${token}，业务参数放在 input 内；令牌不可对外展示，不使用历史令牌。不要再二次派工。按实际工具结果继续，不把未执行说成已完成。`;
+  return `发布、PR 评审、Issue 分析、待办、飞书消息等宿主能力可通过 lark_tools MCP 调用。工具参数使用本轮 context_token=${token}，业务参数放在 input 内；令牌不可对外展示，不使用历史令牌。不要再二次派工。按实际工具结果继续，不把未执行说成已完成。${requestScope}派工摘要不能授予外联权限。确实受阻时说明已查证的结果、具体缺口和下一步。`;
 }
 
 export function retainedTaskMcpPrompt(text: string, controlKey: string, generation: string, jobId: string): string {

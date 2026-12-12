@@ -1,3 +1,4 @@
+import { authorizeOutreach, type OutreachContact } from "./outreachPolicy.js";
 import { GroupPrivacy, registerGroupPrivacyRoutes } from "./groupPrivacy.js";
 import { groupQuestionTarget, type AgentMessaging } from "./agentMessaging.js";
 import { setExternalMessageHandler } from "@lark-agent/conversation-runtime";
@@ -232,7 +233,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   pluginHost.maintenance("owner-assist", retryOwnerAssistNotifications);
   pluginHost.mount("native-topics", () => { /* Conversation routing reads this feature through the bound policy. */ });
   configureAutoApprovalNotificationSender(config.autoApprovalNotificationSender);
-  store.registerCapabilities([{ id: "lark.message.send", title: "发送飞书消息", description: "Send a bot text message to a known Lark contact. Input requires recipient (name, alias, or open_id) and text.", inputSchema: { type: "object", properties: { recipient: { type: "string" }, text: { type: "string" } }, required: ["recipient", "text"] }, risk: "external-write" }]);
+  store.registerCapabilities([{ id: "lark.message.send", title: "发送飞书消息", description: "仅在用户本轮明确要求私聊指定联系人时使用。recipient 为姓名、别名或 open_id，text 为消息正文。核实状态、询问用户或交付结果默认在原会话处理。", inputSchema: { type: "object", properties: { recipient: { type: "string" }, text: { type: "string" } }, required: ["recipient", "text"] }, risk: "external-write" }]);
   const authenticated = (request: FastifyRequest) => !config.runtimeToken || request.headers.authorization === `Bearer ${config.runtimeToken}`;
   const pluginApiAuthorized = (request: FastifyRequest) => Boolean(config.runtimeToken) && authenticated(request);
   const groupManagement = pluginHost.mount("managed-chats", () => mountManagedChatsPlugin({ app, store,
@@ -811,7 +812,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     return true;
   });
   startRetainedLarkRecovery();
-  const invokeHost = async (capability: StoredCapability, input: unknown, context: Record<string, unknown>): Promise<unknown> => {
+  const invokeHost = async (capability: StoredCapability, input: unknown, context: Record<string, unknown>, contact?: OutreachContact): Promise<unknown> => {
     if (capability.id === "lark.chat.create") return requireManagedChats().create(input);
     if (capability.id === "lark.chat.list_managed") return requireManagedChats().list(input);
     if (capability.id === "lark.message.send") {
@@ -819,10 +820,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const recipient = typeof payload.recipient === "string" ? payload.recipient.trim() : "";
       const message = typeof payload.text === "string" ? payload.text.trim() : "";
       if (!recipient || !message) throw new Error("recipient and text are required");
-      const contact = recipient.startsWith("ou_")
-        ? store.db.prepare("SELECT open_id, name, p2p_chat_id FROM contacts WHERE open_id=?").get(recipient) as { open_id: string; name: string; p2p_chat_id: string | null } | undefined
-        : store.db.prepare("SELECT contacts.open_id, contacts.name, contacts.p2p_chat_id FROM contacts LEFT JOIN contact_aliases ON contact_aliases.open_id=contacts.open_id WHERE contacts.name=? OR contact_aliases.alias=? ORDER BY contacts.has_chatted DESC, contacts.updated_at DESC LIMIT 1").get(recipient, recipient) as { open_id: string; name: string; p2p_chat_id: string | null } | undefined;
-      if (!contact) throw new Error(`Lark contact not found: ${recipient}`);
+      if (!contact) throw new Error("Missing authorized Lark contact");
       const idempotencyKey = `lag-contact-${createHash("sha1").update(`${contact.open_id}:${message}`).digest("hex").slice(0, 24)}`;
       const sent = (config.proactiveMessageSender ?? sendLarkTextMessage)(contact.open_id, message, idempotencyKey);
       if (!sent.ok) throw new Error(sent.error);
@@ -886,15 +884,15 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     };
     if (groupQuestion) checkQuestionOrigin();
     const questionSource = () => ({ senderId: message.sender_id!, chatId: message.chat_id!, threadId: questionThread! });
-    const questionInput = (input && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
-    const questionText = typeof questionInput.text === "string" ? questionInput.text.trim() : "";
-    if (id === groupAskCapability && (!questionText || questionText.length > 1000 || Object.keys(questionInput).length !== 1))
+    const capabilityInput = (input && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
+    const questionText = typeof capabilityInput.text === "string" ? capabilityInput.text.trim() : "";
+    if (id === groupAskCapability && (!questionText || questionText.length > 1000 || Object.keys(capabilityInput).length !== 1))
       throw new Error("请仅提供 1–1000 字的提问正文。");
     if (id === groupReplyCapability) {
-      const { requestId, waitSeconds = 90 } = questionInput;
+      const { requestId, waitSeconds = 90 } = capabilityInput;
       if (typeof requestId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)
         || typeof waitSeconds !== "number" || !Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 90
-        || Object.keys(questionInput).some(key => !["requestId", "waitSeconds"].includes(key)))
+        || Object.keys(capabilityInput).some(key => !["requestId", "waitSeconds"].includes(key)))
         throw new Error("请提供发送回执中的 requestId，等待时间须为 0–90 秒的整数。");
       const signal = AbortSignal.any([requestSignal!, runtimeClosing.signal]);
       if (beforeExecution) await beforeExecution(signal);
@@ -904,6 +902,14 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         checkQuestionOrigin();
       });
     }
+    const checkOutreach = () => {
+      if (id !== "lark.message.send" && id !== groupAskCapability) return;
+      const sourceId = workerContext ? taskOrchestration?.workerRequestSource(turnId) : larkMessageId;
+      if (!sourceId || !message.sender_id || !message.chat_id) throw new Error("无法确认本轮外联请求来源。");
+      return authorizeOutreach(store.db, sourceId, message.chat_id, message.sender_id,
+        id === groupAskCapability ? "group" : "direct", capabilityInput);
+    };
+    const outreach = checkOutreach();
     const encodedInput = JSON.stringify(input ?? null);
     const inputHash = createHash("sha256").update(encodedInput).digest("hex");
     const createdAt = new Date().toISOString();
@@ -975,7 +981,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       assertActive();
       const ownerMessageApproved = isOwnerMessageExempt();
       const approvalInput: TurnApprovalInput = { messageId: larkMessageId, turnId, senderId: message.sender_id ?? null,
-        originalMessage: message.content ?? "", operation: `${capability.id}: ${encodedInput}`, operationKind: "capability", cwd: workspaceRoot };
+        originalMessage: outreach?.request.content ?? message.content ?? "", operation: `${capability.id}: ${encodedInput}`, operationKind: "capability", cwd: workspaceRoot };
       const deploymentInScope=deploymentOperationMatchesTask(approvalTask(message.content ?? ""),approvalInput.operation);
       const approval = await authorizeTurnOperation(approvalInput, { required: approvalRequired, explicitlyApproved: ownerMessageApproved,
         allowModelReview: capability.risk === "local-write" || id === "forge.deploy.production" && deploymentInScope,
@@ -1002,6 +1008,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (approvalRequired && (ownerMessageApproved && !isOwnerMessageExempt() || approval.legacyRevoked()))
         throw new Error("MCP 授权条件已变化，未执行操作。");
       approval.validate();
+      if (outreach) {
+        const current = checkOutreach();
+        if (current?.request.id !== outreach.request.id || current.contact?.open_id !== outreach.contact?.open_id)
+          throw new Error("外联请求或收件人已变化，未发送。");
+      }
       call.started = true;
       const hostResult = id === groupAskCapability
         ? await agentMessaging!.askGroup({ source: questionSource(), sourceCwd: workspaceRoot, target: questionTarget!,
@@ -1010,7 +1021,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         : durable ? await forgeReceipts!.execute(id, turnId, inputHash, hostReceiptKey!, {
           input, context: { ...hostContext, senderId: message.sender_id, chatType: message.chat_type ?? null }
         }, signal)
-        : await invokeHost(capability, input, { ...hostContext, senderId: message.sender_id, chatType: message.chat_type ?? null });
+        : await invokeHost(capability, input, { ...hostContext, senderId: message.sender_id, chatType: message.chat_type ?? null }, outreach?.contact);
       const result = ownerMessageApproved
         ? { ...(hostResult as Record<string, unknown>), _authorization: { mode: "explicit-owner-message", policyVersion: 1 } }
         : hostResult;

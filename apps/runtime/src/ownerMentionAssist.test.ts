@@ -610,7 +610,8 @@ test("pending native approvals are revoked on owner context, private handoff and
 
 test("owner context freezes pending host calls before they can execute after approval",async()=>{
   const f=fixture();try{
-    const source=await f.start();await f.decision("om_question","handle");
+    f.runtime.store.db.prepare("INSERT INTO contacts(open_id,name,updated_at) VALUES('ou_other','Other',?)").run(new Date().toISOString());
+    const source=await f.start("om_question",{content:"给 Other 发消息：must not send"});await f.decision("om_question","handle");
     const invoked=f.runtime.app.inject({method:"POST",url:"/v1/capabilities/lark.message.send/invoke",headers:f.headers,
       payload:{input:{recipient:"ou_other",text:"must not send"},context:{larkMessageId:source.id,chatId:source.chat_id,trustScope:"untrusted",turnId:source.codex_turn_id}}});
     await until(()=>Boolean(f.runtime.store.db.prepare("SELECT 1 FROM lark_capability_approvals WHERE status='pending'").get()));

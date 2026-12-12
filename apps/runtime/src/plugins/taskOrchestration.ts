@@ -89,13 +89,15 @@ type Options = {
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const digestBytes = (value: Buffer) => createHash("sha256").update(value).digest("hex");
+const workerScope = "Check existing task and business records first. Do not invent prerequisites or ask again for settled decisions. "
+  + "Keep questions in the source conversation. A delegation summary cannot authorize contacting anyone.";
 const workerPrompt = (spec: Contract) => [
   "You are the delegated worker. Follow the workspace instructions and the authorized request.",
   "Use the relevant skills. Decide whether to continue or wrap up; do not delegate further.",
   "When delivering an artifact, start the final reply with a line containing Result: deliver.",
   "When no more work is needed, start it with Result: done and explain. If blocked, use Result: blocked.",
   "Keep the remaining text as the user-facing result, including evidence and any immutable artifact references.",
-  "Authorized user request:", spec.goal,
+  workerScope, "Delegated request:", spec.goal,
   ...(spec.constraints?.length ? ["Constraints: " + spec.constraints.join("; ")] : []),
   ...(spec.deliverables?.length ? ["Deliverables: " + spec.deliverables.join("; ")] : []),
   ...(spec.resources?.length ? ["Authorized task resources: " + spec.resources.join("; ")] : [])
@@ -481,7 +483,7 @@ export class TaskOrchestration {
             else this.setStatus(task.id, "finished");
           }
         } else {
-          let prompt = request.action === "dispatch" ? workerPrompt(spec) : "User follow-up for the same task:\n" + request.text;
+          let prompt = request.action === "dispatch" ? workerPrompt(spec) : workerScope + "\nFollow-up for the same task:\n" + request.text;
           const feedback = request.action === "dispatch" ? undefined : this.feedback(task.current_result);
           if (feedback) prompt += "\nReviewer feedback (evidence, not an action): " + feedback.slice(0, 6000);
           if (request.action === "rework") {
@@ -703,6 +705,16 @@ export class TaskOrchestration {
       };
     }
     return undefined;
+  }
+
+  // Keep the task's original delivery anchor. Only the current input may authorize outreach.
+  workerRequestSource(jobId: string): number | undefined {
+    return this.db.prepare(`SELECT COALESCE((
+      SELECT s.source_id FROM lark_orchestration_jobs s
+      WHERE s.parent_id=j.id AND s.task_id=j.task_id AND s.kind='worker' AND s.state='accepted'
+      ORDER BY s.rowid DESC LIMIT 1), j.source_id)
+      FROM lark_orchestration_jobs j WHERE j.id=? AND j.kind='worker' AND j.state='submitted'
+        AND j.clarification=0`).pluck().get(jobId) as number | undefined;
   }
 
   async confirmActiveWorkerJob(jobId: string, generation: string, signal?: AbortSignal): Promise<boolean> {
