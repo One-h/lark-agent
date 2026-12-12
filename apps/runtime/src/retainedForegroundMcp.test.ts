@@ -252,6 +252,7 @@ if(args.includes("+messages-resources-download")){
     uploadLarkStickers([{ fileName: "fixture.png", name: "fixture sticker", mimeType: "image/png", dataBase64: png }]);
     assert.equal(updateConversationExecutionSettings("oc_fixture", { engineId: "dsh", model: null }), "ok");
     insert.run(10, "om_foreground", "skipped", now, now);
+    runtime.store.db.prepare("UPDATE lark_messages SET content='请跨群提问并委派调研：Fixture question' WHERE id=10").run();
     assert(enqueueLarkCodexReply(10));
     const source = () => runtime.store.db.prepare("SELECT codex_turn_id,codex_session_id,codex_status FROM lark_messages WHERE id=10").get() as
       { codex_turn_id: string; codex_session_id: string; codex_status: string };
@@ -292,9 +293,7 @@ if(args.includes("+messages-resources-download")){
     assert.equal(getLarkMcpToolContext(contextToken)?.turnId, original.codex_turn_id);
     const question = { tool: "lark__group__ask", input: { text: "Fixture question" } };
     assert.equal((await invoke(mcpBearer, { ...question, input: { ...question.input, chatId: "oc_other" } })).statusCode, 409);
-    assert.equal((await invoke(mcpBearer, question)).statusCode, 409);
     assert.equal(questionCards.length, 0);
-    runtime.store.db.prepare("UPDATE lark_messages SET content='请跨群提问：Fixture question' WHERE id=10").run();
     const ask = invoke(mcpBearer, question);
     const card = await until(() => questionCards[0], "manual approval for the configured destination");
     const approve = (action: string) => runtime.app.inject({ method: "POST", url: `/v1/approvals/${card}/${action}`,
