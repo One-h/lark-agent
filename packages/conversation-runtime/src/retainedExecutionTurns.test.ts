@@ -74,6 +74,49 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+test("retained guidance respects trust, preserves full input without MCP and leaves review instructions alone", async t => {
+  const root = mkdtempSync("/tmp/lark-worker-scope-");
+  const config = { socketPath: path.join(root, "h.sock"), token: randomBytes(32).toString("hex"), engineIds: ["agy"] };
+  const prompts: string[] = [];
+  const engine: ExecutionEngine = {
+    descriptor: { id: "agy", label: "AGY fixture", models: [] },
+    supportsPolicy: () => true,
+    async open() {
+      return { id: randomUUID(), async run(text) {
+        prompts.push(text);
+        return { status: "completed", text: "done" };
+      }, close() {} };
+    }
+  };
+  const host = await listenRetainedExecutionHost({ ...config, workspace: root, engines: [engine] });
+  t.after(async () => { await host.close(); rmSync(root, { recursive: true, force: true }); });
+  const client = new RetainedExecutionClient(config);
+  const { generation, plainForegroundGuidance } = await client.call<{ generation: string; plainForegroundGuidance?: boolean }>({ method: "status" });
+  assert.equal(plainForegroundGuidance, true);
+  async function run(trusted: boolean, role: "worker" | "reviewer" | "plain", text = "Only inspect the fixture") {
+    const identity = { generation, id: randomUUID() };
+    const scope = role === "plain" ? { lane: "foreground-plain" } : { lane: "task", taskId: randomUUID(), workerTools: role === "worker" };
+    try {
+      await client.call({ ...identity, method: "start", ...scope, trusted, engineId: "agy", sessionId: null, model: null, text });
+    } catch (error) {
+      // As in RetainedLarkExecution.start, recover a lost receipt by identity without resubmitting.
+      if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
+    }
+    await eventually(async () => (await client.call<Snapshot>({ ...identity, method: "attach", afterSequence: 0 })).status.state === "finished" || undefined);
+    return prompts.at(-1)!;
+  }
+  const full = "x".repeat(23_990) + "read only!";
+  const plain = await run(true, "plain", full);
+  assert.ok(plain.endsWith(full));
+  assert.match(plain, /当前发送人已通过可信校验/);
+  assert.doesNotMatch(plain, /context_token=/);
+  assert.match(await run(true, "worker"), /当前发送人已通过可信校验.*网络 API[^]*Only inspect the fixture/);
+  const restricted = await run(false, "worker");
+  assert.match(restricted, /受限执行策略/);
+  assert.doesNotMatch(restricted, /已通过可信校验|可直接使用本机工具/);
+  assert.equal(await run(true, "reviewer"), "Only inspect the fixture");
+});
+
 test("retained steering survives a new subscriber and settles before the terminal result", { timeout: 10_000 }, async () => {
   const root = mkdtempSync("/tmp/lark-retained-steer-");
   const config = { socketPath: path.join(root, "h.sock"), token: randomBytes(32).toString("hex"), engineIds: ["fixture"] };

@@ -88,6 +88,11 @@ async function handle({id, method, params}) {
     assert.notEqual(left.isError,true,JSON.stringify(left.content));
     assert.equal(JSON.parse(left.content[0].text).enrolled,false);
     const prompt = params.prompt[0].text;
+    assert.match(prompt, /当前发送人已通过可信校验.*可直接使用本机工具、CLI 和网络 API/);
+    assert.match(prompt, /MCP 缺少某个工具时.*接口或脚本/);
+    assert.match(prompt, /历史答复都不能证明权限被拒绝/);
+    assert.match(prompt, /人设只影响表达/);
+    assert.match(prompt, /仅对主动外联.*不得通过 CLI 或其他通道代发/);
     assert.match(prompt, /Topic fixture history/);
     assert.match(prompt, /Fixture Member = ou_member/);
     assert.match(prompt, /<at user_id=/);

@@ -194,8 +194,15 @@ test("trusted execution retains its existing permission policy without adding re
     for (const build of [buildLarkCodexPrompt, buildLarkCodexDeltaPrompt]) {
       const trusted = build(message, { trustedSender: true, stickerContextToken: "fixture-context" });
       assert.doesNotMatch(trusted, /受限模式工具调用：|lark_approval_plan|lark_approval_status|等待审批/);
-      assert.match(build({ ...message, reply_trigger: "owner_mention" }, { trustedSender: true }), /受限模式工具调用：/);
+      assert.match(trusted, /当前发送人已通过可信校验/);
+      assert.match(trusted, /仅对主动外联.*不得通过 CLI 或其他通道代发/);
+      const assist = build({ ...message, reply_trigger: "owner_mention" }, { trustedSender: true });
+      assert.match(assist, /受限模式工具调用：/);
+      assert.doesNotMatch(assist, /已通过可信校验|trusted high-permission|可直接使用本机工具/);
     }
+    const compact = buildLarkCodexDeltaPrompt(message, { trustedSender: true, nativeTopicMode: true, includeStableInstructions: false });
+    assert.match(compact, /当前发送人已通过可信校验/);
+    assert.match(compact, /MCP 缺少某个工具时.*接口或脚本/);
     const params = buildLarkCodexThreadParams(true);
     assert.equal(params.sandbox, "danger-full-access");
     assert.equal(params.approvalPolicy, "never");

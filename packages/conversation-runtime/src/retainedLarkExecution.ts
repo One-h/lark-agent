@@ -157,7 +157,7 @@ export class RetainedLarkExecution {
     try {
       await this.client.call({ method: "start", generation: host.generation, id: turnId, engineId: input.engineId,
         text, ...(acceptsImages && input.images?.length && { images: input.images }), sessionId: input.sessionId, model: input.model, trusted: input.trusted,
-        ...(foreground ? { lane: "foreground" } : {}) }, this.lifetime.signal);
+        lane: foreground ? "foreground" : host.plainForegroundGuidance ? "foreground-plain" : undefined }, this.lifetime.signal);
     } catch (error) {
       trace.stage = "start_receipt";
       trace.record(error, turnId);

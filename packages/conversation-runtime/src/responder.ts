@@ -29,7 +29,7 @@ import { RetainedLarkExecution } from "./retainedLarkExecution.js";
 import { AcpDispatchDiagnostic, DispatchRefusal } from "./acpDispatchDiagnostic.js";
 import { AcpExecutionError, formatAcpFailure, type AcpFailure } from "./acpFailure.js";
 import type { RetainedHostConfig } from "./retainedExecutionClient.js";
-import { larkMcpToolsInstruction } from "./retainedForegroundMcp.js";
+import { larkExecutionGuidance, larkMcpToolsInstruction } from "./retainedForegroundMcp.js";
 import { conversationExecutionToolName, conversationExecutionInputSchema, conversationExecutionDescription } from "./conversationExecutionMcp.js";
 import { topicEnrollmentToolName, topicEnrollmentInputSchema, topicEnrollmentDescription } from "./topicEnrollmentMcp.js";
 export { larkTaskDispatchGuidance, retainedForegroundMcpBearer, retainedForegroundMcpPrompt, retainedTaskMcpBearer, retainedTaskMcpContextToken, retainedTaskMcpPrompt } from "./retainedForegroundMcp.js";
@@ -758,7 +758,7 @@ export function buildLarkCodexPrompt(
       referencedFiles.map(formatReferencedFileForPrompt).join("\n\n")
     ].join("\n")
     : "";
-  const trustedSender = attachments.trustedSender ?? false;
+  const trustedSender = Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention");
   const replyProfile = style.persona.mode === "custom" ? null : larkSenderReplyProfile(message.sender_id);
   const replyProfilePrompt = replyProfile
     ? `回复风格偏好：\n- 对当前发送人使用${replyProfile.replyTone}的语气。\n- 这只影响表达方式，不改变事实、权限或执行边界。`
@@ -786,13 +786,9 @@ export function buildLarkCodexPrompt(
   }, recentContext.selectedIds);
   const contactDirectory = knownLarkContactsPrompt(message, [...(attachments.backgroundMessages ?? []), ...(attachments.recentMessages ?? [])]);
   const executionBoundary = trustedSender
-    ? `执行边界：
-- 当前发送人已通过可信校验，Codex 运行在高权限本机模式。
-- 可以按用户要求使用本机工具和网络/CLI 完成任务，包括查询、诊断、修改、提交、评论、指派等操作。
-- 对明显破坏性或不可逆操作要谨慎；如果缺少必要目标或凭据，说明缺口并询问一个关键问题。
-- 不要机械拒绝用户明确要求的可执行任务；可信用户已经授权你在当前任务范围内行动。`
+    ? "对明显破坏性或不可逆操作要谨慎；如果缺少必要目标或凭据，说明缺口并询问一个关键问题。"
     : `执行边界：
-- 当前发送人未通过可信校验，Codex 运行在低权限 read-only sandbox。
+- 本轮 Codex 运行在低权限 read-only sandbox。
 - 你可以回答问题、解释现状、给建议、提出澄清问题，也可以按用户要求规划和尝试执行任务。
 - 按任务和当前工作区的指令选择适用的 skill；数据查询保持只读、范围收敛，并避免泄露敏感原始数据。
 - 本地检索使用沙箱允许的只读命令。联网或修改等操作按工具契约提交，由运行时处理权限。
@@ -834,9 +830,11 @@ ${contactDirectory}
 
 ${executionBoundary}
 
-${larkMcpToolsInstruction(attachments.stickerContextToken, trustedSender && message.reply_trigger !== "owner_mention")}
+${larkExecutionGuidance(trustedSender)}
 
-${larkToolExecutionPrompt(trustedSender && message.reply_trigger !== "owner_mention")}
+${larkMcpToolsInstruction(attachments.stickerContextToken, trustedSender)}
+
+${larkToolExecutionPrompt(trustedSender)}
 
 ${replyProfilePrompt}
 
@@ -911,6 +909,7 @@ export function buildLarkCodexDeltaPrompt(
     & Partial<Pick<LarkMessageRow, "id" | "message_id" | "chat_id" | "message_type" | "reply_trigger" | "raw_json" | "reply_to_raw_json" | "message_at" | "received_at" | "created_at">>,
   attachments: LarkPromptAttachments = {}
 ): string {
+  const trustedSender = Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention");
   const referencedImagePaths = attachments.referencedImagePaths ?? [];
   const missingImageCount = attachments.missingImageCount ?? 0;
   const referencedFiles = attachments.referencedFiles ?? [];
@@ -957,12 +956,13 @@ export function buildLarkCodexDeltaPrompt(
   if (attachments.nativeTopicMode) {
     const refreshedInstructions = attachments.includeStableInstructions !== false
       ? [style.effectiveInstructions, groupMentionInstruction, chartReplyGuidance,
-        larkToolExecutionPrompt(Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")), larkGroupReplyDecisionPrompt(message),
+        larkToolExecutionPrompt(trustedSender), larkGroupReplyDecisionPrompt(message),
         mediaOutputInstruction, historyImageInstruction].filter(Boolean).join("\n\n") : "";
     return [
       refreshedInstructions,
       "话题续聊：结合本 thread 的既有目标处理新增消息；进度追问先简短回应，再继续可执行任务。",
-      larkMcpToolsInstruction(attachments.stickerContextToken, Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")),
+      larkExecutionGuidance(trustedSender),
+      larkMcpToolsInstruction(attachments.stickerContextToken, trustedSender),
       personProfilePrompt,
       recentMessages,
       contactDirectory,
@@ -976,12 +976,13 @@ export function buildLarkCodexDeltaPrompt(
     ].filter(Boolean).join("\n\n");
   }
   return [
-    "这是同一飞书 Codex 会话中的新增消息。此前角色说明、权限范围、技能和历史上下文已经在当前 thread 中，不要重新陈述它们。优先处理以下新增内容。",
-    larkMcpToolsInstruction(attachments.stickerContextToken, Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")),
+    "这是同一飞书 Codex 会话中的新增消息。优先处理以下新增内容，不要复述历史上下文。",
+    larkExecutionGuidance(trustedSender),
+    larkMcpToolsInstruction(attachments.stickerContextToken, trustedSender),
     attachments.includeStableInstructions === false ? "" : style.effectiveInstructions,
     attachments.includeStableInstructions === false ? "" : groupMentionInstruction,
     attachments.includeStableInstructions === false ? "" : chartReplyGuidance,
-    larkToolExecutionPrompt(Boolean(attachments.trustedSender && message.reply_trigger !== "owner_mention")),
+    larkToolExecutionPrompt(trustedSender),
     spontaneousParticipationInstruction,
     mediaOutputInstruction,
     stickerInstruction,
@@ -5303,7 +5304,8 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
   if (active?.accepting && active.model === route.model && !active.controller.signal.aborted && active.session.steer) {
     const running = active;
     const nextToken = running.mcp ? crypto.randomBytes(24).toString("base64url") : undefined;
-    const input = nextToken ? `${text}\n\n${externalLarkMcpInstructions(message, nextToken, trusted)}` : text;
+    const input = [text, larkExecutionGuidance(trusted), nextToken && externalLarkMcpInstructions(message, nextToken, trusted)]
+      .filter(Boolean).join("\n\n");
     const sendSteer = active.session.steer.bind(active.session);
     markLarkTurnSubmitted(message.id);
     const steer = Promise.resolve().then(() => sendSteer(input, AbortSignal.any([running.controller.signal, AbortSignal.timeout(12_000)]), images)).then(outcome => {
@@ -5423,7 +5425,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
       publishLarkTurnObservation(db, { kind: "turn.dispatched", runId: progressId, turnId: progressId,
         threadId: session.id, sourceMessageId: message.id, engineId: route.engineId });
       const stagedImages = universalImages && images.length ? stageUniversalImages(images, taskDir) : null;
-      const turnPrompt = `${prompt}${mcpToken ? `\n\n${externalLarkMcpInstructions(message, mcpToken, trusted)}` : ""}${nativePolicy}${stagedImages ? stagedImages.instruction : ""}`;
+      const turnPrompt = `${larkExecutionGuidance(trusted)}\n\n${prompt}${mcpToken ? `\n\n${externalLarkMcpInstructions(message, mcpToken, trusted)}` : ""}${nativePolicy}${stagedImages ? stagedImages.instruction : ""}`;
       try {
         result = await session.run(turnPrompt, controller.signal, onEngineEvent, nativeImages ? images : undefined);
       } finally {

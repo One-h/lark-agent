@@ -7,7 +7,7 @@ import { z } from "zod";
 import { validLarkCodexModel } from "./context.js";
 import type { ExecutionEngine } from "./executionEngines.js";
 import { engineImageBytes, larkExecutionPolicy } from "./executionEngines.js";
-import { retainedForegroundMcpPrompt, retainedTaskMcpPrompt } from "./retainedForegroundMcp.js";
+import { larkExecutionGuidance, retainedForegroundMcpPrompt, retainedTaskMcpPrompt } from "./retainedForegroundMcp.js";
 import { RetainedExecutionTurns } from "./retainedExecutionTurns.js";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/);
@@ -22,7 +22,7 @@ const calls = z.discriminatedUnion("method", [
     method: z.literal("start"), generation, id, engineId: id, text: z.string().min(1).max(24_000),
     sessionId: z.string().min(1).max(256).nullable(), model: z.string().min(1).max(256).nullable(),
     trusted: z.boolean(), deadline: z.iso.datetime().optional(), cwd: z.string().min(1).max(4096).optional(),
-    lane: z.enum(["foreground", "task"]).optional(), taskId: z.uuid().optional(),
+    lane: z.enum(["foreground", "foreground-plain", "task"]).optional(), taskId: z.uuid().optional(),
     workerTools: z.boolean().optional(),
     resumeProof: z.string().regex(/^[a-f0-9]{64}$/).optional(), images: foregroundImages.optional()
   }),
@@ -145,7 +145,7 @@ export async function listenRetainedExecutionHost(options: {
       if (call.method === "status") {
         const fixedAvailable = pinnedWorkspace(options.workspace, fixedWorkspace);
         const fixed = capabilities(fixedAvailable && options.workspace, false);
-        return send(200, { generation: hostGeneration, workspace: options.workspace, unacknowledgedTurns: turns.unacknowledgedCount,
+        return send(200, { generation: hostGeneration, workspace: options.workspace, plainForegroundGuidance: true, unacknowledgedTurns: turns.unacknowledgedCount,
           engines: fixed.map(engine => fixedAvailable && supportsForegroundMcp(engine.id)
             ? { ...engine, foregroundLarkTools: true, foregroundMediaTools: Boolean(options.foregroundMediaMcpServer) } : engine),
           taskWorkspaces: [{ cwd: options.workspace, engines: fixed }, ...[...taskWorkspaces].flatMap(([cwd, identity]) => {
@@ -216,7 +216,10 @@ export async function listenRetainedExecutionHost(options: {
         } };
       const text = foreground ? retainedForegroundMcpPrompt(call.text, options.token, hostGeneration, call.id, call.trusted)
         : taskServer ? retainedTaskMcpPrompt(call.text, options.token, hostGeneration, call.id) : call.text;
-      turns.start(call.id, engine, start, text, duration, call.images);
+      // Add guidance after admission so it cannot displace user input within the 24k transport budget.
+      const guided = foreground || call.lane === "foreground-plain" || (task && call.workerTools);
+      const prompt = guided ? larkExecutionGuidance(call.trusted) + "\n\n" + text : text;
+      turns.start(call.id, engine, start, prompt, duration, call.images);
       if (foreground) foregroundTurns.add(call.id);
       if (taskScope) taskScopes.set(call.id, taskScope);
       send(202, { started: true });

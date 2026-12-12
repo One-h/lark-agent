@@ -357,6 +357,7 @@ test("group and direct chat execution settings share the registry without mixing
     assert.equal((await select(group, null)).statusCode, 409);
     release!(); await waitForReply(first);
     assert.match(prompts[0], /Use only the fixture style/);
+    assert.match(prompts[0], /当前发送人已通过可信校验.*人设只影响表达/);
     assert.match(prompts[0], /历史是参考资料[^]*historical group message[^]*当前飞书消息：\nhold the turn/);
     assert.equal(prompts.length, 1, "old group history must not be dispatched as a new turn");
     assert.deepEqual(opened[0], { engineId: "fixture", sessionId: null, model: "provider/unlisted-model[1m]", policy: larkExecutionPolicy(f.root, true) });
@@ -369,6 +370,7 @@ test("group and direct chat execution settings share the registry without mixing
     const replyAfterRestart = await send(group, "resume group");
     await waitForReply(replyAfterRestart);
     assert.equal(opened.at(-1)?.sessionId, "fixture-session-1");
+    assert.match(prompts.at(-1)!, /当前发送人已通过可信校验.*网络 API/);
     const topic = "omt_child";
     const inherited = await send(group, "independent topic", { thread_id: topic });
     await waitForReply(inherited);
@@ -458,7 +460,8 @@ test("topic engine routes are protected, isolated and persistent; live steering 
     assert.equal((await select("fixture-next")).statusCode, 409);
     const follow = await f.message({ content: "steer current external turn" });
     await until(() => follow.row().codex_status === "running");
-    assert.deepEqual(steered, ["steer current external turn"]);
+    assert.equal(steered.length, 1);
+    assert.match(steered[0], /^steer current external turn[^]*当前发送人已通过可信校验/);
     assert.equal(prompts.length, 1);
     assert.match(prompts[0], /lark-chart/);
     assert.ok(prompts[0].endsWith("start external turn"));
@@ -554,6 +557,7 @@ createInterface({input:process.stdin}).on("line",l=>{
   reply(m.id,{sessionId,modes:{currentModeId:"default",availableModes:[{id:"default",name:"Default"}]}});
  }
  else if(m.method==="session/prompt"){
+  if(/已通过可信校验|可直接使用本机工具/.test(m.params.prompt[0].text))throw Error("Trusted guidance on a restricted turn");
   prompt=m.id;timer=setInterval(()=>{if(existsSync(${JSON.stringify(gate)})){clearInterval(timer);next()}},15);
  }else if(m.method==="session/cancel"){
   clearInterval(timer);reply(prompt,{stopReason:"cancelled"});
@@ -671,6 +675,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       currentValue:'medium',options:[{value:'medium',name:'Medium'}]}]});
   }else respond(rpc,{configOptions:config(params.value==="unconfirmed-model"?"default":params.value)});
  }else if(method==='session/prompt'){
+  if(!/当前发送人已通过可信校验.*MCP 缺少某个工具时.*接口或脚本/.test(params.prompt[0].text))throw Error('Missing trusted execution guidance');
   const text=params.prompt[0].text.split('\\n\\n当前飞书消息：\\n').at(-1);
   if(params.sessionId!==id)throw Error('Prompt addressed to wrong session');
   if(text.includes('quoted fixture')){chunk('The example says: API key not valid. Please pass a valid API key.','example');respond(rpc,{stopReason:'end_turn'});return;}
