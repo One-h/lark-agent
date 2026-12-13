@@ -296,6 +296,28 @@ test("the original worker receives follow-up and can finish without an artifact 
   assert.deepEqual(f.targets, [2]);
 });
 
+test("only the approved Worker input can inherit a foreground decision across reattach and steer", async t => {
+  const f = fixture(t);
+  const task = await f.service.command({ ...origin, turnId: "turn-a" }, dispatch, async () => ({ turnGrant: "manual" as const }));
+  await tick(f);
+  const job = String(f.starts[0].id);
+  f.restart();
+  assert.equal(f.service.workerTurn(job)?.grant, "manual");
+  await f.service.command({ ...origin, messageId: 2, turnId: "turn-b" }, { action: "follow_up", taskId: taskId(task),
+    expectedRevision: f.revision(taskId(task)), text: "Check a different item", expandsScope: false }, approved);
+  await tick(f);
+  assert.equal(f.service.workerTurn(job)?.sourceId, 2);
+  assert.equal(f.service.workerTurn(job)?.grant, undefined);
+  await f.service.command({ ...origin, messageId: 3, turnId: "turn-c" }, { action: "follow_up", taskId: taskId(task),
+    expectedRevision: f.revision(taskId(task)), text: "Add the other region", expandsScope: true },
+    async () => ({ turnGrant: "automatic" as const }));
+  await tick(f);
+  assert.equal(f.service.workerTurn(job)?.sourceId, 3);
+  assert.equal(f.service.workerTurn(job)?.grant, "automatic");
+  f.deny();
+  assert.equal(f.service.workerTurn(job), undefined);
+});
+
 test("unsupported steering opens the next turn in the same worker session, once", async t => {
   const f = fixture(t);
   const result = await f.service.command(origin, dispatch, approved);

@@ -167,6 +167,10 @@ export function boundedReadApprovalPlan(plan?: ApprovalPlan): ApprovalPlan | und
   return steps?.length ? { goal: "本轮只读排查", impact: "仅限已审核的只读查询，不授权写入或部署。", steps } : undefined;
 }
 
+export function isProtectedTurnWrite(operation: string): boolean {
+  return /forge\.deploy\.production:|--execute|\bargocd\b.*\bapp\s+sync\b|\bkubectl\b.*\b(?:apply|patch|delete|edit|scale|rollout\s+restart)\b/i.test(operation);
+}
+
 /** An intent is not a permission to run unrecognized shell commands. The
  * precise declared steps remain usable if no semantic matcher is available. */
 export function wholeTurnScope(first: TurnApprovalInput, plan?: ApprovalPlan, readOnlyTask = false) {
@@ -179,7 +183,7 @@ export function wholeTurnScope(first: TurnApprovalInput, plan?: ApprovalPlan, re
     if (candidate.messageId !== first.messageId || candidate.senderId !== first.senderId || candidate.turnId !== first.turnId
       || candidate.originalMessage !== first.originalMessage || !candidate.operationKind) return false;
     if (first.readOnlyWholeTask && (!candidate.readOnlyWholeTask || !hasWholeTurnReadScope(candidate))) return false;
-    const remoteWrite = /forge\.deploy\.production:|--execute|\bargocd\b.*\bapp\s+sync\b|\bkubectl\b.*\b(?:apply|patch|delete|edit|scale|rollout\s+restart)\b/i.test(candidate.operation);
+    const remoteWrite = isProtectedTurnWrite(candidate.operation);
     if (readOnlyTask && (remoteWrite || plan?.steps.some(step => step.effect === "remote-write"
       && planCoversOperation({ ...plan, steps: [step] }, candidate)))) return false;
     if (manual && !remoteWrite && !first.readOnlyWholeTask && !candidate.readOnlyWholeTask) return true;

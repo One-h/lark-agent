@@ -187,16 +187,14 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await app.app.inject({ method: "POST", url: `/v1/approvals/${card.approvalId}/approve-turn`, headers: auth })).statusCode, 200);
     assert.deepEqual((await waitFor(() => confirmations().find(r => r.id === "confirm-valid"))).result, { action: "accept", content: {} });
     assert.equal(writes, 0);
-    const changed = call("forge__deploy__production", { repo: "other-fixture" });
-    const changedCard = await waitFor(() => cards[1]);
+    const blocked = await call("forge__deploy__production", { repo: "other-fixture" });
     assert.equal(writes, 0);
-    assert.equal((await app.app.inject({ method: "POST", url: `/v1/approvals/${changedCard.approvalId}/reject`, headers: auth })).statusCode, 200);
-    const rejected = await changed;
-    assert.equal(rejected.isError, true);
-    assert.match(JSON.stringify(rejected.content), /审批人明确拒绝/);
+    assert.equal(cards.length, 1);
+    assert.equal(blocked.isError, true);
+    assert.match(JSON.stringify(blocked.content), /超出本轮授权范围/);
     const approvalState = await call("lark_approval_status", {});
     assert.notEqual(approvalState.isError, true);
-    assert.match(JSON.stringify(approvalState.content), /rejected/);
+    assert.doesNotMatch(JSON.stringify(approvalState.content), /rejected/);
     assert.doesNotMatch(JSON.stringify(approvalState.content), /ou_owner|demo-api|forge\.deploy/);
     assert.equal(Boolean((await call("forge__deploy__production", input)).isError), false);
     assert.equal(writes, 1);
@@ -206,7 +204,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal(Boolean(cached.isError), false);
     assert.match(JSON.stringify(cached.content), /applied/);
     assert.equal(writes, 1);
-    assert.equal(cards.length, 2);
+    assert.equal(cards.length, 1);
     assert.equal(Boolean((await call("forge__deploy__inspect", input, "x".repeat(32))).isError), true);
     await codexAppServer.request("fixture/finish", {});
     await waitFor(() => row().codex_status === "answered");
@@ -270,14 +268,14 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     await confirm("confirm-owner", { turnId: "fixture-owner-turn",
       _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "lark__message__send", tool_params: { context_token: ownerToken, input: message } } });
     assert.deepEqual((await waitFor(() => confirmations().find(r => r.id === "confirm-owner"))).result, { action: "accept", content: {} });
-    assert.equal(cards.length, 2);
+    assert.equal(cards.length, 1);
     const groupQuestion = { text: "What is the warehouse status?" };
     assert.equal((await call("lark__group__ask", { ...groupQuestion, chatId: "oc_other" }, ownerToken)).isError, true);
     assert.equal((await call("lark__group__ask", groupQuestion, ownerToken)).isError, true);
     assert.equal(questionsSent, 0);
     app.store.db.prepare("UPDATE lark_messages SET content='请跨群询问仓库状态' WHERE id=?").run(ownerId);
     const asked = call("lark__group__ask", groupQuestion, ownerToken);
-    const groupCard = await waitFor(() => cards[2]);
+    const groupCard = await waitFor(() => cards[1]);
     assert.equal(questionsSent, 0);
     const cardJson = JSON.stringify(buildLarkExecutionApprovalCard({
       ...groupCard, requester: "Fixture", operation: "", originalMessage: "", cwd: root, reason: null, allowPlanApproval: false
@@ -366,29 +364,29 @@ test("an opted-in restricted engine gets the shared MCP catalog and loses access
     const call = (tool: string, input: unknown, contextToken = token) =>
       app.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call", headers: { authorization: `Bearer ${secret}` },
         payload: { tool, contextToken, input } });
-    const submit = (contextToken = token) => call("lark_approval_plan", { goal: "Fixture deploy", impact: "Modify one fixture only",
-      steps: [{ intent: "Deploy demo", effect: "remote-write", kind: "capability", operation: 'forge.deploy.production: {"repo":"demo-api"}', cwd: null }] }, contextToken);
+    const submit = (contextToken = token, repo = "demo-api") => call("lark_approval_plan", { goal: "Fixture deploy", impact: "Modify one fixture only",
+      steps: [{ intent: "Deploy demo", effect: "remote-write", kind: "capability", operation: "forge.deploy.production: " + JSON.stringify({ repo }), cwd: null }] }, contextToken);
     assert.equal((await submit()).statusCode, 200);
     const first = call("forge__deploy__production", { repo: "demo-api" });
     const firstCard = await waitFor(() => cards[0]);
     assert.equal(writes, 0);
-    const approve = (id: number) => app.app.inject({ method: "POST", url: `/v1/approvals/${id}/approve`, headers: auth });
+    const approve = (id: number) => app.app.inject({ method: "POST", url: `/v1/approvals/${id}/approve-turn`, headers: auth });
     assert.equal((await approve(firstCard)).statusCode, 200);
     assert.equal((await first).statusCode, 200);
     const pending = call("forge__deploy__production", { repo: "other-fixture" });
-    const secondCard = await waitFor(() => cards[1]);
+    assert.equal((await pending).statusCode, 409);
+    assert.equal(cards.length, 1);
     insert.run(3, "om_followup", now, now);
     assert.equal(enqueueLarkCodexReply(3), true);
     await waitFor(() => app.store.db.prepare("SELECT codex_turn_id FROM lark_messages WHERE id=3").pluck().get() || undefined);
     const nextToken = steered?.match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
     assert(nextToken && nextToken !== token);
-    assert.equal((await approve(secondCard)).statusCode, 409);
-    assert.equal((await pending).statusCode, 409);
+    assert.equal((await approve(firstCard)).statusCode, 409);
     assert.equal(writes, 1);
     assert.equal((await submit()).statusCode, 409);
-    assert.equal((await submit(nextToken)).statusCode, 200);
+    assert.equal((await submit(nextToken, "third-fixture")).statusCode, 200);
     const ambiguous = call("forge__deploy__production", { repo: "third-fixture" }, nextToken);
-    const thirdCard = await waitFor(() => cards[2]);
+    const thirdCard = await waitFor(() => cards[1]);
     insert.run(4, "om_ambiguous", now, now);
     app.store.db.prepare("UPDATE lark_messages SET content='Ambiguous follow-up' WHERE id=4").run();
     assert.equal(enqueueLarkCodexReply(4), true);
@@ -407,6 +405,7 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
     const goal = "只读测算并交付复测计划，本轮不创建生产任务。";
     const cards: string[] = [], receipts: string[] = [];
     let reviews = 0, starts = 0, approvalId = 0, prompt = "", allowed: boolean | undefined;
+    const answers = new Map<string, boolean>();
     let finish!: () => void;
     const hold = new Promise<void>(resolve => { finish = resolve; });
     const engine: ExecutionEngine = {
@@ -430,6 +429,17 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
         if (request.method === "status") return { generation: "fixture-gen", workspace: root, engines,
           taskWorkspaces: [{ cwd: other, engines }] } as T;
         if (request.method === "start") { starts++; return {} as T; }
+        if (request.method === "attach") {
+          const id = "op-" + answers.size;
+          return { engineId: "claude", status: { state: "active", sessionId: "worker" },
+            approvals: answers.size >= 8 ? [] : [{ id, operation: {
+              engineId: "claude", cwd: mode === "other-workspace" ? other : root,
+              text: answers.size === 7 ? "Request additional permissions" : 'acp.claude.run_command: {"command":"ls ' + id + '"}' } }] } as T;
+        }
+        if (request.method === "answerApproval") {
+          answers.set(String(request.requestId), request.allow === true);
+          return {} as T;
+        }
         return null as T;
       } },
       turnApprovalReviewer: async input => {
@@ -486,6 +496,12 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
       if (mode !== "rejected") {
         runtime.tickPlugins();
         await waitFor(() => starts > 0);
+        finish();
+        await waitFor(() => db.prepare("SELECT 1 FROM lark_messages WHERE id=2 AND codex_status NOT IN ('queued','running')").get());
+        await waitFor(() => { runtime.tickPlugins(); return answers.size === 8; });
+        assert.deepEqual([...answers.values()], [...Array(7).fill(true), false]);
+        assert.equal(cards.length, mode === "automatic" ? 0 : 1);
+        assert.equal(reviews, mode === "disabled" ? 0 : mode === "other-workspace" ? 2 : 1);
       }
       assert.equal(starts, mode === "rejected" ? 0 : 1);
       if (mode === "automatic") {
@@ -504,10 +520,12 @@ test("delegation MCP uses the source identity and does not start before the orig
   let prompt: string | undefined, finish!: () => void;
   const cards: number[] = [];
   const starts: unknown[] = [];
+  let afterDispatch!: () => Promise<boolean>;
   const hold = new Promise<void>(resolve => { finish = resolve; });
   const engine: ExecutionEngine = {
-    descriptor: { id: "fixture", label: "Fixture", models: [] }, supportsLarkMcp: true, supportsPolicy: () => true,
-    async open() { return { id: "fixture-session", close() {}, async run(text) {
+    descriptor: { id: "fixture", label: "Fixture", models: [] }, supportsLarkMcp: true, supportsNativeApproval: true, supportsPolicy: () => true,
+    async open({ authorizeNative }) { return { id: "fixture-session", close() {}, async run(text, signal) {
+      afterDispatch = () => authorizeNative!({ engineId: "fixture", text: "read fixture", cwd: root }, signal, () => true);
       prompt = text; await hold; return { status: "completed", text: "Request registered." };
     } }; }
   };
@@ -586,8 +604,10 @@ test("delegation MCP uses the source identity and does not start before the orig
     assert.equal(cards.length, 1);
     runtime.tickPlugins();
     assert.equal(starts.length, 0);
-    assert.equal((await runtime.app.inject({ method: "POST", url: `/v1/approvals/${approval}/approve`, headers: auth })).statusCode, 200);
+    assert.equal((await runtime.app.inject({ method: "POST", url: "/v1/approvals/" + approval + "/approve", headers: auth })).statusCode, 409);
+    assert.equal((await runtime.app.inject({ method: "POST", url: `/v1/approvals/${approval}/approve-turn`, headers: auth })).statusCode, 200);
     assert.equal(JSON.parse((await call).json().text).status, "approved");
+    assert.equal(await afterDispatch(), true);
     runtime.tickPlugins();
     await waitFor(() => starts[0]);
     assert.equal(cards.length, 1);

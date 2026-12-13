@@ -221,14 +221,18 @@ test("background worker lark_tools scope and task orchestration concurrency sett
   assert.equal(staleCall.statusCode, 409);
 });
 
-test("delegated Worker can approve a single native request after the foreground ends", { timeout: 15_000 }, async t => {
+for (const decision of ["approve-turn", "reject", "expire", "automatic"] as const)
+test("delegated Worker shares one turn decision after the foreground ends: " + decision, { timeout: 15_000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lark-worker-approval-"));
   const socketDir = fs.mkdtempSync("/tmp/lark-worker-approval-");
   const socketPath = path.join(socketDir, "engine.sock");
   const hostToken = "h".repeat(40);
-  const cards: { id: number; operation: string; allowPlanApproval?: boolean }[] = [];
+  const cards: { id: number; operation: string; allowPlanApproval?: boolean; wholeTask?: boolean }[] = [];
+  let reviews = 0;
   const decisions: boolean[] = [];
   const withdrawn = new AbortController();
+  let resume!: () => void;
+  const pause = new Promise<void>(resolve => { resume = resolve; });
   const engine: ExecutionEngine = {
     descriptor: { id: "codex", label: "Codex fixture", models: [] },
     supportsPolicy: () => true,
@@ -236,7 +240,15 @@ test("delegated Worker can approve a single native request after the foreground 
       return {
         id: "worker-session",
         async run(_text, signal) {
-          for (const operation of ["allow", "reject", "expire", "withdraw", "replacement"]) {
+          for (const operation of [...(decision === "approve-turn" ? ["withdraw"] : []), "one", "two", "three"]) {
+            if (operation === "two") {
+              if (decision === "automatic") {
+                for (const text of ["Run command: git push", "Modify workspace files", "Request additional permissions"]) {
+                  decisions.push(await authorizeNative!({ engineId: "codex", text, cwd: dir }, signal, () => true));
+                }
+              }
+              await pause;
+            }
             const requestSignal = operation === "withdraw" ? AbortSignal.any([signal, withdrawn.signal]) : signal;
             decisions.push(await authorizeNative!({ engineId: "codex", text: "fixture " + operation, cwd: dir },
               requestSignal, () => !requestSignal.aborted));
@@ -250,6 +262,7 @@ test("delegated Worker can approve a single native request after the foreground 
   const host = await listenRetainedExecutionHost({ socketPath, token: hostToken, workspace: dir, engines: [engine] });
   let runtime: ReturnType<typeof createRuntime>;
   t.after(async () => {
+    resume();
     if (runtime) {
       await runtime.app.close();
       if (runtime.store.db.open) runtime.stop();
@@ -258,18 +271,22 @@ test("delegated Worker can approve a single native request after the foreground 
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(socketDir, { recursive: true, force: true });
   });
-  runtime = createRuntime({
+  const startRuntime = () => createRuntime({
     mode: "active", databasePath: path.join(dir, "runtime.sqlite"), workspaceRoot: dir, runtimeToken: "fixture-auth",
     trustedSenderIds: [], approverId: "ou_owner", taskOrchestrationEnabled: true,
     taskOrchestrationChatIds: ["oc_fixture"], retainedEngineHost: { socketPath, token: hostToken, engineIds: ["codex"] },
+    turnApprovalReviewer: async () => { reviews++; return { decision: "approve_turn", reason: "fixture" }; },
+    autoApprovalNotificationSender: async () => ({ ok: true, messageId: "om_notice", chatId: null, messageAt: null, messageType: "interactive" }),
     approvalCardSender: (_approver, card) => {
-      cards.push({ id: card.approvalId, operation: card.operation, allowPlanApproval: card.allowPlanApproval });
+      cards.push({ id: card.approvalId, operation: card.operation, allowPlanApproval: card.allowPlanApproval, wholeTask: card.wholeTask });
       return { ok: true, messageId: "om_card_" + card.approvalId };
     },
     approvalCardUpdater: () => {},
     textReplySender: () => ({ ok: true, messageId: "om_out", chatId: "oc_fixture", messageAt: null, messageType: "text" })
   });
+  runtime = startRuntime();
   const db = runtime.store.db;
+  runtime.store.setSetting("turnAutoApprovalEnabled", String(decision === "automatic"));
   const now = new Date().toISOString();
   db.prepare(`INSERT INTO lark_messages
     (id, message_id, chat_id, chat_type, sender_id, sender_type, direction, message_type, content, reply_trigger,
@@ -295,37 +312,48 @@ test("delegated Worker can approve a single native request after the foreground 
     await waitFor(() => cards.length > index, "manual approval card missing for " + operation);
     const item = cards[index]!;
     assert.equal(item.operation, "fixture " + operation);
-    assert.equal(item.allowPlanApproval, false);
+    assert.equal(item.allowPlanApproval, true);
+    assert.equal(item.wholeTask, true);
     assert.equal(runtime.store.approval(item.id)?.turn_id, jobId);
     return item.id;
   };
   const click = (id: number, action: "approve" | "approve-turn" | "reject" = "approve", actor = "ou_owner", message = "om_card_" + id) =>
     runtime.decideApprovalFromCard({ action_value: { approval_id: id, action }, operator_id: actor, message_id: message });
 
-  const allow = await card(0, "allow");
-  runtime.expireApprovals();
-  assert.equal(runtime.store.approval(allow)?.status, "pending");
-  assert.equal((await click(allow, "approve", "ou_requester")).ok, false);
-  assert.equal((await click(allow, "approve", "ou_owner", "om_other_card")).ok, false);
-  assert.equal((await click(allow, "approve-turn")).ok, false);
-  assert.deepEqual(decisions, []);
-  assert.equal((await click(allow)).ok, true);
-  assert.equal((await click(allow)).ok, false);
-  assert.equal(runtime.store.approval(allow)?.approval_scope, "once");
-  const reject = await card(1, "reject");
-  assert.equal((await click(reject, "reject")).ok, true);
-  assert.equal(runtime.store.approval(reject)?.status, "rejected");
-  const expire = await card(2, "expire");
-  db.prepare("UPDATE lark_capability_approvals SET expires_at=? WHERE id=?").run(new Date(0).toISOString(), expire);
-  runtime.expireApprovals();
-  assert.equal(runtime.store.approval(expire)?.status, "expired");
-  const stale = await card(3, "withdraw");
-  withdrawn.abort();
-  const replacement = await card(4, "replacement");
-  assert.equal((await click(stale)).ok, false);
-  assert.equal(runtime.store.approval(stale)?.status, "failed");
-  assert.equal(runtime.store.approval(replacement)?.status, "pending");
-  assert.equal((await click(replacement)).ok, true);
-  await waitFor(() => decisions.length === 5, "Worker did not receive all native decisions");
-  assert.deepEqual(decisions, [true, false, false, false, true]);
+  if (decision === "approve-turn") {
+    const stale = await card(0, "withdraw");
+    withdrawn.abort();
+    await card(1, "one");
+    assert.equal((await click(stale, "approve-turn")).ok, false);
+    assert.equal(runtime.store.approval(stale)?.status, "failed");
+  }
+  if (decision !== "automatic") {
+    const id = await card(decision === "approve-turn" ? 1 : 0, "one");
+    runtime.expireApprovals();
+    assert.equal(runtime.store.approval(id)?.status, "pending");
+    assert.equal((await click(id, "approve-turn", "ou_requester")).ok, false);
+    assert.equal((await click(id, "approve-turn", "ou_owner", "om_other_card")).ok, false);
+    assert.equal((await click(id, "approve")).ok, false);
+    if (decision === "expire") {
+      db.prepare("UPDATE lark_capability_approvals SET expires_at=? WHERE id=?").run(new Date(0).toISOString(), id);
+      runtime.expireApprovals();
+      assert.equal(runtime.store.approval(id)?.status, "expired");
+    } else {
+      assert.equal((await click(id, decision)).ok, true);
+      assert.equal((await click(id, decision)).ok, false);
+      if (decision === "approve-turn") assert.equal(runtime.store.approval(id)?.approval_scope, "turn");
+      else assert.equal(runtime.store.approval(id)?.status, "rejected");
+    }
+  }
+  const firstCount = decision === "approve-turn" ? 2 : decision === "automatic" ? 4 : 1;
+  await waitFor(() => decisions.length === firstCount, "missing first Worker decision");
+  await runtime.app.close();
+  runtime.stop();
+  runtime = startRuntime();
+  resume();
+  await waitFor(() => decisions.length === firstCount + 2, "Worker did not receive all native decisions");
+  assert.deepEqual(decisions, decision === "approve-turn" ? [false, true, true, true]
+    : decision === "automatic" ? [true, false, false, false, true, true] : [false, false, false]);
+  assert.equal(reviews, decision === "automatic" ? 1 : 0);
+  assert.equal(cards.length, decision === "approve-turn" ? 2 : decision === "automatic" ? 0 : 1);
 });

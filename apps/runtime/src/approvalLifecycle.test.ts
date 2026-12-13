@@ -42,7 +42,7 @@ async function fixture(reviewer?: RuntimeConfig["turnApprovalReviewer"], native 
     input: { repo: "demo-api", apps: ["demo-api"], expectedRevision: revision },
     context: { larkMessageId: 1, chatId: "oc_private", trustScope: "untrusted", turnId: "turn-one" }
   }, { authorization: "Bearer fixture-token" }, signal);
-  const decide = (id: number, decision = "approve") => runtime.app.inject({ method: "POST", url: `/v1/approvals/${id}/${decision}`, headers: { authorization: "Bearer fixture-token" } });
+  const decide = (id: number, decision = "approve-turn") => runtime.app.inject({ method: "POST", url: `/v1/approvals/${id}/${decision}`, headers: { authorization: "Bearer fixture-token" } });
   return { root, runtime, host, cards, updates, seed, invoke, decide, writes: () => writes,
     holdHost() { let release!: () => void; hostBarrier = new Promise<void>(resolve => { release = resolve; }); return release; },
     row: () => runtime.store.db.prepare("SELECT * FROM lark_messages WHERE id=1").get() as any,
@@ -77,7 +77,7 @@ test("native and capability cards share actions, fields and truthful once/turn t
   assert.match(operation, /仓库：demo-api/); assert.match(operation, /目标版本：abcdef0/); assert.doesNotMatch(operation, /execute/);
 });
 
-test("single-call authorization is not reused; human turn permission is scoped and replay-safe", async () => {
+test("ordinary manual cards reject single-call approval and reuse the same turn grant", async () => {
   const f = await fixture();
   try {
     f.seed();
@@ -86,17 +86,17 @@ test("single-call authorization is not reused; human turn permission is scoped a
     assert.equal((await f.runtime.decideApprovalFromCard({ action_value: { approval_id: f.cards[0].approvalId, action: "approve-turn" }, operator_id: "ou_other", message_id: "om_card_1" })).ok, false);
     assert.equal((await f.runtime.decideApprovalFromCard({ action_value: { approval_id: f.cards[0].approvalId, action: "approve-turn" }, operator_id: "ou_owner", message_id: "om_wrong" })).ok, false);
     assert.equal(f.writes(), 0);
-    await f.decide(f.cards[0].approvalId); assert.equal((await first).status, 200);
-    const second = f.invoke("bbbbbbb"); await until(() => f.cards.length === 2);
+    assert.equal((await f.decide(f.cards[0].approvalId, "approve")).statusCode, 409);
+    assert.equal(f.writes(), 0);
+    assert.equal((await f.decide(f.cards[0].approvalId, "approve-turn")).statusCode, 200);
+    assert.equal((await first).status, 200);
+    assert.equal(f.runtime.store.approval(f.cards[0].approvalId)?.approval_scope, "turn");
+    assert.equal((await f.decide(f.cards[0].approvalId, "approve-turn")).statusCode, 409);
+    assert.equal((await f.invoke()).status, 200);
+    assert.equal(f.cards.length, 1);
     assert.equal(f.writes(), 1);
-    assert.equal((await f.runtime.decideApprovalFromCard({ action_value: { approval_id: f.cards[1].approvalId, action: "approve-turn" }, operator_id: "ou_owner", message_id: `om_card_${f.cards[1].approvalId}` })).ok, true);
-    assert.equal((await second).status, 200);
-    assert.equal(f.runtime.store.approval(f.cards[1].approvalId)?.approval_scope, "turn");
-    assert.equal((await f.invoke("ccccccc")).status, 200); assert.equal(f.cards.length, 2);
-    assert.equal((await f.decide(f.cards[1].approvalId, "approve-turn")).statusCode, 409);
-    assert.equal((await f.invoke("bbbbbbb")).status, 200); assert.equal(f.writes(), 3);
     f.runtime.store.db.prepare("UPDATE lark_messages SET codex_turn_id='other-turn' WHERE id=1").run();
-    assert.equal((await f.invoke("ddddddd")).status, 409); assert.equal(f.writes(), 3);
+    assert.equal((await f.invoke("ddddddd")).status, 409); assert.equal(f.writes(), 1);
     const history = (await f.runtime.app.inject({ method: "GET", url: "/v1/approval-history?kind=manual", headers: { authorization: "Bearer fixture-token" } })).json();
     assert.ok(history.items.some((row: any) => row.kind === "capability" && row.scope === "turn"));
   } finally { await f.close(); }

@@ -98,18 +98,11 @@ test("a host plan approved once covers exact arguments and not a changed target"
     assert.equal(effects.length, 0);
     assert.equal((await decide(cards[0].approvalId, "approve-turn")).statusCode, 200);
     assert.equal((await first).statusCode, 200);
-    const wrongType = invokeInput(JSON.stringify({ target: 5, value: 100 }));
-    await waitForCards(2);
-    assert.equal((await decide(cards[1].approvalId, "approve-turn")).statusCode, 409);
-    assert.equal((await decide(cards[1].approvalId, "reject")).statusCode, 200);
-    assert.equal((await wrongType).statusCode, 409);
+    const wrongType = await invokeInput(JSON.stringify({ target: 5, value: 100 }));
+    assert.equal(wrongType.statusCode, 409);
     assert.equal((await invoke(5)).statusCode, 200);
-    assert.equal(cards.length, 2);
-    const changed = invoke(6);
-    await waitForCards(3);
-    assert.equal((await decide(cards[2].approvalId, "approve-turn")).statusCode, 409);
-    assert.equal((await decide(cards[2].approvalId, "reject")).statusCode, 200);
-    assert.equal((await changed).statusCode, 409);
+    assert.equal((await invoke(6)).statusCode, 409);
+    assert.equal(cards.length, 1);
     assert.equal(effects.length, 2);
   } finally { await runtime.app.close(); runtime.stop(); await host.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });

@@ -232,7 +232,7 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
       lark_message_id=?,task_type=?,target=?,cwd=?,approval_scope=?,plan_summary=?,operation_intent=?,reviewed_operation=? WHERE id=?`)
       .run(result.source, result.approved ? "approved" : "manual", result.reason, result.matchedApprovalId ?? null,
         modelAttempted ? model : null, usage ? JSON.stringify(usage) : null, nowIso(), reviewedInput.messageId,
-        reviewedTask?.type ?? null, reviewedTask?.target ?? null, reviewedInput.cwd, result.scope ?? "once",
+        reviewedTask?.type ?? null, reviewedTask?.target ?? null, reviewedInput.cwd, reviewedInput.wholeTask ? "turn" : result.scope ?? "once",
         reviewedInput.approvalPlan ? approvalPlanSummary(reviewedInput.approvalPlan) : null,
         reviewedInput.operationIntent ? redactReplyValues(reviewedInput.operationIntent.slice(0, 240), []) : result.taskIntent ? "整轮任务意图：" + result.taskIntent : null,
         redactReplyValues(reviewedInput.operation.slice(0, reviewLimit(reviewedInput.operation)), []), reviewId);

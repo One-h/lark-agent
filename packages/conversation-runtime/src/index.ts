@@ -12,7 +12,7 @@ export * from "./personEvolution.js";
 export * from "./personGroupDigest.js";
 export * from "./responder.js";
 export { codexForegroundMcpBearer } from "./codexForegroundMcp.js";
-export { boundedReadApprovalPlan, boundedReadNamespace, hasWholeTurnReadScope, supplementalReadScope, wholeTurnScope } from "./wholeTurnScope.js";
+export { boundedReadApprovalPlan, boundedReadNamespace, hasWholeTurnReadScope, supplementalReadScope, isProtectedTurnWrite, wholeTurnScope } from "./wholeTurnScope.js";
 export * from "./spontaneous.js";
 export * from "./stickers.js";
 export * from "./worker.js";

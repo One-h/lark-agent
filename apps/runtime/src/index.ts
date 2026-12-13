@@ -46,7 +46,7 @@ import { type LarkProgressSender, type LarkProgressUpdater } from "@lark-agent/c
 import { runLarkAttachmentMcpTool, runRetainedLarkMediaTool } from "@lark-agent/conversation-runtime";
 import { approvalPlanToolName, confirmExternalLarkMcpTurn, confirmExternalLarkNativeTurn, getLocalLarkMcpToolContext, larkMcpHostCapabilityId,
   boundedReadApprovalPlan, listLarkMcpTools, setExternalNativeApprovalHandler, setWholeTurnNativeApprovalHandler, submitLarkMcpApprovalPlan,
-  approvalStatusToolName, boundedReadNamespace, hasWholeTurnReadScope, readLarkMcpApprovalStatus, supplementalReadScope, wholeTurnScope } from "@lark-agent/conversation-runtime";
+  approvalStatusToolName, boundedReadNamespace, hasWholeTurnReadScope, readLarkMcpApprovalStatus, supplementalReadScope, isProtectedTurnWrite, wholeTurnScope } from "@lark-agent/conversation-runtime";
 import { McpApprovalBridge, mcpApprovalKey } from "./mcpApprovalBridge.js";
 import { ForgeHostReceipts } from "./forgeHostReceipts.js";
 import { TaskCommandError, TaskOrchestration, taskCommand, taskInputSchema, type TaskEngineHost, type TaskOrigin } from "./plugins/taskOrchestration.js";
@@ -311,24 +311,6 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       && (!conversationConfig.groupPrivacyEnforced || source.chat_type === "p2p")
       && taskPolicy(origin.senderId) === origin.policy && isTrustedLarkSender(origin.senderId) === origin.trusted);
   };
-  const hasManualTaskDispatchGrant = (messageId: number, senderId: string, currentApproverId: string) =>
-    Boolean(store.db.prepare(`SELECT 1 FROM lark_capability_approvals
-      WHERE lark_message_id=? AND requester_id=? AND approver_id=?
-        AND capability_id='lark.task.orchestration' AND status='approved'
-      LIMIT 1`).get(messageId, senderId, currentApproverId));
-  const hasAutoTurnTaskDispatchGrant = (messageId: number, senderId: string, currentApproverId: string) =>
-    store.setting("turnAutoApprovalEnabled", "false") === "true"
-    && Boolean(store.db.prepare(`SELECT 1 FROM lark_turn_auto_reviews
-      WHERE lark_message_id=? AND requester_id=? AND approver_id=?
-        AND decision='approved' AND approval_scope='turn' AND applied_at IS NOT NULL
-        AND (operation_intent LIKE 'Delegate task:%' OR reviewed_operation LIKE 'Delegate task:%'
-          OR operation_intent LIKE '{"action":"dispatch"%' OR reviewed_operation LIKE '{"action":"dispatch"%')
-      LIMIT 1`).get(messageId, senderId, currentApproverId));
-  const hasJobManualTurnGrant = (messageId: number, jobId: string, senderId: string, currentApproverId: string) =>
-    Boolean(store.db.prepare(`SELECT 1 FROM lark_capability_approvals
-      WHERE lark_message_id=? AND turn_id=? AND requester_id=? AND approver_id=?
-        AND status='approved' AND approval_scope='turn'
-      LIMIT 1`).get(messageId, jobId, senderId, currentApproverId));
   const taskOrchestration = taskHost && pluginHost.mount("task-orchestration", () => new TaskOrchestration({
     db: store.db, host: taskHost, workspace: () => workspaceRoot, allows: taskAllowed,
     artifacts: new TaskArtifacts(path.join(dataDirectory, "orchestration-artifacts")), admissionNotice: true,
@@ -338,36 +320,30 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     },
     handoffProgress: queueLarkWorkerHandoffProgress,
     concurrency: configuredTaskOrchestrationConcurrency,
+    onJobEnd: jobId => { wholeTasks.delete(jobId); },
     authorizeOperation: async (origin, jobId, request, signal, current, confirmWorkerRequest) => {
       if (origin.trusted) return true;
       if (!approverId || !current()) return false;
-      if (hasManualTaskDispatchGrant(origin.messageId, origin.senderId, approverId)
-        || hasJobManualTurnGrant(origin.messageId, jobId, origin.senderId, approverId)) {
-        return true;
-      }
-      const isElevatedRequest = request.text.startsWith("Modify workspace files")
-        || request.text.startsWith("Request additional permissions");
-      if (!isElevatedRequest && hasAutoTurnTaskDispatchGrant(origin.messageId, origin.senderId, approverId)) {
-        return true;
-      }
-      const source = taskSource(origin.messageId);
-      const approval = {
+      const input: TurnApprovalInput = {
         messageId: origin.messageId, turnId: jobId, senderId: origin.senderId,
-        originalMessage: source?.content ?? "", operation: request.text, operationIntent: request.text,
-        operationKind: "command" as const, cwd: request.cwd
+        originalMessage: taskSource(origin.messageId)?.content ?? "", operation: request.text,
+        operationKind: "command", cwd: request.cwd
       };
-      const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval({ ...approval, wholeTask: true }), signal);
-      if (signal.aborted || !current()) return false;
-      if (review.approved && store.setting("turnAutoApprovalEnabled", "false") === "true") {
+      // A reviewer has no Worker control channel and cannot borrow a dispatch grant.
+      if (!confirmWorkerRequest) {
+        const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval({ ...input, wholeTask: true }), signal);
+        if (!current() || signal.aborted || !review.approved || review.scope !== "turn"
+          || store.setting("turnAutoApprovalEnabled", "false") !== "true") return false;
         if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId, review.taskIntent);
         return true;
       }
-      if (!confirmWorkerRequest) return false;
-      const outcome = await awaitApproval({
-        messageId: origin.messageId, turnId: jobId,
-        capabilityId: `native.${request.engineId}`, operation: request.text
-      }, signal, approval, () => {}, current, true, confirmWorkerRequest);
-      return outcome === "approved";
+      const approval = await authorizeWholeTask(input, {
+        allowModelReview: true, display: request.text, signal, stillCurrent: current, confirmWorkerRequest,
+        assertActive() { if (signal.aborted || !current()) throw new LarkApprovalError("failed"); }
+      });
+      approval.validate();
+      approval.markApplied();
+      return true;
     },
     upload: (name, bytes, signal) => {
       if (process.env.LARK_AGENT_TEST_DATABASE === "1") throw new Error("Test runtime cannot upload a real file");
@@ -472,7 +448,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (status === "approved" && scope === "turn" && pending?.requiresPlan && !pending.plan) return false;
     const planApproved = status === "approved" && scope === "turn" && Boolean(pending?.plan) && !pending?.wholeTask;
     if (planApproved && (!pending || !pending.plan || !applyPlanAuthorization(store.db, pending.planInput, pending.plan, row.approver_id, [pending.planInput]))) return false;
-    const storedScope = planApproved ? "once" : scope;
+    const storedScope = pending?.wholeTask ? "turn" : planApproved ? "once" : scope;
     if (!store.db.prepare("UPDATE lark_capability_approvals SET status=?,approval_scope=?,error=?,decided_at=? WHERE id=? AND status='pending'")
       .run(status, storedScope, reason, new Date().toISOString(), id).changes) return false;
     if (planApproved && pending?.plan) pending.planApplied(pending.plan, row.approver_id);
@@ -518,6 +494,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const approvalId = previous?.id ?? store.db.transaction(() => {
       const id = store.createApproval({ larkMessageId: input.messageId, turnId: input.turnId, capabilityId: input.capabilityId,
         operation: input.operation, approverId: approverId!, expiresAt: new Date(Date.now() + 600000).toISOString() });
+      if (planInput.wholeTask) store.db.prepare("UPDATE lark_capability_approvals SET approval_scope='turn' WHERE id=?").run(id);
       if (retainedRequest) store.db.prepare("INSERT INTO lark_retained_approval_links(turn_id,request_id,approval_id,policy_hash) VALUES(?,?,?,?)")
         .run(input.turnId, retainedRequest, id, policyHash);
       return id;
@@ -547,12 +524,31 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         allowPlanApproval: exactManualOnly ? false : planInput.wholeTask ? true : plan ? planCoversOperation(plan, planInput) : requiresPlan ? false : undefined,
         reason: planInput.readOnlyWholeTask ? "仅授权本轮限定只读查询，不含写入或部署。" :
           planInput.wholeTask ? "人工允许后，当前轮不按原计划逐项复审；既有权限和安全限制仍有效。" :
-            confirmWorkerRequest ? "仅授权本次委托中的这项操作，有效期内该操作必须仍在等待审批。" :
             "仅在本 turn 仍有效时执行；批准不代表操作已完成。" });
       if (card.ok && card.messageId) store.setApprovalCardMessage(approvalId, card.messageId);
       else settleApproval(approvalId, "failed", "once", "审批卡未取得发送回执，操作未执行。");
     } catch { settleApproval(approvalId, "failed", "once", "审批卡发送失败，操作未执行。"); }
     return result;
+  };
+  const checkWorkerReuse = (input: TurnApprovalInput, source: "automatic" | "manual") => {
+    if ((source === "automatic" && input.operation.startsWith("Modify workspace files")) ||
+      requiresManualTurnApproval(input) || isProtectedTurnWrite(input.operation)) throw new LarkApprovalError("blocked");
+  };
+  // Recover only an actual whole-turn decision for this exact Worker input.
+  // Once-only cards from older versions and approvals for other jobs cannot qualify.
+  const workerDecision = (input: TurnApprovalInput, approver: string): WholeTaskDecision | undefined => {
+    const identity = [input.turnId, input.messageId, input.senderId, approver];
+    const manual = store.db.prepare(`SELECT status FROM lark_capability_approvals
+      WHERE turn_id=? AND lark_message_id=? AND requester_id=? AND approver_id=?
+      AND capability_id=? AND approval_scope='turn' AND card_message_id IS NOT NULL
+      AND status IN ('approved','rejected','expired') ORDER BY id DESC LIMIT 1`)
+      .pluck().get(...identity, wholeTaskApprovalCapabilityId);
+    if (manual === "approved") return { approved: true, source: "manual" };
+    if (manual === "rejected" || manual === "expired") return { approved: false, status: manual };
+    if (store.db.prepare(`SELECT 1 FROM lark_turn_auto_reviews
+      WHERE turn_id=? AND lark_message_id=? AND requester_id=? AND approver_id=? AND cwd IS ?
+      AND decision='approved' AND approval_scope='turn' AND applied_at IS NOT NULL LIMIT 1`)
+      .get(...identity, input.cwd)) return { approved: true, source: "automatic" };
   };
   const wholeTaskIdentity = (input: TurnApprovalInput, approver: string) =>
     JSON.stringify([input.messageId, input.senderId, input.originalMessage, approver]);
@@ -563,13 +559,65 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (!approverId || !input.senderId || !input.operationKind) throw new Error("未能确认本轮任务的操作范围。");
     options.assertActive();
     const approver = approverId;
+    const senderId = input.senderId;
+    const worker = options.confirmWorkerRequest ? taskOrchestration?.workerTurn(input.turnId) : undefined;
+    if (options.confirmWorkerRequest) {
+      if (!worker || (input.operationKind === "command" && worker.workspace !== input.cwd) || input.operation.startsWith("Request additional permissions"))
+        throw new LarkApprovalError("blocked");
+      const source = taskSource(worker.sourceId);
+      if (!source || source.sender_id !== input.senderId) throw new LarkApprovalError("failed");
+      input = { ...input, messageId: worker.sourceId, originalMessage: source.content ?? "", cwd: worker.workspace };
+      const original = options;
+      const workerCurrent = () => {
+        if (!store.db.open || original.signal.aborted || !original.stillCurrent?.()) return false;
+        const live = taskOrchestration?.workerTurn(input.turnId);
+        return live?.sourceId === worker.sourceId && live.revision === worker.revision && live.workspace === worker.workspace;
+      };
+      options = { ...original, stillCurrent: workerCurrent, assertActive() {
+        original.assertActive();
+        if (!workerCurrent()) throw new LarkApprovalError("failed");
+      } };
+      // Only the job bound to this accepted input can use its turn approval. Extra
+      // permission packages and independently protected operations keep their gates.
+      const cached = wholeTasks.get(input.turnId);
+      if (cached && cached.messageId !== worker.sourceId) wholeTasks.delete(input.turnId);
+      const recovered = !worker.grant && !wholeTasks.has(input.turnId) ? workerDecision(input, approver) : undefined;
+      if (recovered && !recovered.approved) throw new LarkApprovalError(recovered.status);
+      const inherited = worker.grant ?? recovered?.source;
+      if (inherited) {
+        const validate = () => {
+          options.assertActive();
+          if (approverId !== approver || (inherited === "automatic" && store.setting("turnAutoApprovalEnabled", "false") !== "true"))
+            throw new LarkApprovalError("failed");
+          checkWorkerReuse(input, inherited);
+        };
+        validate();
+        return { source: inherited, reviewId: undefined, validate, markApplied() {} };
+      }
+      if (cached) {
+        // A new native request may replace a withdrawn request before the expiry sweep.
+        for (const [id, pending] of pendingApprovals) {
+          if (pending.planInput.turnId !== input.turnId || !pending.confirmWorkerRequest) continue;
+          const active = await pending.confirmWorkerRequest();
+          if (!active && pendingApprovals.get(id) === pending && wholeTasks.get(input.turnId) === cached) {
+            settleApproval(id, "failed", "once", "原 Worker 请求已撤回。");
+            wholeTasks.delete(input.turnId);
+          }
+          options.assertActive();
+          break;
+        }
+      }
+    }
     const identity = wholeTaskIdentity(input, approver);
     let state = wholeTasks.get(input.turnId);
     if (state && state.identity !== identity) {
       if (state.senderId !== input.senderId || state.approverId !== approver || input.messageId <= state.messageId
         || !store.db.prepare(`SELECT 1 FROM lark_messages next JOIN lark_messages previous
-          ON next.chat_id=previous.chat_id AND next.codex_session_id=previous.codex_session_id
-          WHERE next.id=? AND previous.id=? AND next.codex_turn_id=? AND previous.codex_turn_id=?`)
+          ON next.chat_id=previous.chat_id AND next.thread_id IS previous.thread_id
+          LEFT JOIN lark_topic_engine_runs n ON n.lark_message_id=next.id
+          LEFT JOIN lark_topic_engine_runs p ON p.lark_message_id=previous.id
+          WHERE next.id=? AND previous.id=? AND COALESCE(n.turn_id,next.codex_turn_id)=? AND COALESCE(p.turn_id,previous.codex_turn_id)=?
+            AND COALESCE(n.session_id,next.codex_session_id)=COALESCE(p.session_id,previous.codex_session_id)`)
           .get(input.messageId, state.messageId, input.turnId, input.turnId)) {
         throw new Error("本轮请求身份已变化，请在新一轮重新授权。");
       }
@@ -613,7 +661,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         .get(input.turnId, input.retainedRequestId);
       const supplement = restoredSupplement ? supplementalReadScope(input) : undefined;
       if (restoredSupplement && !supplement) throw new LarkApprovalError("blocked");
-      state = { identity, messageId: input.messageId, senderId: input.senderId, approverId: approver,
+      state = { identity, messageId: input.messageId, senderId, approverId: approver,
         ...createGrant(supplement), limitedReadOnly: input.readOnlyWholeTask === true, cwd: input.cwd,
         readNamespace: input.readOnlyWholeTask === true ? boundedReadNamespace(input) : undefined, supplements: [] };
       wholeTasks.set(input.turnId, state);
@@ -625,7 +673,10 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     let grant: ScopeGrant = state;
     let result = await waitForTurnAuthorization(state.decision, options.signal);
     assertCurrent();
-    if (!result.approved) throw new LarkApprovalError(result.status);
+    if (!result.approved) {
+      if (worker && result.status === "failed") wholeTasks.delete(input.turnId);
+      throw new LarkApprovalError(result.status);
+    }
     let reusedSameNamespaceRead = false;
     if (state.limitedReadOnly && input.readOnlyWholeTask && !state.allows(input)) {
       const candidateNs = boundedReadNamespace(input);
@@ -648,6 +699,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (!result.approved) throw new LarkApprovalError(result.status);
       if (result.source === "automatic") {
         if (store.setting("turnAutoApprovalEnabled", "false") !== "true") throw new LarkApprovalError("failed");
+        if (worker) checkWorkerReuse(input, result.source);
         // Ordinary reviews grant the active turn, not a list of operations.
         if (!state.limitedReadOnly && !input.readOnlyWholeTask) return;
       }
@@ -656,10 +708,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (!grant.allows(input, manual))
         throw new LarkApprovalError("blocked");
     };
+    if (!result.approved) throw new LarkApprovalError(result.status);
     validate();
-    const reviewId = result.approved ? result.reviewId : undefined;
-    return { reviewId, validate, markApplied: () => {
-      if (result.approved && reviewId !== undefined) markTurnAutoApprovalApplied(reviewId, result.taskIntent);
+    const { source, reviewId, taskIntent } = result;
+    return { source, reviewId, validate, markApplied: () => {
+      if (reviewId !== undefined) markTurnAutoApprovalApplied(reviewId, taskIntent);
     } };
   };
   const removeWholeTurnHandler = config.wholeTaskAutoApproval === false ? () => {} : setWholeTurnNativeApprovalHandler(async (input, signal, stillCurrent) => {
@@ -671,12 +724,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const authorizeTurnOperation = async (input: TurnApprovalInput, options: {
     required: boolean; allowModelReview: boolean; explicitlyApproved?: boolean; capabilityId?: string; display: string;
     signal: AbortSignal; assertActive: () => void; stillCurrent?: () => boolean; sessionId?: string | null; legacyOnly?: boolean;
-    nativePermission?: boolean; exactManualOnly?: boolean; confirmActive?: () => Promise<boolean>;
+    exactManualOnly?: boolean; confirmActive?: () => Promise<boolean>;
     confirmWorkerRequest?: PendingApproval["confirmWorkerRequest"];
   }) => {
     const { signal, assertActive } = options;
-    if (config.wholeTaskAutoApproval !== false && options.required && !options.explicitlyApproved && !options.legacyOnly && !options.exactManualOnly
-      && (options.nativePermission || wholeTasks.has(input.turnId) || store.setting("turnAutoApprovalEnabled", "false") === "true")) {
+    if (config.wholeTaskAutoApproval !== false && options.required && !options.explicitlyApproved && !options.legacyOnly && !options.exactManualOnly) {
       const whole = await authorizeWholeTask(input, options);
       return { legacyRevoked: () => false, validate() { whole.validate(); whole.markApplied(); } };
     }
@@ -739,7 +791,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     assertActive();
     const input: TurnApprovalInput = { messageId, turnId, senderId: source.sender_id, originalMessage: source.content ?? "",
       operation: operation.text, operationKind: "capability", cwd: operation.cwd, retainedRequestId };
-    const approval = await authorizeTurnOperation(input, { required: true, allowModelReview: true, nativePermission: true,
+    const approval = await authorizeTurnOperation(input, { required: true, allowModelReview: true,
       display: operation.text, sessionId: source.codex_session_id, signal, assertActive, stillCurrent });
     assertActive();
     if (approval.legacyRevoked()) return false;
@@ -1000,6 +1052,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const ownerMessageApproved = isOwnerMessageExempt();
       const approvalInput: TurnApprovalInput = { messageId: larkMessageId, turnId, senderId: message.sender_id ?? null,
         originalMessage: outreach?.request.content ?? message.content ?? "", operation: `${capability.id}: ${encodedInput}`, operationKind: "capability", cwd: workspaceRoot };
+      // An explicit external-write plan still pins its targets and argument types.
+      const declared = currentApprovalPlan(store.db, approvalInput);
+      if (capability.risk === "external-write" && declared?.steps.some(step =>
+        step.kind === "capability" && step.effect === "remote-write" && step.operation.startsWith(capability.id + ":"))
+        && !planCoversOperation(declared, approvalInput)) throw new LarkApprovalError("blocked");
       const deploymentInScope=deploymentOperationMatchesTask(approvalTask(message.content ?? ""),approvalInput.operation);
       const approval = await authorizeTurnOperation(approvalInput, { required: approvalRequired, explicitlyApproved: ownerMessageApproved,
         allowModelReview: capability.risk === "local-write" || id === "forge.deploy.production" && deploymentInScope,
@@ -1587,39 +1644,56 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
           // Invalidate its pending card at the next approval sweep instead of waiting ten minutes.
           const stillApplicable = () => current() && (!("expectedRevision" in parsed)
             || taskOrchestration.revisionCurrent(parsed.taskId, parsed.expectedRevision));
-          let grantCurrent: (() => boolean) | undefined;
+          let validateGrant: (() => void) | undefined;
           const result = await taskOrchestration.command(origin, parsed, async intent => {
             if (origin.trusted) return "approved";
             if (!approverId || !current()) return "failed";
             const approval = { messageId: origin.messageId, turnId: context.turnId, senderId: origin.senderId,
               originalMessage: source.content ?? "", operation: "Delegate task: " + intent, operationIntent: intent,
-              operationKind: "capability", cwd: workspaceRoot } as const;
+              operationKind: "capability", cwd: parsed.action === "dispatch" ? parsed.workspace ?? workspaceRoot : workspaceRoot } as const;
             // Share the foreground decision (including an in-flight denial) only for
             // this input's dispatch. Scope changes retain their separate review.
             const grant = wholeTasks.get(context.turnId);
-            if (parsed.action === "dispatch" && grant && grant.identity === wholeTaskIdentity(approval, approverId)) {
-              const decision = await waitForTurnAuthorization(grant.decision, lifetime);
-              if (!decision.approved) return decision.status;
-              if (!grant.limitedReadOnly && grant.cwd === (parsed.workspace ?? workspaceRoot)
-                && !requiresManualTurnApproval(approval) && grant.allows(approval, true)) {
-                grantCurrent = () => wholeTasks.get(context.turnId) === grant && approverId === grant.approverId
-                  && (decision.source === "manual" || store.setting("turnAutoApprovalEnabled", "false") === "true");
-                if (!grantCurrent()) return "failed";
-                return "approved";
+            if (parsed.action === "dispatch" && approval.cwd === workspaceRoot && (!grant ||
+              grant.identity === wholeTaskIdentity(approval, approverId) && !grant.limitedReadOnly
+              && grant.cwd === approval.cwd && !requiresManualTurnApproval(approval) && grant.allows(approval, true))) {
+              try {
+                const whole = await authorizeWholeTask(approval, {
+                  signal: lifetime, display: approval.operation, allowModelReview: true, stillCurrent: stillApplicable,
+                  assertActive() { if (lifetime.aborted || !stillApplicable()) throw new LarkApprovalError("failed"); }
+                });
+                validateGrant = () => { whole.validate(); whole.markApplied(); };
+                return { turnGrant: whole.source };
+              } catch (error) {
+                if (error instanceof LarkApprovalError && error.status !== "blocked") return error.status;
+                throw error;
               }
             }
-            const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval({ ...approval, wholeTask: true }), lifetime);
+            if (parsed.action === "dispatch" && grant?.identity === wholeTaskIdentity(approval, approverId)) {
+              const decision = await waitForTurnAuthorization(grant.decision, lifetime);
+              if (!decision.approved) return decision.status;
+            }
+            const bindWorker = parsed.action === "dispatch" || parsed.action === "follow_up" && parsed.expandsScope;
+            const reviewed = { ...approval, wholeTask: true };
+            const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval(reviewed), lifetime);
             if (!await active() || !stillApplicable()) return "failed";
             if (review.approved && review.scope === "turn" && store.setting("turnAutoApprovalEnabled", "false") === "true") {
-              if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId, review.taskIntent);
-              return "approved";
+              validateGrant = () => {
+                if (store.setting("turnAutoApprovalEnabled", "false") !== "true") throw new LarkApprovalError("failed");
+                if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId, review.taskIntent);
+              };
+              return bindWorker ? { turnGrant: "automatic" as const } : "approved";
             }
             const outcome = await awaitApproval({ messageId: origin.messageId, turnId: context.turnId,
-              capabilityId: "lark.task.orchestration", operation: approval.operation }, lifetime, approval, () => {}, stillApplicable, true);
-            return outcome === "approved" || outcome === "rejected" || outcome === "expired" ? outcome : "failed";
+              capabilityId: "lark.task.orchestration", operation: approval.operation }, lifetime,
+              { ...reviewed, taskIntent: review.taskIntent ?? wholeTaskIntent(approval) }, () => {}, stillApplicable);
+            if (outcome === "approved" && bindWorker) return { turnGrant: "manual" as const };
+            return outcome;
           }, async () => {
             if (beforeCommit) await beforeCommit(lifetime);
-            return await active() && (!grantCurrent || grantCurrent());
+            if (!await active()) return false;
+            validateGrant?.();
+            return true;
           });
           if (beforeCommit && "status" in result && (result.status === "rejected" || result.status === "expired"))
             throw new LarkApprovalError(result.status);
@@ -1863,7 +1937,7 @@ if (process.argv[1]?.endsWith("index.ts")) {
     taskOrchestrationChatIds: (process.env.LARK_AGENT_TASK_ORCHESTRATION_CHAT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean),
     disabledBuiltinPlugins: (process.env.LARK_AGENT_DISABLED_PLUGINS ?? "").split(",").map(id => id.trim()).filter(Boolean),
     codexSocketMaxPayloadMiB: configuredPayload === undefined ? undefined : Number(configuredPayload),
-    wholeTaskAutoApproval: process.env.LARK_AGENT_AUTO_APPROVAL_GRANULARITY !== "operation", databasePath: process.env.LARK_AGENT_DATABASE ?? "./lark-agent.sqlite", mode: process.env.LARK_AGENT_MODE === "active" ? "active" : "shadow", trustedSenderIds: (process.env.LARK_AGENT_TRUSTED_SENDERS ?? "").split(",").filter(Boolean), approverId: process.env.LARK_AGENT_APPROVER_ID, workspaceRoot: process.env.LARK_AGENT_WORKSPACE_ROOT, hostBaseUrl: process.env.LARK_AGENT_HOST_URL, hostToken: process.env.LARK_AGENT_HOST_TOKEN, runtimeToken: process.env.LARK_AGENT_RUNTIME_TOKEN, host: "127.0.0.1", port });
+    databasePath: process.env.LARK_AGENT_DATABASE ?? "./lark-agent.sqlite", mode: process.env.LARK_AGENT_MODE === "active" ? "active" : "shadow", trustedSenderIds: (process.env.LARK_AGENT_TRUSTED_SENDERS ?? "").split(",").filter(Boolean), approverId: process.env.LARK_AGENT_APPROVER_ID, workspaceRoot: process.env.LARK_AGENT_WORKSPACE_ROOT, hostBaseUrl: process.env.LARK_AGENT_HOST_URL, hostToken: process.env.LARK_AGENT_HOST_TOKEN, runtimeToken: process.env.LARK_AGENT_RUNTIME_TOKEN, host: "127.0.0.1", port });
   await runtime.app.listen({ host: "127.0.0.1", port });
   const recoveryLifetime = new AbortController();
   resumeQueuedLarkCodexReplies();

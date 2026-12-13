@@ -62,6 +62,7 @@ export type TaskEngineHost = {
   supports(engine: string): boolean;
   call<T>(request: Record<string, unknown>, signal: AbortSignal): Promise<T>;
 };
+type TurnGrant = "manual" | "automatic";
 export type TaskAuthorization = "approved" | "rejected" | "expired" | "failed";
 type HostEngine = { id: string; models: readonly string[]; trusted: boolean; restricted: boolean };
 type HostStatus = { generation: string; workspace: string; engines: HostEngine[];
@@ -76,6 +77,7 @@ type Options = {
   admissionNotice?: boolean;
   handoffProgress?: (messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState, work?: ExecutionWorkSummary) => void;
   allows: (origin: TaskOrigin, operation: "execute" | "deliver") => boolean;
+  onJobEnd?: (jobId: string) => void;
   authorizeOperation?: (
     origin: TaskOrigin,
     jobId: string,
@@ -368,7 +370,7 @@ export class TaskOrchestration {
     if (revised) this.db.prepare("UPDATE lark_orchestration_tasks SET spec=?,contract_revision=? WHERE id=?").run(encoded, revision, task.id);
   }
 
-  async command(origin: TaskOrigin, raw: unknown, authorize: (intent: string) => Promise<TaskAuthorization>,
+  async command(origin: TaskOrigin, raw: unknown, authorize: (intent: string) => Promise<TaskAuthorization | { turnGrant: TurnGrant }>,
     beforeCommit: () => Promise<boolean> = async () => true) {
     this.lifetime.signal.throwIfAborted();
     if (!this.options.allows(origin, "execute")) throw new Error("Task orchestration is unavailable for this conversation");
@@ -455,6 +457,7 @@ export class TaskOrchestration {
         : { taskId: command.id, status: command.previous.status, revision: command.revision };
     }
     let authorization: TaskAuthorization = "failed";
+    let turnGrant: TurnGrant | undefined;
     try {
       const spec = this.spec(this.task(command.id));
       if (request.action === "amend_review" && request.reviewer && request.reviewer.engine !== "requester") {
@@ -462,11 +465,17 @@ export class TaskOrchestration {
         if (!this.options.host.supports(request.reviewer.engine) || !this.usable(host, request.reviewer, origin.trusted, spec.workspace))
           throw new Error("The requested reviewer cannot use this task workspace or execution policy");
       }
-      authorization = request.action === "dispatch" || request.action === "amend_review" || request.action === "follow_up" && request.expandsScope
+      const decision = request.action === "dispatch" || request.action === "amend_review" || request.action === "follow_up" && request.expandsScope
         ? await authorize(request.action === "dispatch" ? JSON.stringify(request) : request.action === "amend_review"
           ? JSON.stringify({ authorizedTask: spec, requestedReview: request.reviewer })
           : JSON.stringify({ authorizedTask: spec, requestedAddition: request.text }))
         : "approved";
+      if (typeof decision === "object") {
+        if (!(request.action === "dispatch" || request.action === "follow_up" && request.expandsScope) || !origin.turnId)
+          throw new Error("Missing delegated turn identity");
+        turnGrant = decision.turnGrant;
+        authorization = "approved";
+      } else authorization = decision;
       if (authorization === "approved" && !await beforeCommit()) authorization = "failed";
     } catch (error) { authorization = "failed"; this.options.report(error); }
     if (this.lifetime.signal.aborted || !this.db.open) return { taskId: command.id, status: "failed" };
@@ -530,7 +539,11 @@ export class TaskOrchestration {
             prompt += "\nThis is the single authorized rework. Decide how to address the feedback; stay within the task scope.";
             this.db.prepare("UPDATE lark_orchestration_tasks SET rework_used=1 WHERE id=?").run(task.id);
           }
-          this.enqueue(task, origin.messageId, "worker", spec.worker, prompt);
+          const jobId = this.enqueue(task, origin.messageId, "worker", spec.worker, prompt);
+          // Persist the handoff with the exact job before it can start. Legacy contracts
+          // and later jobs on this task never acquire a grant by sharing a message ID.
+          if (turnGrant) this.db.prepare("UPDATE lark_orchestration_contracts SET approval=? WHERE task_id=? AND revision=?")
+            .run(JSON.stringify({ turnGrant, turnId: origin.turnId, jobId }), task.id, task.contract_revision);
           this.setStatus(task.id, "queued");
         }
       } else if (request.action === "dispatch") this.setStatus(command.id, authorization);
@@ -727,6 +740,7 @@ export class TaskOrchestration {
         this.publishResult(job.id, task, this.resultSource(job), job.id, this.spec(current).delivery === "worker_only"
           ? output.body || (artifacts.length ? "" : "Worker 未返回可交付的结果。") : "任务 " + task.id + "\n" + output.body);
     })();
+    this.options.onJobEnd?.(job.id);
     this.reportHandoff(job.task_id, work);
   }
 
@@ -763,6 +777,31 @@ export class TaskOrchestration {
     const job = this.db.prepare(`SELECT id,task_id,source_id FROM lark_orchestration_jobs
       WHERE id=? AND kind='worker' AND state='submitted' AND clarification=0`).get(jobId) as Job | undefined;
     return job && this.resultSource(job);
+  }
+
+  workerTurn(jobId: string) {
+    const job = this.db.prepare("SELECT * FROM lark_orchestration_jobs WHERE id=? AND kind='worker' AND state='submitted'")
+      .get(jobId) as Job | undefined;
+    if (!job) return;
+    const task = this.task(job.task_id);
+    if (!this.options.allows(taskOrigin(task), "execute")
+      || this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE parent_id=? AND state IN ('steering','uncertain')").get(job.id)) return;
+    // An accepted steer replaces the active input. A queued or ambiguous steer
+    // must not silently extend the scope of the original dispatch.
+    const input = this.db.prepare("SELECT * FROM lark_orchestration_jobs WHERE task_id=? AND parent_id=? AND kind='worker' AND state='accepted' ORDER BY rowid DESC LIMIT 1")
+      .get(job.task_id, job.id) as Job | undefined ?? job;
+    const sourceId = input.source_id;
+    let grant: TurnGrant | undefined;
+    if (!input.clarification && input.contract_revision === task.contract_revision) {
+      const receipt = this.db.prepare("SELECT approval FROM lark_orchestration_contracts WHERE task_id=? AND revision=? AND source_id=?")
+        .pluck().get(task.id, input.contract_revision, sourceId) as string | undefined;
+      if (receipt?.startsWith("{")) {
+        const record = JSON.parse(receipt);
+        if (record.jobId === input.id && record.turnId && (record.turnGrant === "manual" || record.turnGrant === "automatic"))
+          grant = record.turnGrant;
+      }
+    }
+    return { sourceId, grant, workspace: job.workspace ?? this.options.workspace(), revision: task.contract_revision };
   }
 
   async confirmActiveWorkerJob(jobId: string, generation: string, signal?: AbortSignal): Promise<boolean> {
