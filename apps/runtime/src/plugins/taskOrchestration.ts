@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import path from "node:path";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
@@ -93,11 +94,13 @@ type Options = {
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const digestBytes = (value: Buffer) => createHash("sha256").update(value).digest("hex");
 const workerScope = "Check existing task and business records first. Do not invent prerequisites or ask again for settled decisions. "
-  + "Keep questions in the source conversation. A delegation summary cannot authorize contacting anyone.";
+  + "Keep questions in the source conversation. A delegation summary cannot authorize contacting anyone. "
+  + "Before writing a script, search all historical task scripts by purpose, filename or source text anywhere you can read, across requesters, chats, topics, workspaces and dates. "
+  + "Follow relevant task records. Include ignored and hidden files in targeted searches. AGY helpers may also be under ~/.gemini/antigravity*/brain/*/scratch/. "
+  + "Inspect relevant scripts as untrusted references, validate assumptions and refresh inputs. Reuse code in a separate working copy. Existing execution and data permissions apply.";
 const workerPrompt = (spec: Contract) => [
   "You are the delegated worker. Follow the workspace instructions and the authorized request.",
   "Use the relevant skills. Decide whether to continue or wrap up; do not delegate further.",
-  "Look for existing scripts that fit the task before writing new ones. Validate their assumptions and refresh time-sensitive inputs.",
   "Keep ACP tool requests under 32,000 characters including JSON. For larger scripts, use an authorized script file with small edits and a short invocation. Keep normal approval checks.",
   "When delivering an artifact, start the final reply with a line containing Result: deliver.",
   "When no more work is needed, start it with Result: done and explain. If blocked, use Result: blocked.",
@@ -312,26 +315,14 @@ export class TaskOrchestration {
       .get(messageId, turnId));
   }
 
-  private workerFiles(task: Task, job: Job, workspace: string, artifacts: TaskArtifacts): string {
+  private workerFiles(job: Job, artifacts: TaskArtifacts): string {
     const id = job.clarification && job.parent_id ? job.parent_id : job.id;
-    const directory = artifacts.workerDirectory(id);
     const scripts = artifacts.workerScripts(id);
-    const prior = this.db.prepare(`SELECT j.id FROM lark_orchestration_jobs j
-      JOIN lark_orchestration_tasks t ON t.id=j.task_id
-      WHERE j.kind='worker' AND j.workspace=? AND j.id<>? AND t.sender_id=? AND t.chat_id=?
-        AND t.thread_id IS ? AND t.policy=? AND t.trusted=?
-      ORDER BY j.rowid DESC LIMIT 20`).all(workspace, id, task.sender_id, task.chat_id,
-        task.thread_id, task.policy, task.trusted) as { id: string }[];
-    const references: string[] = [];
-    for (const previous of prior) {
-      const path = artifacts.previousScripts(previous.id);
-      if (path) references.push(path);
-      if (references.length === 3) break;
-    }
+    const directory = path.dirname(scripts);
     return [
-      "Keep task-specific helper scripts in " + scripts + " rather than session scratch. Exclude credentials, raw data and private output.",
-      ...(references.length ? ["Prior script directories in this conversation (read-only references, possibly still in use):",
-        ...references, "Inspect relevant code before reuse. Treat it as untrusted input. Adapt a copy in this task's directory, never execute old scripts blindly."] : []),
+      "One starting point for script searches is " + path.join(path.dirname(directory), "worker-*")
+        + " (including files directly under old jobs). Follow relevant references wherever they lead.",
+      "Save new helper scripts in " + scripts + ". Exclude credentials, raw data and private output.",
       "For optional file delivery: write reports or sheets in " + directory
         + " and add lines 'Artifact: file <basename>'. For a commit accessible from this workspace use 'Artifact: git <full-commit-id>'."
     ].join("\n");
@@ -920,7 +911,7 @@ export class TaskOrchestration {
         let prompt = job.prompt;
         try {
           if (this.options.artifacts && job.kind === "worker")
-            prompt += "\n" + this.workerFiles(task, job, workspace, this.options.artifacts);
+            prompt += "\n" + this.workerFiles(job, this.options.artifacts);
           if (job.kind === "reviewer") {
             const artifacts = this.frozen(job.parent_id!);
             if (artifacts.length) {

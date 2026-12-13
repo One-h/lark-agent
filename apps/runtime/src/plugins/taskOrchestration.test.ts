@@ -96,27 +96,31 @@ const dispatch = { action: "dispatch", goal: "Research three approaches", worker
 const approved = async () => "approved" as const;
 const tick = async (f: ReturnType<typeof fixture>, n = 1) => { for (let i = 0; i < n; i++) await f.service.tick(); };
 
-test("worker script references survive a blocked run and stay inside the original conversation and policy", async t => {
+test("workers discover historical scripts on demand without injecting a filtered directory list", async t => {
   const f = fixture(t, { artifacts: true });
   const run = async (messageId: number, override: Partial<TaskOrigin> = {}) => {
     await f.service.command({ ...origin, messageId, ...override }, dispatch, approved);
     await tick(f);
     const start = f.starts.at(-1)!;
-    f.finish(f.starts.length - 1, "Result: blocked\\nIncomplete");
+    f.finish(f.starts.length - 1, "Result: blocked\nIncomplete");
     await tick(f);
     return start;
   };
   const first = await run(1);
   const scripts = f.artifacts.workerScripts(String(first.id));
-  assert.ok(String(first.text).includes(scripts));
+  const history = path.join(f.dir, "artifacts", "worker-*");
   writeFileSync(path.join(scripts, "calculate.py"), "private_script_contents");
-  const retry = await run(2);
-  assert.ok(String(retry.text).includes(scripts));
-  assert.ok(!String(retry.text).includes("private_script_contents"));
-  assert.deepEqual(f.files, []);
-  for (const [i, scope] of [{ senderId: "other" }, { chatId: "other" }, { threadId: "other" }, { policy: "other" }].entries()) {
-    assert.ok(!String((await run(i + 3, scope)).text).includes(scripts));
+  for (const start of [first, await run(2), await run(3, {
+    senderId: "other", chatId: "other", threadId: "other", policy: "other"
+  })]) {
+    const prompt = String(start.text);
+    assert.ok(prompt.includes(history));
+    assert.ok(prompt.includes(f.artifacts.workerScripts(String(start.id))));
+    assert.match(prompt, /all historical task scripts.*anywhere you can read/);
+    assert.doesNotMatch(prompt, /calculate\.py|private_script_contents/);
+    if (start !== first) assert.ok(!prompt.includes(scripts));
   }
+  assert.deepEqual(f.files, []);
 });
 
 test("worker progress stops when the original delivery authorization changes", async t => {

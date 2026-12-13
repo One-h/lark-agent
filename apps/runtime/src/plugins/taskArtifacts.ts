@@ -81,17 +81,6 @@ export class TaskArtifacts {
     return scripts;
   }
 
-  previousScripts(id: string): string | undefined {
-    if (!idPattern.test(id)) return;
-    const scripts = path.join(this.base, "worker-" + id, "scripts");
-    try {
-      if (!existsSync(scripts)) return;
-      const verified = this.workerScripts(id);
-      if (readdirSync(verified, { withFileTypes: true }).some(file =>
-        file.isFile() && /\.(py|m?js|cjs|ts|sh|sql)$/i.test(file.name))) return verified;
-    } catch { /* A missing or unsafe historical directory never blocks a new dispatch. */ }
-  }
-
   freeze(id: string, text: string, workspace: string): { text: string; artifacts: TaskArtifact[] } {
     const artifacts: TaskArtifact[] = [];
     const content: string[] = [];
