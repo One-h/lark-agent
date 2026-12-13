@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { CodexAppServerClient, unicodeSafePrefix, type CodexAppServerNotification, type CodexAppServerRequest } from "@lark-agent/adapter-codex-app-server";
-import { validLarkCodexModel, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionEngineSession, type ExecutionNativeApproval, type ExecutionTurnResult, type LarkExecutionPolicy } from "@lark-agent/conversation-runtime";
+import { validLarkCodexModel, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionWorkStage, type ExecutionEngineSession, type ExecutionNativeApproval, type ExecutionTurnResult, type LarkExecutionPolicy } from "@lark-agent/conversation-runtime";
 
 const textLimit = 24_000;
 const rpcTimeout = 10_000;
@@ -12,7 +12,7 @@ const restrictedConfig = {
   "features.skill_mcp_dependency_install": false, web_search: "disabled"
 };
 
-type NativeItem = { type?: unknown; phase?: unknown; text?: unknown; content?: unknown };
+type NativeItem = { id?: string; status?: string; exitCode?: number | null; type?: unknown; phase?: unknown; text?: unknown; content?: unknown };
 type NativeTurn = { id?: string; status?: string; items?: NativeItem[] };
 type NativeThread = { id?: string; cwd?: string; status?: { type?: string }; turns?: NativeTurn[] };
 type RetainedDispatch = { key: string; recordNativeIdentity(identity: { sessionId: string; turnId: string | null }): unknown };
@@ -20,6 +20,7 @@ type TaskCodexOpen = Parameters<ExecutionEngine["open"]>[0] & { retainedDispatch
 type NativeSandbox = { type: "dangerFullAccess" } | { type: "readOnly"; networkAccess: boolean };
 type ActiveTurn = { turnId?: string; terminal: boolean; signal: AbortSignal; done?: Promise<ExecutionTurnResult> };
 type NativeEvent = { turnId: string } & (
+  | { kind: "work"; id: string; stage: ExecutionWorkStage; completed?: boolean }
   | { kind: "delta"; text: string; truncated: boolean }
   | { kind: "answer"; text: string; final: boolean }
   | { kind: "terminal"; status?: string; answer?: string }
@@ -70,6 +71,17 @@ function turnEvent(threadId: string, { method, params }: CodexAppServerNotificat
   if (data?.threadId !== threadId) return;
   if (method === "turn/completed" && typeof data.turn?.id === "string") return terminal({ ...data.turn, id: data.turn.id });
   if (typeof data.turnId !== "string") return;
+  const item = data.item;
+  if (item?.id && (method === "item/started" || method === "item/completed")) {
+    const stage = item.type === "commandExecution" ? "execute" : item.type === "fileChange" ? "change"
+      : item.type === "webSearch" ? "search" : item.type === "mcpToolCall" ? "other" : undefined;
+    if (stage) {
+      const completed = method === "item/started" ? undefined
+        : (item.status === "completed" || item.type === "webSearch" && !item.status)
+          && (item.exitCode == null || item.exitCode === 0);
+      return { kind: "work", turnId: data.turnId, id: item.id, stage, completed };
+    }
+  }
   if (method === "item/agentMessage/delta" && typeof data.delta === "string") {
     return { kind: "delta", turnId: data.turnId, text: unicodeSafePrefix(data.delta, textLimit), truncated: data.delta.length > textLimit };
   }
@@ -306,6 +318,7 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
     let streamed = 0, buffered = 0, overflow = false, final: string | undefined, unphased: string | undefined;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     const early: NativeEvent[] = [];
+    const completedTools = new Set<string>();
     // clientUserMessageId is accepted by turn/start but not part of native turn readback.
     const dispatchInput = dispatch && `[Lark task dispatch: ${dispatch.key}]\n\n${input[0].text}`;
     let observedTurnId: string | undefined, ambiguous = false;
@@ -321,7 +334,11 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
     };
     const apply = (event: NativeEvent) => {
       if (current.terminal || event.turnId !== current.turnId) return;
-      if (event.kind === "delta") {
+      if (event.kind === "work") {
+        if (completedTools.has(event.id)) return;
+        if (event.completed !== undefined) completedTools.add(event.id);
+        onEvent?.({ type: "work", stage: event.stage, completed: event.completed });
+      } else if (event.kind === "delta") {
         const delta = unicodeSafePrefix(event.text, textLimit - streamed);
         streamed += delta.length;
         if (event.truncated || delta.length < event.text.length) streamed = textLimit;
@@ -353,7 +370,7 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
         if (current.turnId) apply(event);
         else {
           // Stdio can deliver notifications in the same read as the RPC acknowledgement.
-          buffered += ("text" in event ? event.text : event.answer)?.length ?? 0;
+          buffered += ("text" in event ? event.text : event.kind === "terminal" ? event.answer : undefined)?.length ?? 0;
           if (early.length >= 128 || buffered > 128_000) overflow = true;
           else early.push(event);
         }

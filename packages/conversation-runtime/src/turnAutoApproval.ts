@@ -5,7 +5,7 @@ import { defaultTurnApprovalPrompt, reviewTurnWithCodex, wholeTaskIntent } from 
 import { queueTurnAutoApprovalNotification } from "./turnApprovalNotifications.js";
 import { requiresManualCliApproval } from "./approvalCommands.js";
 import { loadApprovalDirectQuote, loadApprovalTaskContext, type ApprovalTaskContext } from "./approvalTaskContext.js";
-import { approvalPlanSummary, clearApprovalPlan, currentApprovalPlan, currentApprovalPlanGrant, maxReviewedOperationChars,
+import { approvalPlanSummary, clearApprovalPlan, currentApprovalPlan, currentApprovalPlanGrant, reviewLimit,
   operationIsDeclaredRemoteWrite, planCoversOperation, type ApprovalOperationKind, type ApprovalPlan } from "./approvalPlan.js";
 import { redactReplyValues } from "./replySanitization.js";
 import { boundedReadApprovalPlan, hasWholeTurnReadScope } from "./wholeTurnScope.js";
@@ -181,7 +181,7 @@ function deploymentWrite(operation: string): boolean {
 
 function outsideAutomaticOperationScope(input: TurnApprovalInput, task: ApprovalTask | null): boolean {
   const isDeployment = deploymentWrite(input.operation);
-  return requiresManualTurnApproval(input) || input.operation.length > maxReviewedOperationChars
+  return requiresManualTurnApproval(input) || input.operation.length > reviewLimit(input.operation)
     || (isDeployment && task !== null && !deploymentOperationMatchesTask(task, input.operation))
     || (operationIsDeclaredRemoteWrite(input.approvalPlan, input)
       && !(isDeployment && task?.type === "deployment" && deploymentOperationMatchesTask(task, input.operation)));
@@ -235,7 +235,7 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
         reviewedTask?.type ?? null, reviewedTask?.target ?? null, reviewedInput.cwd, result.scope ?? "once",
         reviewedInput.approvalPlan ? approvalPlanSummary(reviewedInput.approvalPlan) : null,
         reviewedInput.operationIntent ? redactReplyValues(reviewedInput.operationIntent.slice(0, 240), []) : result.taskIntent ? "整轮任务意图：" + result.taskIntent : null,
-        redactReplyValues(reviewedInput.operation.slice(0, maxReviewedOperationChars), []), reviewId);
+        redactReplyValues(reviewedInput.operation.slice(0, reviewLimit(reviewedInput.operation)), []), reviewId);
     return { ...result, reviewId, reviewedPlan: reviewedInput.approvalPlan, ...(recheckedInput ? { recheckedInput } : {}) };
   };
   if (outsideAutomaticOperationScope(input, task)) {

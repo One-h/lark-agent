@@ -108,6 +108,8 @@ test("retained host registers Codex and exposes only matching bounded turn text"
     assert.deepEqual((await attach()).nativeIdentity, { sessionId: "task-thread", turnId: null });
     const ids = { threadId: "task-thread", turnId: "task-turn" };
     const prefix = "x".repeat(23_999);
+    for (const exitCode of [0, 0, 1]) f.notify("item/completed", { ...ids,
+      item: { id: "command-" + exitCode, type: "commandExecution", status: "completed", exitCode } });
     f.notify("turn/completed", { threadId: ids.threadId, turn: { id: "old", status: "failed" } });
     f.notify("item/agentMessage/delta", { ...ids, threadId: "other-thread", delta: "unrelated" });
     f.notify("item/agentMessage/delta", { ...ids, delta: prefix + "\u{1f4dd}" });
@@ -124,6 +126,7 @@ test("retained host registers Codex and exposes only matching bounded turn text"
     assert.deepEqual(snapshot.status, { state: "finished", sessionId: "task-thread", result: { status: "completed", text: prefix } });
     assert.deepEqual(snapshot.nativeIdentity, { sessionId: "task-thread", turnId: "task-turn" });
     assert.deepEqual(snapshot.events, [{ sequence: 1, event: { type: "text-delta", text: prefix } }]);
+    assert.deepEqual(snapshot.work.completed, { execute: 1 });
     assert.deepEqual(await retained.call({ method: "acknowledge", ...identity }), { acknowledged: true });
     assert.deepEqual((await attach()).nativeIdentity, snapshot.nativeIdentity);
   } finally { await host.close(); }

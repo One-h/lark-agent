@@ -45,7 +45,7 @@ createInterface({input:process.stdin}).on("line", line => {
   }
   if (!method && id === 999) {
     const selected = message.result?.outcome?.optionId === "allow";
-    update({sessionUpdate:"tool_call_update",toolCallId:"one",status:selected?"completed":"failed"});
+    for (let repeat=0; repeat<2; repeat++) update({sessionUpdate:"tool_call_update",toolCallId:"one",status:selected?"completed":"failed"});
     update({sessionUpdate:"agent_message_chunk",messageId:"final",content:{type:"text",text:selected?"approved":"not executed"}});
     result(promptId,{stopReason:"end_turn"});
   }
@@ -351,6 +351,7 @@ for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
       assert.deepEqual(finished.status, { state: "finished", sessionId: `fixture-${id}`, result: { status: "completed", text: "approved" } });
       assert.deepEqual(finished.events.map(({event}) => event), [{ type: "text-delta", text: "approved" }]);
       assert.deepEqual(finished.approvals, []);
+      assert.deepEqual(finished.work.completed, { read: 1 });
       assert.deepEqual((await send("acknowledge", { id: "message-one" })).body, { acknowledged: true });
       assert.deepEqual((await send("acknowledge", { id: "message-one" })).body, { acknowledged: true });
       assert.equal((await send<Snapshot>("attach", { id: "message-one", afterSequence: 0 })).body.status.state, "acknowledged");

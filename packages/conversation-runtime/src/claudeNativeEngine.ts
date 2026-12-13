@@ -223,6 +223,7 @@ export function createClaudeNativeExecutionEngine(options: {
 
           child.stdin.write(claudeUserFrame(text, images));
 
+          const toolStages = new Map<string, ExecutionWorkStage>();
           const rl = createInterface({ input: child.stdout });
           rl.on("line", line => {
             const trimmed = line.trim();
@@ -234,7 +235,7 @@ export function createClaudeNativeExecutionEngine(options: {
                 result?: string;
                 request_id?: string;
                 request?: { subtype?: string; tool_name?: string; input?: unknown };
-                message?: { content?: Array<{ type?: string; text?: string; name?: string }> };
+                message?: { content?: Array<{ type?: string; text?: string; name?: string; id?: string; tool_use_id?: string; is_error?: boolean }> };
               };
               if (typeof event.session_id === "string" && event.session_id) {
                 currentSessionId = event.session_id;
@@ -278,11 +279,20 @@ export function createClaudeNativeExecutionEngine(options: {
               if (event.type === "assistant" && Array.isArray(event.message?.content)) {
                 for (const block of event.message.content) {
                   if (block.type === "tool_use" && typeof block.name === "string") {
-                    onEvent?.({ type: "work", stage: classifyToolStage(block.name) });
+                    const stage = classifyToolStage(block.name);
+                    if (block.id) toolStages.set(block.id, stage);
+                    onEvent?.({ type: "work", stage });
                   } else if (block.type === "text" && typeof block.text === "string" && block.text) {
                     answer = block.text.slice(0, 40_000);
                     onEvent?.({ type: "text-delta", text: block.text });
                   }
+                }
+              } else if (event.type === "user" && Array.isArray(event.message?.content)) {
+                for (const block of event.message.content) {
+                  if (block.type !== "tool_result" || !block.tool_use_id) continue;
+                  const stage = toolStages.get(block.tool_use_id);
+                  toolStages.delete(block.tool_use_id);
+                  if (stage) onEvent?.({ type: "work", stage, completed: !block.is_error });
                 }
               } else if (event.type === "result") {
                 if (typeof event.result === "string") answer = event.result.slice(0, 40_000);

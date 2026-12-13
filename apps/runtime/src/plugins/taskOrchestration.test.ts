@@ -96,6 +96,44 @@ const dispatch = { action: "dispatch", goal: "Research three approaches", worker
 const approved = async () => "approved" as const;
 const tick = async (f: ReturnType<typeof fixture>, n = 1) => { for (let i = 0; i < n; i++) await f.service.tick(); };
 
+test("worker script references survive a blocked run and stay inside the original conversation and policy", async t => {
+  const f = fixture(t, { artifacts: true });
+  const run = async (messageId: number, override: Partial<TaskOrigin> = {}) => {
+    await f.service.command({ ...origin, messageId, ...override }, dispatch, approved);
+    await tick(f);
+    const start = f.starts.at(-1)!;
+    f.finish(f.starts.length - 1, "Result: blocked\\nIncomplete");
+    await tick(f);
+    return start;
+  };
+  const first = await run(1);
+  const scripts = f.artifacts.workerScripts(String(first.id));
+  assert.ok(String(first.text).includes(scripts));
+  writeFileSync(path.join(scripts, "calculate.py"), "private_script_contents");
+  const retry = await run(2);
+  assert.ok(String(retry.text).includes(scripts));
+  assert.ok(!String(retry.text).includes("private_script_contents"));
+  assert.deepEqual(f.files, []);
+  for (const [i, scope] of [{ senderId: "other" }, { chatId: "other" }, { threadId: "other" }, { policy: "other" }].entries()) {
+    assert.ok(!String((await run(i + 3, scope)).text).includes(scripts));
+  }
+});
+
+test("worker progress stops when the original delivery authorization changes", async t => {
+  const progress: string[] = [];
+  const f = fixture(t, { handoffProgress: progress });
+  await f.service.command({ ...origin, turnId: "foreground" }, { ...dispatch, delivery: "worker_only" }, approved);
+  await tick(f, 2);
+  assert.equal(progress.at(-1), "worker_running");
+  f.deny();
+  progress.length = 0;
+  await tick(f);
+  f.finish(0, "Result: done");
+  await tick(f);
+  assert.deepEqual(progress, []);
+  assert.deepEqual(f.sent, []);
+});
+
 test("the worker card distinguishes unconfirmed delivery and a later receipt without resending", async t => {
   const progress: string[] = [];
   const f = fixture(t, { handoffProgress: progress });

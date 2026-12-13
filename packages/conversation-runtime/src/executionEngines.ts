@@ -77,9 +77,14 @@ export type ExecutionTurnResult =
   | { status: "completed"; text: string }
   | { status: "cancelled" };
 export type ExecutionWorkStage = "read" | "search" | "execute" | "change" | "other";
+export type ExecutionWorkSummary = {
+  stage?: ExecutionWorkStage;
+  waitingApproval?: boolean;
+  completed: Partial<Record<ExecutionWorkStage, number>>;
+};
 export type ExecutionEngineEvent =
   | { type: "text-delta"; text: string }
-  | { type: "work"; stage: ExecutionWorkStage };
+  | { type: "work"; stage: ExecutionWorkStage; completed?: boolean };
 export type ExecutionEngineMcpServer = { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> };
 export type ExecutionNativeApproval = (operation: { engineId: string; text: string; cwd: string },
   signal: AbortSignal, stillCurrent: () => boolean) => Promise<boolean>;

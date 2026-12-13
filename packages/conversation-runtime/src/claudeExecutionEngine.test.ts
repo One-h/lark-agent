@@ -111,13 +111,14 @@ createInterface({input:process.stdin}).on('line', line => {
     let streamed!: () => void;
     const chunk = new Promise<void>(resolve => { streamed = resolve; });
     const events: ExecutionEngineEvent[] = [];
-    const run = session.run("test prompt", controller.signal, event => { events.push(event); if (events.length === 4) streamed(); });
+    const run = session.run("test prompt", controller.signal, event => { events.push(event); if (events.length === 5) streamed(); });
     await Promise.race([chunk, run.then(() => { throw new Error("Expected a live streamed update"); })]);
     assert.equal(await session.steer?.("follow-up", controller.signal), "injected");
     assert.deepEqual(await run, { status: "completed", text: "**Final answer**" });
     assert.deepEqual(events, [
       { type: "text-delta", text: "I will look first." }, { type: "work", stage: "read" },
-      { type: "text-delta", text: "**Final" }, { type: "text-delta", text: " answer**" }
+      { type: "text-delta", text: "**Final" }, { type: "work", stage: "read", completed: true },
+      { type: "text-delta", text: " answer**" }
     ]);
     assert.equal(await session.steer?.("late follow-up", controller.signal), "idle");
     assert.deepEqual(await session.run("legacy fixture", controller.signal),

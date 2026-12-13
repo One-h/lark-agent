@@ -5,6 +5,10 @@ import { redactReplyValues } from "./replySanitization.js";
 
 export const approvalPlanToolName = "lark_approval_plan";
 export const maxReviewedOperationChars = 8_000;
+// Keep the entire native request, including its serialized argument envelope, below the CLI parser limit.
+export const maxAcpOperationChars = 32_000;
+export const reviewLimit = (operation: string) =>
+  /^acp\.[a-z][a-z0-9-]{0,39}\.[A-Za-z][A-Za-z0-9_.-]{0,99}: \{/.test(operation) ? maxAcpOperationChars : maxReviewedOperationChars;
 export type ApprovalOperationKind = "command" | "capability";
 export type ApprovalPlanStep = {
   intent: string;

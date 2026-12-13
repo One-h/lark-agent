@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { larkReplyIdempotencyKey, type LarkProgressContent, type LarkProgressEntry, type LarkProgressState, type LarkWorkerProgressState } from "@lark-agent/adapter-lark-cli";
 import { larkBuiltinPluginEnabled } from "./builtinPlugins.js";
 import { config, db, getAppSettings, larkProgressSender, larkProgressUpdater, nowIso, recordOutboundLarkMessage, type LarkMessageRow } from "./context.js";
+import type { ExecutionWorkStage, ExecutionWorkSummary } from "./executionEngines.js";
 import { ownerAssistMayExecute } from "./ownerMentionAssist.js";
 import { onLarkTurnObservation } from "./turnObservations.js";
 
@@ -24,7 +25,32 @@ type ProgressSource = Pick<LarkMessageRow, "id" | "message_id" | "sender_type" |
 const handoffKey = "worker-handoff";
 const engineLabels: Record<string, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", opencode: "OpenCode", agy: "AGY" };
 
-export function queueLarkWorkerHandoffProgress(messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState = "worker_queued"): boolean {
+const workerStageKey = "worker-stage";
+const workerStepsKey = "worker-steps";
+const workerRefreshMs = 30_000;
+const stepLabels: Record<ExecutionWorkStage, string> = {
+  read: "读取资料", search: "检索信息", execute: "执行命令", change: "修改文件", other: "调用工具"
+};
+
+function workerSteps(work: ExecutionWorkSummary): string {
+  let total = 0;
+  const groups: string[] = [];
+  for (const key of Object.keys(stepLabels) as ExecutionWorkStage[]) {
+    const count = work.completed[key] ?? 0;
+    if (count > 0) {
+      total += count;
+      groups.push(stepLabels[key] + " " + count);
+    }
+  }
+  return "已完成 " + total + " 个工具步骤" + (groups.length ? " · " + groups.join("、") : "");
+}
+
+function elapsed(start: string, now: string): string {
+  const seconds = Math.max(0, Math.floor((Date.parse(now) - Date.parse(start)) / 1000));
+  return (seconds >= 60 ? Math.floor(seconds / 60) + " 分 " : "") + seconds % 60 + " 秒";
+}
+
+export function queueLarkWorkerHandoffProgress(messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState = "worker_queued", work?: ExecutionWorkSummary): boolean {
   const source = db.prepare(`SELECT m.id,m.message_id,m.sender_type,m.chat_type,COALESCE(e.session_id,m.codex_session_id) AS session_id
     FROM lark_messages m LEFT JOIN lark_topic_engine_runs e ON e.lark_message_id=m.id
     WHERE m.id=? AND COALESCE(e.turn_id,m.codex_turn_id)=?`).get(messageId, turnId) as (ProgressSource & { session_id?: string }) | undefined;
@@ -35,9 +61,29 @@ export function queueLarkWorkerHandoffProgress(messageId: number, turnId: string
   const added = queueLarkProgressUpdate({ progressId, turnId,
     threadId: existing?.thread_id ?? source.session_id ?? turnId, source, eventId: handoffKey, text: `已派给 ${engineLabels[engine] ?? engine}` });
   const current = row(db, progressId);
-  if (!current || !JSON.parse(current.entries_json).some((entry: LarkProgressEntry) => entry.id === handoffKey) || current.state === state) return added;
-  db.prepare("UPDATE lark_progress_cards SET state=?,version=version+1,pending=1,attempts=0,next_attempt_at=?,updated_at=? WHERE progress_id=?")
-    .run(state, nowIso(), nowIso(), progressId);
+  if (!current || !larkBuiltinPluginEnabled(db, "progress-cards") || config.runtimeMode !== "active"
+    || !getAppSettings().larkCodexInterimRepliesEnabled || config.groupPrivacyEnforced && source.chat_type !== "p2p") return added;
+  const entries = JSON.parse(current.entries_json) as LarkProgressEntry[];
+  const handoff = entries.find(entry => entry.id === handoffKey);
+  if (!handoff) return added;
+  const now = nowIso();
+  const previousStage = entries.find(entry => entry.id === workerStageKey);
+  const previousSteps = entries.find(entry => entry.id === workerStepsKey);
+  const changed = current.state !== state;
+  // Repeated attaches never imply new work. Only refresh the existing card at a bounded cadence.
+  if (!changed && (state !== "worker_running" || current.pending ||
+    previousStage && Date.now() - Date.parse(previousStage.at) < workerRefreshMs)) return added;
+  if (changed && state === "worker_queued") handoff.at = now;
+  const shown = entries.filter(entry => entry.id !== workerStageKey && entry.id !== workerStepsKey);
+  if (state !== "worker_queued") {
+    const stage = work?.waitingApproval ? "等待授权" : work?.stage ? stepLabels[work.stage] : "处理中";
+    const text = (state === "worker_running" ? "当前阶段：" + stage + " · " : "") + "委托耗时 " + elapsed(handoff.at, now);
+    shown.push({ id: workerStageKey, at: now, text });
+    if (work) shown.push({ id: workerStepsKey, at: now, text: workerSteps(work) });
+    else if (previousSteps) shown.push(previousSteps);
+  }
+  db.prepare("UPDATE lark_progress_cards SET state=?,entries_json=?,version=version+1,pending=1,attempts=0,next_attempt_at=?,updated_at=? WHERE progress_id=?")
+    .run(state, JSON.stringify(shown.slice(-5)), now, now, progressId);
   void retryPendingLarkProgressCards();
   return true;
 }

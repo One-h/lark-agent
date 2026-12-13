@@ -102,7 +102,8 @@ test("the original Codex MCP client discovers the new catalog after a Lark resta
       switch (request.method) {
         case "status": return { generation: "fixture", workspace: root, engines: [{ id: "dsh", models: [], trusted: true, restricted: false }] } as T;
         case "start": workerStarts++; return {} as T;
-        case "attach": return { engineId: "dsh", approvals: [], status: workerFinished
+        case "attach": return { engineId: "dsh", approvals: [],
+          work: { stage: "search", completed: { read: 2, search: workerFinished ? 2 : 1 } }, status: workerFinished
           ? { state: "finished", sessionId: "worker-fixture", result: { status: "completed", text: "Result: deliver\nOnly the Worker result." } }
           : { state: "active", sessionId: "worker-fixture" } } as T;
         case "acknowledge": return { acknowledged: true } as T;
@@ -202,12 +203,14 @@ test("the original Codex MCP client discovers the new catalog after a Lark resta
     await until(() => runtime.store.db.prepare("SELECT codex_dispatch_phase FROM lark_messages WHERE id=101").pluck().get() === "finalized");
     assert.equal(runtime.store.db.prepare("SELECT state FROM lark_progress_cards WHERE lark_message_id=101").pluck().get(), "worker_queued");
     await until(() => { runtime.tickPlugins(); return progressStates.includes("worker_running"); });
+    assert.ok(progressEntries.some(entries => entries.some(text => text.includes("当前阶段：检索信息"))));
     workerFinished = true;
     await until(() => { runtime.tickPlugins(); return sentTexts.length > 0; });
     await until(() => progressStates.includes("worker_sent"));
     assert.equal(workerStarts, 1);
     assert.deepEqual(sentTexts, ["Only the Worker result."]);
     assert.ok(progressEntries.some(entries => entries.includes("已派给 DSH")));
+    assert.ok(progressEntries.at(-1)?.some(text => text.includes("已完成 4 个工具步骤")));
     assert.equal(runtime.store.db.prepare("SELECT count(*) FROM lark_orchestration_outbox WHERE state='sent' AND receipt IS NOT NULL").pluck().get(), 1);
 
     runtime.store.registerCapabilities([{ id: "forge.deploy.production", title: "Fixture operation", description: "Isolated fake host",

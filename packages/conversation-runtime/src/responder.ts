@@ -5403,7 +5403,7 @@ async function dispatchExternalMessage(message: LarkMessageRow, route: ExternalE
   const onEngineEvent = (event: ExecutionEngineEvent) => {
     if (!run.accepting) return;
     acceptFirstInput();
-    if (event.type !== "work") return;
+    if (event.type !== "work" || event.completed !== undefined) return;
     stage = event.stage;
     if (Date.now() >= workDueAt) showWork();
     else workTimer ??= setTimeout(showWork, workDueAt - Date.now());

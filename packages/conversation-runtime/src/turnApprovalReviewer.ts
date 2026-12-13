@@ -6,7 +6,7 @@ import type { ApprovalPrecedent, ModelApprovalDecision, TurnApprovalInput } from
 import { adapterCapabilities, type ExecutionEngine } from "./executionEngines.js";
 import { runStructuredOutputWithEngine } from "./universalCapabilities.js";
 import { redactReplyValues } from "./replySanitization.js";
-import { maxReviewedOperationChars } from "./approvalPlan.js";
+import { reviewLimit } from "./approvalPlan.js";
 
 export const defaultTurnApprovalPrompt = `你是部署者的飞书任务授权审核员，只审核授权，不执行任务。先根据 request 和 directQuote 判断用户要完成的整项任务，核对当前实际操作；如果提供了 approvalPlan，再核对目标、步骤及预计影响。登记任务不是修改线上，也不授权后续变更。
 允许范围：PR 读取/评审、评审材料和任务记录、用户请求的评审评论；只读业务查询和给请求者的报表；部署状态检查；用户明确请求且服务目标及环境范围可确定的常规部署。
@@ -43,7 +43,7 @@ export function turnApprovalModelPrompt(input: TurnApprovalInput, history: Appro
       : "仅审核本轮限定只读排查，不批准写入、部署或额外权限。" } : {}),
     operationIntent: reviewContextText(input.operationIntent, 500),
     currentOperationIntent: reviewContextText(input.operationIntent, 500),
-    firstOperation: unicodeSafePrefix(input.operation, maxReviewedOperationChars),
+    firstOperation: unicodeSafePrefix(input.operation, reviewLimit(input.operation)),
     cwd: input.cwd,
     taskContext: input.taskContext ?? [],
     history: history.slice(0, 3).map((entry) => ({

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { AcpExecutionError, agyFailureNotice, classifyAcpError, type AcpFailure } from "./acpFailure.js";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type LoadSessionResponse, type NewSessionResponse, type PromptResponse, type ResumeSessionResponse, type SetSessionConfigOptionResponse, type ToolKind } from "@agentclientprotocol/sdk";
-import { maxReviewedOperationChars } from "./approvalPlan.js";
+import { maxAcpOperationChars } from "./approvalPlan.js";
 import { builtinAcpDialects, createGenericAcpDialect, type AcpDialect } from "./acpDialects.js";
 import { unavailableEngineImages, type AdapterCapabilities, type AdapterCapabilityModes, type EngineImage, type EngineModelOption, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionReasoningEffort, type ExecutionWorkStage, type LarkExecutionPolicy } from "./executionEngines.js";
 import { normalizeReasoningEffort, reasoningEffortPromptDirective, stageUniversalImages } from "./universalCapabilities.js";
@@ -102,7 +102,7 @@ function permissionOperation(engineId: string, tool: PermissionTool, knownName?:
     || typeof tool.rawInput !== "object" || Array.isArray(tool.rawInput)) return;
   try {
     const text = `acp.${engineId}.${name}: ${JSON.stringify(orderedJson(tool.rawInput))}`;
-    return text.length <= maxReviewedOperationChars ? { name, text } : undefined;
+    return text.length <= maxAcpOperationChars ? { name, text } : undefined;
   } catch { return; }
 }
 
@@ -184,7 +184,7 @@ export function createAcpExecutionEngine(
       let stderr = "", stage: AcpFailure["stage"] = "initialize", forced: AcpExecutionError | undefined;
       child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
       let id = sessionId;
-      let output: { text: string; notice?: AcpFailure; messageId?: string; retiredMessages: Set<string>; tools: Set<string>;
+      let output: { text: string; notice?: AcpFailure; messageId?: string; retiredMessages: Set<string>; tools: Map<string, ExecutionWorkStage | null>;
         pendingNames: Map<string, string>; permissionTools: Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>; requestedPermissions: Set<string>;
         emit?: (event: ExecutionEngineEvent) => void } | null = null;
       let turnPermissionSignal: AbortSignal | null = null;
@@ -260,10 +260,18 @@ export function createAcpExecutionEngine(
               output.permissionTools.set(update.toolCallId, { operation, cancelled: new AbortController() });
             }
           }
+          if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")
+            && (update.status === "completed" || update.status === "failed")) {
+            const stage = output.tools.get(update.toolCallId);
+            if (stage) {
+              output.tools.set(update.toolCallId, null);
+              output.emit?.({ type: "work", stage, completed: update.status === "completed" });
+            }
+          }
           if (update.sessionUpdate === "tool_call" && !output.tools.has(update.toolCallId)
             && (update.status == null || update.status === "pending" || update.status === "in_progress")
             && update.kind !== "think" && update.kind !== "switch_mode") {
-            output.tools.add(update.toolCallId);
+            output.tools.set(update.toolCallId, workStage(update.kind));
             // Text leading into a tool call is commentary, not the terminal answer.
             output.text = "";
             if (output.messageId) output.retiredMessages.add(output.messageId);
@@ -395,7 +403,7 @@ export function createAcpExecutionEngine(
               void peer.notify("session/cancel", { sessionId: activeId }).catch(() => {});
             };
             turnSignal.addEventListener("abort", cancel, { once: true });
-            const turnOutput = { text: "", tools: new Set<string>(), retiredMessages: new Set<string>(), emit: onEvent,
+            const turnOutput = { text: "", tools: new Map<string, ExecutionWorkStage | null>(), retiredMessages: new Set<string>(), emit: onEvent,
               pendingNames: new Map<string, string>(), permissionTools: new Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>(), requestedPermissions: new Set<string>() };
             output = turnOutput;
             turnPermissionSignal = turnSignal;

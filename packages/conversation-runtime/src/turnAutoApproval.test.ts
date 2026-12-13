@@ -21,6 +21,25 @@ function fixture() {
 const input: TurnApprovalInput = { messageId: 100, turnId: "turn-new", senderId: "ou_sender",
   originalMessage: "https://git.example.com/team/repo/pulls/23 please review", operation: "node scripts/record-task.mjs review", cwd: "/tmp/workspace" };
 
+test("long native ACP reviews include the full operation while ordinary command limits remain unchanged", async () => {
+  const f = fixture();
+  try {
+    const operation = "acp.agy.run_command: " + JSON.stringify({ CommandLine: "x".repeat(10_500) + "-tail" });
+    let calls = 0;
+    const reviewer: TurnApprovalReviewer = async candidate => {
+      calls++;
+      assert.equal(JSON.parse(turnApprovalModelPrompt(candidate, [])).firstOperation, operation);
+      return { decision: "approve_turn", reason: "fixture" };
+    };
+    const options = { database: f.store.db, approverId: "ou_owner", enabled: true, reviewer };
+    const result = await decideTurnAutoApproval({ ...input, operation, operationKind: "capability", wholeTask: true }, options);
+    assert.equal(result.approved, true);
+    assert.equal(f.store.db.prepare("SELECT reviewed_operation FROM lark_turn_auto_reviews WHERE id=?").pluck().get(result.reviewId), operation);
+    assert.equal((await decideTurnAutoApproval({ ...input, operation: "x".repeat(8_001), operationKind: "command" }, options)).approved, false);
+    assert.equal(calls, 1);
+  } finally { f.close(); }
+});
+
 test("operation review migration retains old audit ids and allows multiple records per turn", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-approval-migration-"));
   const file = path.join(root, "test.sqlite");

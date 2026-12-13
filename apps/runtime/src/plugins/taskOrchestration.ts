@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import type { ExecutionWorkSummary } from "@lark-agent/conversation-runtime";
 import type { LarkWorkerProgressState } from "@lark-agent/adapter-lark-cli";
 import { deliveredReport } from "./taskProgress.js";
 import { TaskArtifacts, type TaskArtifact } from "./taskArtifacts.js";
@@ -48,6 +49,7 @@ type Task = {
 };
 type Event = { reply_source_id: number | null; id: string; task_id: string; body: string; attempted_at: string; artifact_id: string | null; artifact_name: string | null; file_key: string | null };
 type Snapshot = {
+  work?: ExecutionWorkSummary;
   engineId: string;
   nativeIdentity?: { sessionId: string; turnId: string | null };
   sessionProof?: string;
@@ -71,7 +73,7 @@ type Options = {
   defaultWorker?: () => { engine: string; model?: string | null };
   concurrency?: { global: number; perEngine: number } | (() => { global: number; perEngine: number });
   admissionNotice?: boolean;
-  handoffProgress?: (messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState) => void;
+  handoffProgress?: (messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState, work?: ExecutionWorkSummary) => void;
   allows: (origin: TaskOrigin, operation: "execute" | "deliver") => boolean;
   authorizeOperation?: (
     origin: TaskOrigin,
@@ -95,6 +97,8 @@ const workerScope = "Check existing task and business records first. Do not inve
 const workerPrompt = (spec: Contract) => [
   "You are the delegated worker. Follow the workspace instructions and the authorized request.",
   "Use the relevant skills. Decide whether to continue or wrap up; do not delegate further.",
+  "Look for existing scripts that fit the task before writing new ones. Validate their assumptions and refresh time-sensitive inputs.",
+  "Keep ACP tool requests under 32,000 characters including JSON. For larger scripts, use an authorized script file with small edits and a short invocation. Keep normal approval checks.",
   "When delivering an artifact, start the final reply with a line containing Result: deliver.",
   "When no more work is needed, start it with Result: done and explain. If blocked, use Result: blocked.",
   "Keep the remaining text as the user-facing result, including evidence and any immutable artifact references.",
@@ -308,10 +312,36 @@ export class TaskOrchestration {
       .get(messageId, turnId));
   }
 
-  private reportHandoff(taskId: string): void {
+  private workerFiles(task: Task, job: Job, workspace: string, artifacts: TaskArtifacts): string {
+    const id = job.clarification && job.parent_id ? job.parent_id : job.id;
+    const directory = artifacts.workerDirectory(id);
+    const scripts = artifacts.workerScripts(id);
+    const prior = this.db.prepare(`SELECT j.id FROM lark_orchestration_jobs j
+      JOIN lark_orchestration_tasks t ON t.id=j.task_id
+      WHERE j.kind='worker' AND j.workspace=? AND j.id<>? AND t.sender_id=? AND t.chat_id=?
+        AND t.thread_id IS ? AND t.policy=? AND t.trusted=?
+      ORDER BY j.rowid DESC LIMIT 20`).all(workspace, id, task.sender_id, task.chat_id,
+        task.thread_id, task.policy, task.trusted) as { id: string }[];
+    const references: string[] = [];
+    for (const previous of prior) {
+      const path = artifacts.previousScripts(previous.id);
+      if (path) references.push(path);
+      if (references.length === 3) break;
+    }
+    return [
+      "Keep task-specific helper scripts in " + scripts + " rather than session scratch. Exclude credentials, raw data and private output.",
+      ...(references.length ? ["Prior script directories in this conversation (read-only references, possibly still in use):",
+        ...references, "Inspect relevant code before reuse. Treat it as untrusted input. Adapt a copy in this task's directory, never execute old scripts blindly."] : []),
+      "For optional file delivery: write reports or sheets in " + directory
+        + " and add lines 'Artifact: file <basename>'. For a commit accessible from this workspace use 'Artifact: git <full-commit-id>'."
+    ].join("\n");
+  }
+
+  private reportHandoff(taskId: string, work?: ExecutionWorkSummary): void {
     if (!this.options.handoffProgress || this.lifetime.signal.aborted) return;
     const task = this.task(taskId), spec = this.spec(task);
-    if (!spec.handoffTurnId || !this.ownsForegroundReply(task.message_id, spec.handoffTurnId)) return;
+    if (!spec.handoffTurnId || !this.ownsForegroundReply(task.message_id, spec.handoffTurnId)
+      || !this.options.allows(taskOrigin(task), "deliver")) return;
     let state: LarkWorkerProgressState;
     if (task.status === "uncertain") state = "worker_unknown";
     else if (["failed", "blocked"].includes(task.status)) state = "worker_blocked";
@@ -326,7 +356,7 @@ export class TaskOrchestration {
         : delivery.some(row => ["sending", "uploading", "invalid_artifact"].includes(row.state) || row.state === "sent")
           ? "worker_delivery_unknown" : "worker_delivering";
     }
-    try { this.options.handoffProgress(task.message_id, spec.handoffTurnId, spec.worker.engine, state); }
+    try { this.options.handoffProgress(task.message_id, spec.handoffTurnId, spec.worker.engine, state, work); }
     catch (error) { this.options.report(error); }
   }
   private sameOwner(task: Task, origin: TaskOrigin): boolean {
@@ -621,7 +651,7 @@ export class TaskOrchestration {
     }
   }
 
-  private finish(job: Job, state: "completed" | "failed" | Uncertainty, sessionId: string | null, text?: string, proof?: string) {
+  private finish(job: Job, state: "completed" | "failed" | Uncertainty, sessionId: string | null, text?: string, proof?: string, work?: ExecutionWorkSummary) {
     let output = resultLine(text ?? "", "result");
     let artifacts: TaskArtifact[] = [];
     let artifactError: string | null = null;
@@ -706,7 +736,7 @@ export class TaskOrchestration {
         this.publishResult(job.id, task, this.resultSource(job), job.id, this.spec(current).delivery === "worker_only"
           ? output.body || (artifacts.length ? "" : "Worker 未返回可交付的结果。") : "任务 " + task.id + "\n" + output.body);
     })();
-    this.reportHandoff(job.task_id);
+    this.reportHandoff(job.task_id, work);
   }
 
   activeWorkerToolContext(token: string, deriveToken: (generation: string, jobId: string) => string): {
@@ -840,10 +870,10 @@ export class TaskOrchestration {
           if (["finished", "failed"].includes(status.state)) {
             this.reconcileFollowUp(job, snapshot);
             const completed = status.result?.status === "completed";
-            this.finish(job, completed ? "completed" : "failed", status.sessionId ?? null, status.result?.text, snapshot.sessionProof);
+            this.finish(job, completed ? "completed" : "failed", status.sessionId ?? null, status.result?.text, snapshot.sessionProof, snapshot.work);
             await this.acknowledge(job, signal);
           } else {
-            this.reportHandoff(job.task_id);
+            this.reportHandoff(job.task_id, snapshot.work && { ...snapshot.work, waitingApproval: snapshot.approvals.length > 0 });
             if (status.state === "active" && this.options.allows(taskOrigin(task), "execute")) await this.offerFollowUp(job, snapshot, signal);
           }
         } catch (error) {
@@ -890,9 +920,7 @@ export class TaskOrchestration {
         let prompt = job.prompt;
         try {
           if (this.options.artifacts && job.kind === "worker")
-            prompt += "\nFor optional file delivery: write reports or sheets in "
-              + this.options.artifacts.workerDirectory(job.clarification && job.parent_id ? job.parent_id : job.id)
-              + " and add lines 'Artifact: file <basename>'. For a commit accessible from this workspace use 'Artifact: git <full-commit-id>'.";
+            prompt += "\n" + this.workerFiles(task, job, workspace, this.options.artifacts);
           if (job.kind === "reviewer") {
             const artifacts = this.frozen(job.parent_id!);
             if (artifacts.length) {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AcpExecutionError, type AcpFailure } from "./acpFailure.js";
 import type { EngineImage } from "./executionEngines.js";
-import type { ExecutionEngine, ExecutionEngineEvent, ExecutionEngineSession, ExecutionNativeApproval, ExecutionTurnResult } from "./executionEngines.js";
+import type { ExecutionEngine, ExecutionEngineEvent, ExecutionWorkStage, ExecutionWorkSummary, ExecutionEngineSession, ExecutionNativeApproval, ExecutionTurnResult } from "./executionEngines.js";
 
 type OpenOptions = Omit<Parameters<ExecutionEngine["open"]>[0], "signal" | "authorizeNative">;
 type NativeOperation = Parameters<ExecutionNativeApproval>[0];
@@ -22,6 +22,7 @@ type Turn = {
   controller: AbortController;
   events: Event[];
   retainedTextChars: number;
+  work: ExecutionWorkSummary;
   sequence: number;
   approvals: Map<string, PendingApproval>;
   inputs: Map<string, Input>;
@@ -50,7 +51,7 @@ export class RetainedExecutionTurns {
     }
     const turn: Turn = {
       id, engineId: engine.descriptor.id, status: { state: "starting" }, controller: new AbortController(),
-      events: [], retainedTextChars: 0, sequence: 0, approvals: new Map(), inputs: new Map(), done: Promise.resolve()
+      events: [], work: { completed: {} }, retainedTextChars: 0, sequence: 0, approvals: new Map(), inputs: new Map(), done: Promise.resolve()
     };
     this.turns.set(id, turn);
     const timer = duration === undefined ? undefined : setTimeout(() => turn.controller.abort(), duration).unref();
@@ -66,6 +67,7 @@ export class RetainedExecutionTurns {
       engineId: turn.engineId,
       status: turn.status,
       sequence: turn.sequence,
+      work: { stage: turn.work.stage, completed: { ...turn.work.completed } },
       gap: afterSequence < (turn.events[0]?.sequence ?? (turn.sequence + 1)) - 1,
       events: turn.events.filter(entry => entry.sequence > afterSequence),
       approvals: [...turn.approvals.values()].filter(entry => entry.stillCurrent()).map(entry => entry.approval),
@@ -108,7 +110,7 @@ export class RetainedExecutionTurns {
     if (!turn) {
       if (this.turns.size >= this.limits.rememberedIds) return false;
       this.turns.set(id, { id, engineId: "", status: { state: "acknowledged", sessionId: null }, controller: new AbortController(),
-        events: [], retainedTextChars: 0, sequence: 0, approvals: new Map(), inputs: new Map(), done: Promise.resolve() });
+        events: [], work: { completed: {} }, retainedTextChars: 0, sequence: 0, approvals: new Map(), inputs: new Map(), done: Promise.resolve() });
       return true;
     }
     if (turn.status.state !== "active" && turn.status.state !== "starting") return false;
@@ -183,7 +185,25 @@ export class RetainedExecutionTurns {
       turn.activeSession = session;
       turn.status = { state: "active", sessionId: session.id };
       turn.controller.signal.addEventListener("abort", closeOnAbort, { once: true });
+      const activeStages = new Map<ExecutionWorkStage, number>();
       const result = await session.run(text, turn.controller.signal, event => {
+        // Aggregate once at the source: attach calls overlap and the event window can roll over.
+        if (event.type === "work") {
+          const active = activeStages.get(event.stage) ?? 0;
+          if (event.completed !== undefined) {
+            if (active > 1) activeStages.set(event.stage, active - 1);
+            else activeStages.delete(event.stage);
+            if (event.completed) {
+              const counts = turn.work.completed;
+              counts[event.stage] = (counts[event.stage] ?? 0) + 1;
+            }
+            if (!activeStages.has(event.stage) && turn.work.stage === event.stage)
+              turn.work.stage = Array.from(activeStages.keys()).at(-1);
+            return;
+          }
+          activeStages.set(event.stage, active + 1);
+          turn.work.stage = event.stage;
+        }
         turn.events.push({ sequence: ++turn.sequence, event });
         if (event.type === "text-delta") turn.retainedTextChars += event.text.length;
         while (turn.events.length > this.limits.eventsPerTurn || turn.retainedTextChars > 128_000) {

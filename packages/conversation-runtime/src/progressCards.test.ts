@@ -6,7 +6,7 @@ import test from "node:test";
 import { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
 import { buildLarkProgressCard, type LarkProgressContent } from "@lark-agent/adapter-lark-cli";
 import { config, configureConversationRuntime, setAppSettingValue, type LarkMessageRow } from "./context.js";
-import { drainLarkProgressCards, finishLarkProgressCard, queueLarkProgressUpdate, rebindLarkProgressCard, reconcileLarkProgressCards, retryPendingLarkProgressCards } from "./progressCards.js";
+import { drainLarkProgressCards, finishLarkProgressCard, queueLarkWorkerHandoffProgress, queueLarkProgressUpdate, rebindLarkProgressCard, reconcileLarkProgressCards, retryPendingLarkProgressCards } from "./progressCards.js";
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-progress-"));
@@ -49,6 +49,36 @@ test("compact progress cards have no header or buttons, bound recent lines and n
   assert.doesNotMatch(text, /background_style|column_set|\*\*/);
   assert.equal(card.body.elements[1].content.split("\n").length, 5);
   assert.ok(!card.body.elements[1].content.includes("\n\n"));
+});
+
+test("worker progress edits one card, retains elapsed time across reconnects and only counts confirmed steps", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-13T04:00:00Z") });
+  const f = fixture();
+  try {
+    f.queue("正在安排任务");
+    await drainLarkProgressCards();
+    queueLarkWorkerHandoffProgress(1, "turn-one", "agy");
+    await drainLarkProgressCards();
+    const running = () => queueLarkWorkerHandoffProgress(1, "turn-one", "agy", "worker_running",
+      { stage: "execute", completed: { read: 3, search: 2 } });
+    assert.equal(running(), true);
+    await drainLarkProgressCards();
+    assert.equal(running(), false);
+    await f.reopen();
+    t.mock.timers.tick(65_000);
+    assert.equal(running(), true);
+    await drainLarkProgressCards();
+    const card = JSON.stringify(buildLarkProgressCard(f.updates.at(-1)!));
+    assert.match(card, /执行命令.*1 分 5 秒/);
+    assert.match(card, /已完成 5 个工具步骤.*读取资料 3、检索信息 2/);
+    queueLarkWorkerHandoffProgress(1, "turn-one", "agy", "worker_delivering", { completed: { read: 3, search: 2, execute: 1 } });
+    queueLarkWorkerHandoffProgress(1, "turn-one", "agy", "worker_sent");
+    await drainLarkProgressCards();
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.updates.at(-1)?.state, "worker_sent");
+    assert.match(f.row().entries_json, /已完成 6 个工具步骤/);
+    assert.equal(f.source().reply_status, "pending");
+  } finally { await f.close(); }
 });
 
 test("progress uses one message, coalesces edits, never marks the question sent, and seals its final state", async () => {

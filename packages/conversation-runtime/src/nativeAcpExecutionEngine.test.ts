@@ -52,7 +52,10 @@ createInterface({input:process.stdin}).on('line',line=>{
 async function exercise(scenario: string, authorize: ExecutionNativeApproval, mcpServers?: Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }>) {
   const directory = await mkdtemp(path.join(tmpdir(), "native-acp-approval-"));
   const launcher = path.join(directory, "ordinary.cjs"), restrictedLauncher = path.join(directory, "restricted.cjs");
-  const source = `#!${process.execPath}\n${fakeAgent}`;
+  const fixture = scenario === "long" || scenario === "over-limit"
+    ? fakeAgent.replace("'approved content'", "'x'.repeat(" + (scenario === "long" ? 10_534 : 32_000) + ")+'-end'")
+    : fakeAgent;
+  const source = "#!" + process.execPath + "\n" + fixture;
   await Promise.all([writeFile(launcher, source, { mode: 0o700 }), writeFile(restrictedLauncher, source, { mode: 0o700 })]);
   const engine = createNativeAcpExecutionEngine("opencode", { launcher, restrictedLauncher, models: [] });
   try {
@@ -69,6 +72,15 @@ async function exercise(scenario: string, authorize: ExecutionNativeApproval, mc
 
 const selected = { outcome: "selected", optionId: "once" };
 const cancelled = { outcome: "cancelled" };
+
+test("long ACP operations reach approval intact and oversized requests never authorize a prefix", async () => {
+  const approved: string[] = [];
+  const check: ExecutionNativeApproval = async operation => { approved.push(operation.text); return true; };
+  assert.deepEqual(await exercise("long", check), [selected]);
+  assert.ok(approved[0].includes("x".repeat(10_534) + "-end"));
+  assert.deepEqual(await exercise("over-limit", check), [cancelled]);
+  assert.equal(approved.length, 1);
+});
 
 test("native ACP authorizes finalized OpenCode arguments despite a display-title change", async () => {
   const operations: string[] = [];
