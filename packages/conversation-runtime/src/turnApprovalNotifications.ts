@@ -17,7 +17,7 @@ export function configuredTurnAutoApprovalNotificationsEnabled(database: Databas
 }
 
 type NotificationPayload = { recipientId: string; card: LarkAutoApprovalCardInput };
-export function queueTurnAutoApprovalNotification(reviewId: number): void {
+export function queueTurnAutoApprovalNotification(reviewId: number, taskIntent?: string): void {
   if (!configuredTurnAutoApprovalNotificationsEnabled(db)) return;
   if (config.runtimeMode !== "active" && !injectedSender) return;
   const row = db.prepare(`SELECT r.*,m.content AS request,c.name AS requester
@@ -32,7 +32,7 @@ export function queueTurnAutoApprovalNotification(reviewId: number): void {
   const payload: NotificationPayload = { recipientId:row.approver_id,card: { reviewId:row.id,messageId:row.lark_message_id,
     requester:row.requester || row.requester_id,request:row.request ?? "",source:row.source,reason:row.reason,
     model:row.model,matchedApprovalId:row.matched_approval_id,appliedAt:row.applied_at,
-    scope:row.approval_scope,taskPlan:row.plan_summary,currentOperationIntent:row.operation_intent } };
+    scope:row.approval_scope,taskPlan:row.plan_summary,taskIntent,currentOperationIntent:row.operation_intent } };
   const now = nowIso();
   db.prepare("INSERT OR IGNORE INTO lark_delivery_outbox (lark_message_id,kind,payload,idempotency_key,next_attempt_at,created_at) VALUES (?,'auto-approval',?,?,?,?)")
     .run(row.lark_message_id,JSON.stringify(payload),larkReplyIdempotencyKey("autoapproval",

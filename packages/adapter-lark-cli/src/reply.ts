@@ -283,6 +283,7 @@ export type LarkExecutionApprovalDetails = {
   reason: string | null;
   taskContext?: string;
   taskPlan?: string;
+  taskIntent?: string;
   allowPlanApproval?: boolean;
   wholeTask?: boolean;
   supplementalRead?: boolean;
@@ -309,15 +310,19 @@ function compactCardText(value: string | null, maxLength: number): string {
 
 function approvalCardDetails(input: LarkExecutionApprovalDetails): string[] {
   const count = input.operationCount ?? 1;
-  const intents = input.operationIntents ?? [input.reason];
+  const task = input.taskPlan?.slice(0, 1600) || (input.taskIntent && "整轮任务意图：" + compactCardText(input.taskIntent, 240));
+  const intents = input.operationIntents ?? (input.taskIntent ? [] : [input.reason]);
   const missing = "未提供意图，请核对本地审批记录。";
+  const label = task ? "当前操作" : "执行意图";
+  const summaryAsStep = input.taskIntent && !intents[0]?.trim() && count === 1;
   return [
-    input.taskPlan?.slice(0, 1600) ?? null,
-    count > 1 ? `${input.taskPlan ? "当前操作" : "执行意图"}（${count} 项）`
-      : `${input.taskPlan ? "当前操作" : "执行意图"}：${compactCardText(intents[0]?.trim() || missing, 240)}`,
+    task,
+    count > 1 ? label + "（" + count + " 项）"
+      : summaryAsStep ? "当前操作：" + compactCardText(input.operationSummary || "受限操作，详见本地审批记录", 220)
+      : label + "：" + compactCardText(intents[0]?.trim() || missing, 240),
     ...(count > 1 ? intents.slice(0, 3).map((intent, index) => `${index + 1}. ${compactCardText(intent?.trim() || missing, 100)}`) : []),
     count > 3 ? `其余 ${count - 3} 项请在本地审批记录核对。` : null,
-    input.operationSummary ? `操作范围：${compactCardText(input.operationSummary, 220)}` : null,
+    !summaryAsStep && input.operationSummary ? "操作范围：" + compactCardText(input.operationSummary, 220) : null,
     input.operationPreview ?? null,
     `请求人：${compactCardText(input.requester, 80)}`,
     `原始消息：${compactCardText(input.originalMessage, 180)}`,

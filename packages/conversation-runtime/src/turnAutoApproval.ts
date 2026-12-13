@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import path from "node:path";
 import { config, appSettingValue, db, nowIso, validLarkCodexModel } from "./context.js";
-import { defaultTurnApprovalPrompt, reviewTurnWithCodex } from "./turnApprovalReviewer.js";
+import { defaultTurnApprovalPrompt, reviewTurnWithCodex, wholeTaskIntent } from "./turnApprovalReviewer.js";
 import { queueTurnAutoApprovalNotification } from "./turnApprovalNotifications.js";
 import { requiresManualCliApproval } from "./approvalCommands.js";
 import { loadApprovalDirectQuote, loadApprovalTaskContext, type ApprovalTaskContext } from "./approvalTaskContext.js";
@@ -37,6 +37,7 @@ export function configuredTurnAutoApprovalDataSources(database: Database.Databas
 }
 export type ApprovalTask = { type: "pr_review" | "data_query" | "deployment" | "deployment_query"; target: string };
 export type TurnApprovalInput = {
+  taskIntent?: string;
   retainedRequestId?: string;
   messageId: number; turnId: string; senderId: string | null;
   originalMessage: string; operation: string; cwd: string | null;
@@ -54,12 +55,14 @@ export type ApprovalPrecedent = {
   status: string; scope: string; decidedAt: string;
 };
 export type ModelApprovalDecision = {
+  taskIntent?: string;
   decision: "approve_turn" | "approve_once" | "manual"; reason: string;
   approvedSteps?: number[];
   usage?: Record<string, unknown>;
 };
 export type TurnApprovalReviewer = (input: TurnApprovalInput, history: ApprovalPrecedent[], signal: AbortSignal, model?: string, prompt?: string) => Promise<ModelApprovalDecision>;
 export type TurnApprovalDecision = {
+  taskIntent?: string;
   approved: boolean; source: "history" | "model" | "manual" | "disabled";
   reason: string; matchedApprovalId?: number; reviewId?: number;
   scope?: "once" | "plan" | "turn";
@@ -222,13 +225,16 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
   let modelAttempted = false;
   const finish = (result: TurnApprovalDecision, usage?: Record<string, unknown>): TurnApprovalDecision => {
     if (!database.open) return { ...result, approved: false };
+    if (reviewedInput.wholeTask && !reviewedInput.supplementalRead) {
+      result.taskIntent = wholeTaskIntent(reviewedInput, result.taskIntent);
+    }
     database.prepare(`UPDATE lark_turn_auto_reviews SET source=?,decision=?,reason=?,matched_approval_id=?,model=?,usage_json=?,completed_at=?,
       lark_message_id=?,task_type=?,target=?,cwd=?,approval_scope=?,plan_summary=?,operation_intent=?,reviewed_operation=? WHERE id=?`)
       .run(result.source, result.approved ? "approved" : "manual", result.reason, result.matchedApprovalId ?? null,
         modelAttempted ? model : null, usage ? JSON.stringify(usage) : null, nowIso(), reviewedInput.messageId,
         reviewedTask?.type ?? null, reviewedTask?.target ?? null, reviewedInput.cwd, result.scope ?? "once",
         reviewedInput.approvalPlan ? approvalPlanSummary(reviewedInput.approvalPlan) : null,
-        reviewedInput.operationIntent ? redactReplyValues(reviewedInput.operationIntent.slice(0, 240), []) : null,
+        reviewedInput.operationIntent ? redactReplyValues(reviewedInput.operationIntent.slice(0, 240), []) : result.taskIntent ? "整轮任务意图：" + result.taskIntent : null,
         redactReplyValues(reviewedInput.operation.slice(0, maxReviewedOperationChars), []), reviewId);
     return { ...result, reviewId, reviewedPlan: reviewedInput.approvalPlan, ...(recheckedInput ? { recheckedInput } : {}) };
   };
@@ -273,7 +279,7 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
       const reason = approveWhole || judged.decision === "manual" ? judged.reason
         : judged.decision === "approve_once" ? "审核未确认整轮任务，转人工决定，不单独放行当前操作。"
         : "未能验证本轮限定只读操作，转人工决定。";
-      return finish({ approved: Boolean(approveWhole), source: "model", scope: "turn", reason: reason.slice(0, 300) }, judged.usage);
+      return finish({ approved: Boolean(approveWhole), source: "model", scope: "turn", taskIntent: judged.taskIntent, reason: reason.slice(0, 300) }, judged.usage);
     }
     const approvePlan = judged.decision === "approve_turn" && plan && planCoversOperation(plan, reviewedInput)
       && judged.approvedSteps?.length === plan.steps.length && plan.steps.every((_, i) => judged.approvedSteps!.includes(i + 1))
@@ -330,10 +336,10 @@ export function finishLarkTurnAutoApproval(turnId: string): void {
   for (const [controller, id] of current) if (id === turnId) { controller.abort(); current.delete(controller); }
 }
 
-export function markTurnAutoApprovalApplied(reviewId: number): void {
+export function markTurnAutoApprovalApplied(reviewId: number, taskIntent?: string): void {
   db.transaction(() => {
     db.prepare("UPDATE lark_turn_auto_reviews SET applied_at=COALESCE(applied_at,?) WHERE id=? AND decision='approved'").run(nowIso(), reviewId);
-    queueTurnAutoApprovalNotification(reviewId);
+    queueTurnAutoApprovalNotification(reviewId, taskIntent);
   })();
 }
 

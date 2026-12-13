@@ -447,7 +447,7 @@ export class TaskOrchestration {
           : JSON.stringify({ authorizedTask: spec, requestedAddition: request.text }))
         : "approved";
       if (authorization === "approved" && !await beforeCommit()) authorization = "failed";
-    } catch (error) { this.options.report(error); }
+    } catch (error) { authorization = "failed"; this.options.report(error); }
     if (this.lifetime.signal.aborted || !this.db.open) return { taskId: command.id, status: "failed" };
     if (!this.options.allows(origin, "execute")) authorization = "failed";
     const response = this.db.transaction(() => {

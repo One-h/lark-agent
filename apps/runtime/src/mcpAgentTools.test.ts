@@ -10,7 +10,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { claimLarkCodexReply, stageTaskProgressReply, type LarkMessageRow, config, configuredTrustedExecutionEnabled, enqueueLarkCodexReply, larkCodexSessionKeyForMessage, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, saveConversationPersona, updateConversationExecutionSettings, uploadLarkStickers, type ExecutionEngine } from "@lark-agent/conversation-runtime";
 import { codexAppServer, larkAgentToolsMcpServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
 import { createRuntime } from "./index.js";
-import { buildLarkExecutionApprovalCard } from "@lark-agent/adapter-lark-cli";
+import { buildCapabilityApprovalCard, buildCapabilityApprovalResultCard, buildLarkExecutionApprovalCard } from "@lark-agent/adapter-lark-cli";
 
 async function waitFor<T>(check: () => T | undefined | false): Promise<T> {
   const deadline = Date.now() + 10_000;
@@ -399,6 +399,105 @@ test("an opted-in restricted engine gets the shared MCP catalog and loses access
     assert.equal((await submit(nextToken)).statusCode, 409);
   } finally { finish(); await app.app.close(); app.stop(); await host.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+for (const mode of ["manual", "automatic", "rejected", "disabled", "other-workspace"]) {
+  test("ACP first read and Worker dispatch share only the matching turn decision: " + mode, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-turn-dispatch-"));
+    const other = path.join(root, "another");
+    const goal = "只读测算并交付复测计划，本轮不创建生产任务。";
+    const cards: string[] = [], receipts: string[] = [];
+    let reviews = 0, starts = 0, approvalId = 0, prompt = "", allowed: boolean | undefined;
+    let finish!: () => void;
+    const hold = new Promise<void>(resolve => { finish = resolve; });
+    const engine: ExecutionEngine = {
+      descriptor: { id: "agy", label: "Fixture", models: [] },
+      supportsLarkMcp: true, supportsNativeApproval: true, supportsPolicy: () => true,
+      async open({ authorizeNative }) {
+        return { id: "fixture-session", close() {}, async run(text, signal) {
+          prompt = text;
+          allowed = await authorizeNative!({ engineId: "agy", cwd: root,
+            text: 'acp.agy.read_file: {"Path":"/Users/example/private/SKILL.md"}' }, signal, () => true).catch(() => false);
+          await hold;
+          return { status: "completed", text: "Done" };
+        } };
+      }
+    };
+    const engines = [{ id: "claude", models: [], restricted: true, trusted: true }];
+    const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root,
+      trustedSenderIds: [], approverId: "ou_owner", runtimeToken: "fixture-host-token", executionEngines: [engine],
+      taskOrchestrationEnabled: true, taskOrchestrationChatIds: ["oc_fixture"],
+      taskEngineHost: { supports: () => true, async call<T>(request: Record<string, unknown>) {
+        if (request.method === "status") return { generation: "fixture-gen", workspace: root, engines,
+          taskWorkspaces: [{ cwd: other, engines }] } as T;
+        if (request.method === "start") { starts++; return {} as T; }
+        return null as T;
+      } },
+      turnApprovalReviewer: async input => {
+        reviews++;
+        return { decision: mode === "automatic" || input.operation.startsWith("Delegate task:") ? "approve_turn" : "manual",
+          taskIntent: goal, reason: "Fixture decision" };
+      },
+      approvalCardSender: (_id, card) => {
+        approvalId = card.approvalId;
+        cards.push(JSON.stringify(buildCapabilityApprovalCard(card)));
+        return { ok: true, messageId: "om_approval" };
+      },
+      approvalCardUpdater: (_id, card) => { receipts.push(JSON.stringify(buildCapabilityApprovalResultCard(card))); },
+      autoApprovalNotificationSender: async () => ({ ok: true, messageId: "om_notice", chatId: null, messageAt: null, messageType: "interactive" }),
+      textReplySender: () => ({ ok: true, messageId: "om_out", chatId: "oc_fixture", messageAt: null, messageType: "text" }),
+      reactionSender: () => ({ ok: true }) });
+    try {
+      const db = runtime.store.db;
+      const now = new Date().toISOString();
+      if (mode !== "disabled") await runtime.app.inject({ method: "PATCH", url: "/v1/settings", headers: auth, payload: { turnAutoApprovalEnabled: true } });
+      const insert = db.prepare("INSERT INTO lark_messages(id,message_id,chat_id,chat_type,thread_id,sender_id,sender_type,message_type,"
+        + "content,mentioned,reply_trigger,reply_status,codex_status,raw_json,received_at,created_at) VALUES(?,?,'oc_fixture','group','omt_fixture',"
+        + "'ou_requester','user','text','跑复测技能，给我生产计划，之后再生产',1,'mention','skipped','skipped','{}',?,?)");
+      insert.run(1, "om_seed", now, now);
+      assert.equal(updateConversationExecutionSettings("oc_fixture", { engineId: "agy", model: null }), "ok");
+      insert.run(2, "om_request", now, now);
+      assert.equal(enqueueLarkCodexReply(2), true);
+      if (mode !== "automatic") {
+        await waitFor(() => cards[0]);
+        const action = mode === "rejected" ? "reject" : "approve-turn";
+        assert.equal((await runtime.app.inject({ method: "POST", headers: auth, url: "/v1/approvals/" + approvalId + "/" + action })).statusCode, 200);
+        for (const text of [cards[0], receipts[0]]) {
+          assert.ok(text.includes("整轮任务意图：" + (mode === "disabled" ? "跑复测技能" : goal)));
+          assert.match(text, /当前操作：读取技能说明（只读）/);
+          assert.doesNotMatch(text, /未提供意图|private|Path/);
+        }
+      }
+      await waitFor(() => allowed !== undefined);
+      assert.equal(allowed, mode !== "rejected");
+      const token = prompt.match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
+      const secret = larkAgentToolsMcpServer()?.env.find(e => e.name === "LARK_AGENT_MCP_TOKEN")?.value;
+      assert(token && secret);
+      const response = await runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call",
+        headers: { authorization: "Bearer " + secret }, payload: { tool: "lark_task_orchestration", contextToken: token,
+          input: { action: "dispatch", worker: { engine: "claude" }, workspace: mode === "other-workspace" ? other : root,
+            delivery: "worker_only", goal } } });
+      assert.equal(response.statusCode, 200, response.body);
+      assert.equal(JSON.parse(response.json().text).status, mode === "rejected" ? "rejected" : "approved");
+      assert.equal(cards.length, mode === "automatic" ? 0 : 1);
+      assert.equal(reviews, mode === "disabled" ? 0 : mode === "other-workspace" ? 2 : 1);
+      assert.equal(db.prepare("SELECT COUNT(*) FROM lark_turn_auto_reviews").pluck().get(), reviews);
+      assert.equal(db.prepare("SELECT COUNT(*) FROM lark_delivery_outbox WHERE kind='auto-approval'").pluck().get(),
+        mode === "automatic" || mode === "other-workspace" ? 1 : 0);
+      if (mode !== "rejected") {
+        runtime.tickPlugins();
+        await waitFor(() => starts > 0);
+      }
+      assert.equal(starts, mode === "rejected" ? 0 : 1);
+      if (mode === "automatic") {
+        const payload = db.prepare("SELECT payload FROM lark_delivery_outbox WHERE kind='auto-approval'").pluck().get() as string;
+        assert.equal(JSON.parse(payload).card.taskIntent, goal);
+      }
+      if (mode !== "disabled") {
+        assert.equal(db.prepare("SELECT operation_intent FROM lark_turn_auto_reviews ORDER BY id LIMIT 1").pluck().get(), "整轮任务意图：" + goal);
+      }
+    } finally { finish(); await runtime.app.close(); runtime.stop(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+}
 
 test("delegation MCP uses the source identity and does not start before the original approval", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-delegation-mcp-"));

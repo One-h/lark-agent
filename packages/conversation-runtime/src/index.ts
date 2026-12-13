@@ -42,4 +42,4 @@ export * from "./conversationExecutionMcp.js";
 export * from "./claudeExecutionEngine.js";
 export { AcpExecutionError, type AcpFailure } from "./acpFailure.js";
 export { configuredNativeAcpEngines, createAcpExecutionEngine, createNativeAcpExecutionEngine, type NativeAcpEngineId } from "./nativeAcpExecutionEngine.js";
-export { reviewTurnWithEngine } from "./turnApprovalReviewer.js";
+export { reviewTurnWithEngine, wholeTaskIntent } from "./turnApprovalReviewer.js";

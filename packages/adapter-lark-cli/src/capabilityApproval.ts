@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { buildLarkExecutionApprovalCard, buildLarkExecutionApprovalResultCard } from "./reply.js";
 
 export type CapabilityApprovalCardInput = { approvalId: number; operation: string; originalMessage: string;
-  requester?: string; operationPreview?: string; cwd?: string | null; reason?: string | null; operationIntents?: readonly (string | null)[]; taskContext?: string; taskPlan?: string; allowPlanApproval?: boolean; wholeTask?: boolean; supplementalRead?: boolean };
+  requester?: string; operationPreview?: string; cwd?: string | null; reason?: string | null; operationIntents?: readonly (string | null)[]; taskContext?: string; taskIntent?: string; taskPlan?: string; allowPlanApproval?: boolean; wholeTask?: boolean; supplementalRead?: boolean };
 type CapabilityApprovalResultInput = Omit<CapabilityApprovalCardInput, "approvalId"> & {
   status: "approved" | "rejected" | "expired" | "failed"; approvalScope: "once" | "turn"; planApproved?: boolean; decidedAt: string;
 };
@@ -26,6 +26,14 @@ function delegationCardIntent(operation: string): string | null {
 
 export function formatCapabilityApprovalOperation(operation: string): string {
   if (operation.startsWith(delegationPrefix)) return "委托任务";
+  if (/^acp\.[a-z0-9-]+\.read_file: /.test(operation)) {
+    try {
+      const args = JSON.parse(operation.slice(operation.indexOf(": ") + 2));
+      const file = args?.Path ?? args?.path ?? args?.file_path;
+      if (typeof file === "string" && /(?:^|\/)SKILL\.md$/i.test(file)) return "读取技能说明（只读）";
+    } catch { /* Do not expose raw arguments on the card. */ }
+    return "读取文件（只读）";
+  }
   const boundary = operation.indexOf(": ");
   if (boundary < 1 || boundary > 80) return "宿主操作";
   try {

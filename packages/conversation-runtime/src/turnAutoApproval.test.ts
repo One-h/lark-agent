@@ -414,9 +414,14 @@ test("editable approval rules do not replace the fixed output instructions or JS
   assert.equal(whole.developerInstructions, turnApprovalThreadInstructions(defaultTurnApprovalPrompt, true).developerInstructions);
   assert.equal(operation.developerInstructions, turnApprovalThreadInstructions(defaultTurnApprovalPrompt, false).developerInstructions);
   assert.match(whole.developerInstructions, /不要返回 approve_once/);
+  assert.match(whole.developerInstructions, /taskIntent/);
+  assert.doesNotMatch(operation.developerInstructions, /taskIntent/);
   assert.match(operation.developerInstructions, /只确认当前安全操作时返回 approve_once/);
   const valid = { decision: "manual", reason: "fixture decision", approvedSteps: [] };
   assert.deepEqual(parseTurnApprovalDecision(JSON.stringify(valid)), valid);
+  const task = { ...valid, taskIntent: "查询并交付本轮计划" };
+  assert.deepEqual(parseTurnApprovalDecision(JSON.stringify(task)), task);
+  assert.throws(() => parseTurnApprovalDecision(JSON.stringify({ ...task, taskIntent: 1 })));
   for (const invalid of ["unstructured paragraph", JSON.stringify({ ...valid, extra: true }),
     JSON.stringify({ ...valid, decision: "custom" }), JSON.stringify({ ...valid, approvedSteps: ["1"] })]) {
     assert.throws(() => parseTurnApprovalDecision(invalid));
