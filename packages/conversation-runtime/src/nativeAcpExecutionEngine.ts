@@ -1,12 +1,14 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { AcpExecutionError, agyFailureNotice, classifyAcpError, type AcpFailure } from "./acpFailure.js";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type LoadSessionResponse, type NewSessionResponse, type PromptResponse, type ResumeSessionResponse, type SetSessionConfigOptionResponse, type ToolKind } from "@agentclientprotocol/sdk";
 import { maxReviewedOperationChars } from "./approvalPlan.js";
 import { builtinAcpDialects, createGenericAcpDialect, type AcpDialect } from "./acpDialects.js";
-import { unavailableEngineImages, type AdapterCapabilities, type AdapterCapabilityModes, type EngineImage, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionReasoningEffort, type ExecutionWorkStage, type LarkExecutionPolicy } from "./executionEngines.js";
+import { unavailableEngineImages, type AdapterCapabilities, type AdapterCapabilityModes, type EngineImage, type EngineModelOption, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionReasoningEffort, type ExecutionWorkStage, type LarkExecutionPolicy } from "./executionEngines.js";
 import { normalizeReasoningEffort, reasoningEffortPromptDirective, stageUniversalImages } from "./universalCapabilities.js";
 
 export function acpPromptContent(text: string, images: EngineImage[] = [], acceptsImages = false) {
@@ -17,6 +19,21 @@ type ConfigOptions = NonNullable<NewSessionResponse["configOptions"]>;
 function selectors(options: ConfigOptions | null | undefined, kind: "model" | "mode") {
   return options?.filter(item => item.category === kind || item.category == null && item.id === kind) ?? [];
 }
+function sessionModels(session: NewSessionResponse | LoadSessionResponse | ResumeSessionResponse): EngineModelOption[] {
+  const choices = selectors(session.configOptions, "model");
+  const selector = choices[0];
+  if (choices.length === 1 && selector?.type === "select") {
+    const values = selector.options.flatMap(item => "options" in item ? item.options : [item]);
+    if (values.length) return values.map(({ value, name }) => ({ id: value, displayName: name }));
+  }
+  // Older ACP bridges advertise a SessionModelState outside configOptions.
+  const legacy = session as { models?: { availableModels?: unknown }; availableModels?: unknown };
+  const rows = legacy.models?.availableModels ?? legacy.availableModels;
+  if (!Array.isArray(rows)) return [];
+  return rows.flatMap(row => typeof row?.modelId === "string"
+    ? [{ id: row.modelId, displayName: typeof row.name === "string" ? row.name : row.modelId }] : []);
+}
+
 function unsafeMode(options: ConfigOptions | null | undefined) {
   const modes = selectors(options, "mode");
   return modes.length > 1 || modes.some(mode => mode.type !== "select" || mode.currentValue !== "default");
@@ -121,7 +138,7 @@ export function createAcpExecutionEngine(
     sessionResume: "native",
     structuredOutput: "l2-universal"
   };
-  return {
+  const engine: ExecutionEngine = {
     descriptor: { id: engineId, label: profile.label, models: [...new Set(options.models)] },
     driverKind: "acp",
     dialect: engineId,
@@ -131,14 +148,24 @@ export function createAcpExecutionEngine(
     supportsImageInput: true,
     supportsNativeApproval: hasRestricted,
     supportsPolicy,
-    async probe() {
+    async probe(signal) {
       try {
         executable(launcher);
         if (restrictedLauncher) executable(restrictedLauncher);
-        return { ok: true, models: [...new Set(options.models)] };
-      } catch (error) {
-        return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+      } catch {
+        return { ok: false, detail: "ACP launcher unavailable" };
       }
+      // Reuse the normal handshake in an empty directory without MCP, tools or a prompt.
+      const cwd = await mkdtemp(path.join(tmpdir(), "lark-acp-models-"));
+      try {
+        const session = await engine.open({ sessionId: null, model: null, signal,
+          policy: { cwd, trustScope: "trusted", sandbox: "danger-full-access", approvalPolicy: "never" } });
+        try {
+          return { ok: true, modelOptions: session.modelOptions ?? [] };
+        } finally { await session.close(); }
+      } catch {
+        return { ok: true, discoveryFailed: true, detail: signal.aborted ? "ACP discovery timed out" : "ACP discovery failed" };
+      } finally { await rm(cwd, { recursive: true, force: true }); }
     },
     async open({ sessionId, model, policy, signal, mcpServers, authorizeNative, reasoningEffort }) {
       signal.throwIfAborted();
@@ -361,6 +388,7 @@ export function createAcpExecutionEngine(
         let closing: Promise<void> | undefined;
         return {
           id: activeId,
+          get modelOptions() { return sessionModels(session); },
           async run(text, turnSignal, onEvent, images) {
             turnSignal.throwIfAborted();
             const cancel = () => {
@@ -429,6 +457,7 @@ export function createAcpExecutionEngine(
       } finally { clearTimeout(startupTimer); }
     }
   };
+  return engine;
 }
 
 export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, options: { launcher: string; models: string[]; restrictedLauncher?: string }): ExecutionEngine {

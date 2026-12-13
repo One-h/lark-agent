@@ -10,7 +10,9 @@ let registry = new ExecutionEngineRegistry();
 let bootDefaultExecution: ExecutionEngineRoute | undefined;
 let defaultAfterMessageId = 0;
 
-export const validExternalExecutionModel = (model: string) => /^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,119}$/.test(model);
+// DSH uses a compact JSON [provider, model] pair as its opaque selector value.
+export const validExternalExecutionModel = (model: string) => model.length <= 120
+  && /^(?:[A-Za-z0-9][A-Za-z0-9._:/@+~\[\]-]*|\["[A-Za-z0-9._:/@+~\[\]-]+","[A-Za-z0-9._:/@+~\[\]-]+"\])$/.test(model);
 
 export function configureTopicExecutionEngines(engines: readonly ExecutionEngine[], globalDefault?: ExecutionEngineRoute): void {
   const next = new ExecutionEngineRegistry();

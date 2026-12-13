@@ -21,7 +21,11 @@ export type AdapterCapabilities = {
 
 export type AdapterCapabilityModes = Partial<Record<keyof AdapterCapabilities, CapabilityMode>>;
 
+export type EngineModelOption = { id: string; displayName: string };
+
 export type EngineProbeResult = {
+  modelOptions?: EngineModelOption[];
+  discoveryFailed?: boolean;
   ok: boolean;
   version?: string;
   models?: string[];
@@ -85,6 +89,7 @@ export const engineImageBytes = 8 * 1024 * 1024;
 export const unavailableEngineImages = "\n[本轮图片未传给模型：当前引擎或宿主未声明支持图片输入。]";
 
 export interface ExecutionEngineSession {
+  readonly modelOptions?: EngineModelOption[];
   readonly id: string;
   run(text: string, signal: AbortSignal, onEvent?: (event: ExecutionEngineEvent) => void, images?: EngineImage[]): Promise<ExecutionTurnResult>;
   // "idle" means the engine explicitly did not consume the input.

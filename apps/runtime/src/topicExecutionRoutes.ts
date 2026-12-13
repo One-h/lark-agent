@@ -22,6 +22,7 @@ import {
   validExternalExecutionModel,
   validLarkCodexModel,
   type EngineCatalogEntry,
+  type EngineProbeResult,
   type ExecutionEngineRoute
 } from "@lark-agent/conversation-runtime";
 
@@ -38,61 +39,70 @@ function validRouteSelection(value: unknown): value is ExecutionEngineRoute {
   return true;
 }
 
-async function buildEnginesSnapshot(runProbe: boolean, personEntityEnabled: boolean): Promise<{
-  defaults: {
-    conversation: ExecutionEngineRoute;
-    taskWorker: ExecutionEngineRoute;
-    approvalReviewer: ExecutionEngineRoute;
-    personEvolution?: ExecutionEngineRoute;
+// Scope the cache to one runtime. Never cache the user's current route or defaults.
+export function cachedDiscovery<T>(load: () => Promise<T>) {
+  let pending: Promise<T> | undefined;
+  let cached: { value: T; expires: number } | undefined;
+  return (force = false) => {
+    if (pending) return pending;
+    if (!force && cached && cached.expires > Date.now()) return Promise.resolve(cached.value);
+    cached = undefined;
+    pending = load().then(value => {
+      cached = { value, expires: Date.now() + 60_000 };
+      return value;
+    }).finally(() => { pending = undefined; });
+    return pending;
   };
-  engines: Array<EngineCatalogEntry & { probe?: { ok: boolean; version?: string; detail?: string } }>;
-}> {
-  const codexStatus = larkCodexAppServerStatus();
-  let codexModels: string[] = [configuredLarkCodexModel()].filter(Boolean);
-  let codexProbe: { ok: boolean; detail?: string } | undefined;
-  if (runProbe) {
-    try {
-      const listed = await listLarkCodexModels();
-      if (listed.length > 0) codexModels = listed.map(m => m.id);
-      codexProbe = { ok: true };
-    } catch (error) {
-      codexProbe = { ok: false, detail: error instanceof Error ? error.message : String(error) };
-    }
+}
+
+function withModels(entry: EngineCatalogEntry, result: EngineProbeResult) {
+  const valid = entry.id === "codex" ? validLarkCodexModel : validExternalExecutionModel;
+  const options = new Map<string, string>();
+  for (const { id, displayName } of result.modelOptions ?? []) {
+    if (typeof id === "string" && valid(id)) options.set(id, typeof displayName === "string" ? displayName.trim().slice(0, 200) || id : id);
   }
-  const codexEntry = {
-    ...codexEngineCatalogEntry({
-      models: [...new Set(codexModels)],
-      available: codexProbe ? codexProbe.ok : true,
-      detail: codexStatus.running ? `App Server running (${codexStatus.activeTurns} active)` : "App Server on-demand"
-    }),
-    ...(codexProbe ? { probe: codexProbe } : {})
+  const modelDiscovery = !result.ok ? "unavailable" : result.discoveryFailed ? "failed" : options.size ? "ready" : "empty";
+  // Configured ACP IDs supplement discovery. Codex only needs a fallback if listing failed or was empty.
+  const hints = entry.id === "codex" && options.size ? [] : entry.models;
+  for (const id of [...(result.models ?? []), ...hints]) {
+    if (valid(id) && !options.has(id)) options.set(id, id);
+  }
+  const { ok, version, detail } = result;
+  return {
+    ...entry, available: ok, modelDiscovery, models: [...options.keys()],
+    modelOptions: Array.from(options, ([id, displayName]) => ({ id, displayName })),
+    probe: { ok, version: version?.slice(0, 80), detail: detail?.slice(0, 400) }
   };
-  const registeredCatalog = listRegisteredEngineCatalog();
-  const registeredById = new Map(listRegisteredEngines().map(engine => [engine.descriptor.id, engine]));
-  const externalEntries = await Promise.all(registeredCatalog.map(async entry => {
-    if (!runProbe) return entry;
-    const engine = registeredById.get(entry.id);
-    if (!engine?.probe) return { ...entry, probe: { ok: entry.available } };
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5_000);
-    try {
-      const result = await engine.probe(controller.signal);
-      return {
-        ...entry,
-        available: result.ok,
-        ...(result.models?.length ? { models: result.models } : {}),
-        probe: { ok: result.ok, ...(result.version ? { version: result.version } : {}), ...(result.detail ? { detail: result.detail } : {}) }
-      };
-    } catch (error) {
-      return {
-        ...entry,
-        available: false,
-        probe: { ok: false, detail: error instanceof Error ? error.message : String(error) }
-      };
-    } finally {
-      clearTimeout(timer);
-    }
-  }));
+}
+
+function engineDiscovery(codexModels: (force: boolean) => ReturnType<typeof listLarkCodexModels>) {
+  const probes = new Map<string, (force: boolean) => Promise<EngineProbeResult>>();
+  return async (force: boolean) => {
+    const status = larkCodexAppServerStatus();
+    const codex = codexEngineCatalogEntry({
+      models: [configuredLarkCodexModel()], available: true,
+      detail: status.running ? `App Server running (${status.activeTurns} active)` : "App Server on-demand"
+    });
+    const registered = new Map(listRegisteredEngines().map(engine => [engine.descriptor.id, engine]));
+    return Promise.all([codex, ...listRegisteredEngineCatalog()].map(async entry => {
+      try {
+        if (entry.id === "codex") return withModels(entry, { ok: true, modelOptions: await codexModels(force) });
+        const engine = registered.get(entry.id);
+        if (!engine?.probe) return withModels(entry, { ok: entry.available });
+        let probe = probes.get(entry.id);
+        if (!probe) {
+          probe = cachedDiscovery(() => engine.probe!(AbortSignal.timeout(12_000)));
+          probes.set(entry.id, probe);
+        }
+        return withModels(entry, await probe(force));
+      } catch {
+        return withModels(entry, { ok: entry.available, discoveryFailed: true, detail: "Model discovery failed" });
+      }
+    }));
+  };
+}
+
+function buildEnginesSnapshot(engines: EngineCatalogEntry[], personEntityEnabled: boolean) {
   return {
     defaults: {
       conversation: getGlobalDefaultExecutionRoute(),
@@ -100,15 +110,17 @@ async function buildEnginesSnapshot(runProbe: boolean, personEntityEnabled: bool
       approvalReviewer: getApprovalReviewerExecutionRoute(),
       ...(personEntityEnabled ? { personEvolution: getPersonEvolutionExecutionRoute() } : {})
     },
-    engines: [codexEntry, ...externalEntries]
+    engines
   };
 }
 
 export function registerTopicExecutionRoutes(
   app: FastifyInstance,
   authorized: (request: FastifyRequest) => boolean,
-  personEntityEnabled: boolean | (() => boolean)
+  personEntityEnabled: boolean | (() => boolean),
+  codexModels = cachedDiscovery(listLarkCodexModels)
 ) {
+  const discover = engineDiscovery(codexModels);
   const isPersonEntityEnabled = () => (typeof personEntityEnabled === "function" ? personEntityEnabled() : personEntityEnabled);
   const base = "/v1/chats/:chatId/topics/:threadId/execution";
   const valid = ({ chatId, threadId }: { chatId: string; threadId?: string }) =>
@@ -117,7 +129,7 @@ export function registerTopicExecutionRoutes(
   app.get("/v1/engines", async (request, reply) => {
     if (!authorized(request)) return reply.code(401).send({ error: "Runtime authorization required" });
     const query = request.query as { probe?: string } | undefined;
-    return await buildEnginesSnapshot(query?.probe === "1" || query?.probe === "true", isPersonEntityEnabled());
+    return buildEnginesSnapshot(await discover(query?.probe === "1" || query?.probe === "true"), isPersonEntityEnabled());
   });
 
   app.put("/v1/engines/defaults", async (request, reply) => {
@@ -159,7 +171,7 @@ export function registerTopicExecutionRoutes(
       if (result === "unsupported") return reply.code(409).send({ error: "Selected person evolution engine does not support structured output" });
       if (result === "invalid") return reply.code(400).send({ error: "Invalid person evolution model ID" });
     }
-    return await buildEnginesSnapshot(false, isPersonEntityEnabled());
+    return buildEnginesSnapshot(await discover(false), isPersonEntityEnabled());
   });
 
   for (const url of [base, "/v1/chats/:chatId/execution"]) app.route({

@@ -134,3 +134,24 @@ test("native ACP auto-allows builtin lark_stickers MCP tools only when lark_stic
   assert.deepEqual(await exercise("sticker-search", async () => { calls++; return true; }, []), [selected]);
   assert.equal(calls, 1);
 });
+
+test("ACP discovery reads grouped and legacy choices without sending a prompt or mounting MCP", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "acp-discovery-"));
+  try {
+    const launcher = path.join(directory, "discover.cjs");
+    for (const state of [
+      { configOptions: [{ type: "select", category: "model", id: "provider", name: "Model", currentValue: "x",
+        options: [{ group: "a", name: "A", options: [{ value: "x", name: "Example" }] }] }] },
+      { models: { availableModels: [{ modelId: "x", name: "Example" }] } }
+    ]) {
+      const source = fakeAgent.replace("result:{sessionId}", "result:{sessionId,...(message.params.mcpServers.length ? {} : " + JSON.stringify(state) + ")}");
+      await writeFile(launcher, "#!" + process.execPath + "\n" + source, { mode: 0o700 });
+      const engine = createNativeAcpExecutionEngine("opencode", { launcher, models: [] });
+      const result = await engine.probe!(AbortSignal.timeout(3000));
+      assert.deepEqual(result.modelOptions, [{ id: "x", displayName: "Example" }]);
+    }
+    await writeFile(launcher, "#!" + process.execPath + "\nsetInterval(()=>{},1000)");
+    const engine = createNativeAcpExecutionEngine("opencode", { launcher, models: [] });
+    assert.equal((await engine.probe!(AbortSignal.timeout(100))).discoveryFailed, true);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

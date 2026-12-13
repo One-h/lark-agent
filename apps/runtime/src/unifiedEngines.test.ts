@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { cachedDiscovery } from "./topicExecutionRoutes.js";
 import { createRuntime } from "./index.js";
 import { parseStructuredToml } from "../../cli/src/index.js";
 import { externalExecutionForMessage, hasExternalExecutionRoute, type ExecutionEngine, type LarkMessageRow } from "@lark-agent/conversation-runtime";
@@ -37,8 +38,28 @@ function mockEngine(id: string, options: { structuredOutput?: boolean; probeOk?:
   };
 }
 
+test("catalog reuses concurrent discoveries, expires after one minute and refreshes on demand", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100 });
+  let calls = 0;
+  const discover = cachedDiscovery(async () => ++calls);
+  assert.deepEqual(await Promise.all([discover(), discover(true)]), [1, 1]);
+  assert.equal(await discover(), 1);
+  assert.equal(await discover(true), 2);
+  t.mock.timers.tick(60_001);
+  assert.equal(await discover(), 3);
+});
+
 test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probes and global defaults", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lark-unified-engines-"));
+  let calls = 0;
+  const dsh = mockEngine("dsh");
+  const pair = '["provider","~vendor/pro"]';
+  dsh.probe = async () => {
+    calls++;
+    return { ok: true, modelOptions: [
+      { id: pair, displayName: "Pro" }, { id: pair, displayName: "Pro" }, { id: "bad id", displayName: "Invalid" }
+    ] };
+  };
   const runtime = createRuntime({
     databasePath: path.join(dir, "test.sqlite"),
     mode: "shadow",
@@ -49,7 +70,7 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     personEntityEnabled: true,
     executionEngines: [
       mockEngine("agy", { structuredOutput: false, probeOk: true }),
-      mockEngine("claude", { structuredOutput: true, probeOk: false })
+      mockEngine("claude", { structuredOutput: true, probeOk: false }), dsh
     ]
   });
   const headers = { authorization: "Bearer test-token" };
@@ -70,18 +91,32 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     };
     assert.equal(body.defaults.conversation.engineId, "codex");
     assert.deepEqual(body.defaults.taskWorker, { engineId: "codex", model: null });
-    assert.deepEqual(body.engines.map(e => e.id), ["codex", "agy", "claude"]);
+    assert.deepEqual(body.engines.map(e => e.id), ["codex", "agy", "claude", "dsh"]);
     assert.equal(body.engines[0].driverKind, "codex-app-server");
     assert.equal(body.engines[1].driverKind, "acp");
     assert.equal(body.engines[2].driverKind, "claude-native");
     assert.equal(body.engines[2].capabilities.structuredOutput, true);
 
+    assert.equal(initial.json().engines[1].modelDiscovery, "empty");
+    assert.equal(initial.json().engines[2].modelDiscovery, "unavailable");
+    assert.deepEqual(initial.json().engines[3].models, [pair, "dsh-default", "dsh-pro"]);
+    assert.deepEqual(initial.json().engines[3].modelOptions[0], { id: pair, displayName: "Pro" });
+    const saved = await runtime.app.inject({ method: "PUT", url: "/v1/engines/defaults", headers,
+      payload: { conversation: { engineId: "dsh", model: pair } } });
+    assert.equal(saved.json().defaults.conversation.model, pair);
+    assert.equal(calls, 1);
+    dsh.probe = async () => { calls++; throw new Error("private CLI diagnostics"); };
     // Probe mode reflects live probe status
     const probed = await runtime.app.inject({ url: "/v1/engines?probe=1", headers });
     assert.equal(probed.statusCode, 200);
     const probedEngines = (probed.json() as typeof body).engines;
     assert.equal(probedEngines.find(e => e.id === "agy")?.available, true);
     assert.equal(probedEngines.find(e => e.id === "claude")?.available, false);
+
+    assert.equal(calls, 2);
+    assert.equal(probed.json().engines[3].modelDiscovery, "failed");
+    assert.deepEqual(probed.json().engines[3].models, ["dsh-default", "dsh-pro"]);
+    assert.ok(!probed.body.includes("private CLI diagnostics"));
 
     // Switch global conversation default to agy
     const updated = await runtime.app.inject({

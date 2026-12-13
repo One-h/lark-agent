@@ -30,7 +30,7 @@ import { registerPersonaRoutes } from "./personaRoutes.js";
 import { registerPersonRoutes } from "./personRoutes.js";
 import { anchorGroupDigestWatermark, applyExplicitPersonPreference, personPreferenceToolName, tickPersonEvolution, tickPersonGroupDigest } from "@lark-agent/conversation-runtime";
 import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
-import { registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
+import { cachedDiscovery, registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
 import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
 import { topicEnrollmentCommand, topicEnrollmentToolName, runTopicEnrollmentCommand, type TopicEnrollmentSource } from "@lark-agent/conversation-runtime";
 import { anchorDefaultExecutionRoute, configuredClaudeNativeEngines, configuredNativeAcpEngines, configureTopicExecutionEngines, getTaskWorkerExecutionRoute, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
@@ -1090,7 +1090,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   });
   registerPersonaRoutes(app, authenticated, Boolean(config.runtimeToken));
   registerPersonRoutes(app, pluginApiAuthorized, configuredPersonEntityEnabled);
-  registerTopicExecutionRoutes(app, pluginApiAuthorized, configuredPersonEntityEnabled);
+  const discoverCodexModels = cachedDiscovery(listLarkCodexModels);
+  registerTopicExecutionRoutes(app, pluginApiAuthorized, configuredPersonEntityEnabled, discoverCodexModels);
   registerHostOutboundRoutes(app, store, authenticated, {
     sendDirect: config.proactiveMessageSender ?? sendLarkTextMessage,
     sendReply: config.textReplySender ?? sendLarkTextReply,
@@ -1126,8 +1127,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const ok = health.ok && larkAuth.ok;
     return reply.code(ok ? 200 : 503).send({ ...health, ok, dependencies: { ...health.dependencies, larkAuth } });
   });
-  app.get("/v1/models", async (_request, reply) => {
-    try { return { models: await listLarkCodexModels() }; }
+  app.get<{ Querystring: { probe?: string } }>("/v1/models", async (request, reply) => {
+    try { return { models: await discoverCodexModels(request.query.probe === "1") }; }
     catch (error) {
       app.log.warn({ err: error }, "Unable to load Codex models");
       return reply.code(503).send({ error: "Codex model catalog is unavailable" });

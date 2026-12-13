@@ -61,7 +61,16 @@ launcher leaves only that engine unavailable. Each optional
 `LARK_AGENT_<ENGINE>_ACP_MODELS` value is a comma-separated list of suggested
 engine model IDs for selectors. Explicit model IDs do not require registration;
 they are passed to the native engine, which must confirm the requested selection.
-Omit the list to advertise only the engine's configured default.
+Forge reads the authenticated GET /v1/engines catalog. Each native ACP adapter
+opens an empty session in a temporary directory without MCP servers or a prompt,
+reads model choices from configOptions or legacy availableModels, then closes
+the session. The CLI may retain an empty session in its own history. The
+configured IDs supplement discovered choices. Codex uses App Server model/list.
+Concurrent requests share discovery for each engine. Results are cached for
+60 seconds and ?probe=1 refreshes them. Route defaults are always read fresh.
+The models array retains IDs for older clients. modelOptions adds display names
+and modelDiscovery distinguishes ready, empty, failed and unavailable.
+A listed model still requires the bridge to confirm selection at execution time.
 
 The configured Codex workspace and sender trust settings also govern these engines.
 The ordinary launcher is used only for trusted senders. To admit other senders,
