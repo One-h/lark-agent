@@ -3,7 +3,7 @@ import path from "node:path";
 import { config, appSettingValue, db, nowIso, validLarkCodexModel } from "./context.js";
 import { defaultTurnApprovalPrompt, reviewTurnWithCodex, wholeTaskIntent } from "./turnApprovalReviewer.js";
 import { queueTurnAutoApprovalNotification } from "./turnApprovalNotifications.js";
-import { commandPolicyInputs, isNativeAcpOperation, requiresManualCliApproval } from "./approvalCommands.js";
+import { commandPolicyInputs, executesDeploymentScript, isNativeAcpOperation, requiresManualCliApproval } from "./approvalCommands.js";
 import { loadApprovalDirectQuote, loadApprovalTaskContext, type ApprovalTaskContext } from "./approvalTaskContext.js";
 import { approvalPlanSummary, clearApprovalPlan, currentApprovalPlan, currentApprovalPlanGrant, reviewLimit,
   operationIsDeclaredRemoteWrite, planCoversOperation, type ApprovalOperationKind, type ApprovalPlan } from "./approvalPlan.js";
@@ -178,7 +178,8 @@ export function deploymentOperationMatchesTask(task: ApprovalTask | null, operat
 }
 
 function deploymentWrite(operation: string): boolean {
-  return /forge\.deploy\.production:|deploy-app\.[cm]?js[^\n]*--execute|\bargocd(?:\s+--[a-z_-]+)*\s+app\s+sync\b|\bkubectl\s+(?:apply|patch)\b/i.test(operation);
+  return executesDeploymentScript(operation)
+    || /forge\.deploy\.production:|\bargocd(?:\s+--[a-z_-]+)*\s+app\s+sync\b|\bkubectl\s+(?:apply|patch)\b/i.test(operation);
 }
 
 function outsideAutomaticOperationScope(input: TurnApprovalInput, task: ApprovalTask | null): boolean {

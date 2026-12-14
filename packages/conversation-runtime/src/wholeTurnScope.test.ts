@@ -6,6 +6,21 @@ import test from "node:test";
 import { boundedReadNamespace, hasWholeTurnReadScope, supplementalReadScope, wholeTurnScope } from "./wholeTurnScope.js";
 import type { TurnApprovalInput } from "./turnAutoApproval.js";
 
+test("a whole-turn grant can run a script with --execute without authorizing production deployment or a read-only write", () => {
+  const base: TurnApprovalInput = { messageId: 1, turnId: "fixture-turn", senderId: "ou_sender",
+    originalMessage: "Run the planned batch", operationKind: "command", cwd: "/tmp", operation: "python3 batch.py --plan" };
+  const allows = wholeTurnScope(base);
+  const readOnly = wholeTurnScope(base, undefined, true);
+  const run = (command: string) => ({ ...base, nativeEngineId: "agy",
+    operation: "acp.agy.run_command: " + JSON.stringify({ CommandLine: command }) });
+  const batch = run("python3 batch.py --execute");
+  assert.equal(allows(batch, true), true);
+  assert.equal(allows(batch, false), false);
+  assert.equal(readOnly(batch, true), false);
+  assert.equal(allows(run("node scripts/deploy-app.mjs --repo demo-api --execute"), true), false);
+  assert.equal(allows({ ...batch, turnId: "other-turn" }, true), false);
+});
+
 test("managed observability reuse keeps exact source, service, namespace and safe query controls", () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "lark-observe-scope-"));
   const relative = ".agents/skills/grafana-observability/scripts/grafana_observe.py";

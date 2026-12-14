@@ -530,9 +530,15 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     } catch { settleApproval(approvalId, "failed", "once", "审批卡发送失败，操作未执行。"); }
     return result;
   };
+  const isReadOnlyTask = (input: TurnApprovalInput) => {
+    if (input.readOnlyWholeTask) return true;
+    const task = approvalTask(input.originalMessage, configuredTurnAutoApprovalDataSources(store.db));
+    return task?.type === "deployment_query" || task?.type === "data_query";
+  };
   const checkWorkerReuse = (input: TurnApprovalInput, source: "automatic" | "manual") => {
     if ((source === "automatic" && input.operation.startsWith("Modify workspace files")) ||
-      requiresManualTurnApproval(input) || isProtectedTurnWrite(input.operation, input.nativeEngineId)) throw new LarkApprovalError("blocked");
+      requiresManualTurnApproval(input) || isProtectedTurnWrite(input.operation, input.nativeEngineId, isReadOnlyTask(input)))
+      throw new LarkApprovalError("blocked");
   };
   // Recover only an actual whole-turn decision for this exact Worker input.
   // Once-only cards from older versions and approvals for other jobs cannot qualify.
@@ -625,9 +631,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     }
     const createGrant = (supplement?: string): ScopeGrant => {
       const plan = currentApprovalPlan(store.db, input);
-      const task = approvalTask(input.originalMessage, configuredTurnAutoApprovalDataSources(store.db));
-      const readOnlyTask = input.readOnlyWholeTask === true || task?.type === "deployment_query" || task?.type === "data_query";
-      const allows = wholeTurnScope(input, supplement ? undefined : plan, readOnlyTask);
+      const allows = wholeTurnScope(input, supplement ? undefined : plan, isReadOnlyTask(input));
       if (!allows(input)) throw new LarkApprovalError("blocked");
       const reviewed: TurnApprovalInput = { ...input, wholeTask: true, ...(supplement && { supplementalRead: true, operationIntent: supplement }) };
       const stillCurrent = () => store.db.open && approverId === approver && wholeTasks.get(input.turnId) === state

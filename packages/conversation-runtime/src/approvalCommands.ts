@@ -33,6 +33,10 @@ export function commandPolicyInputs(operation: string, nativeEngineId?: string):
   return [operation, ...commands];
 }
 
+export function executesDeploymentScript(command: string): boolean {
+  return /deploy-app\.[cm]?js[^\n]*--execute/i.test(command);
+}
+
 type Tool = "git" | "kubectl" | "argocd";
 
 const valueOptions: Record<Tool, ReadonlySet<string>> = {

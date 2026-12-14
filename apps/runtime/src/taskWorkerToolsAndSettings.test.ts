@@ -221,8 +221,9 @@ test("background worker lark_tools scope and task orchestration concurrency sett
   assert.equal(staleCall.statusCode, 409);
 });
 
-for (const decision of ["approve-turn", "reject", "expire", "automatic"] as const)
-test("delegated Worker shares one turn decision after the foreground ends: " + decision, { timeout: 15_000 }, async t => {
+for (const scenario of ["approve-turn", "reject", "expire", "automatic", "read-only"] as const)
+test("delegated Worker shares one turn decision after the foreground ends: " + scenario, { timeout: 15_000 }, async t => {
+  const decision = scenario === "read-only" ? "approve-turn" : scenario;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lark-worker-approval-"));
   const socketDir = fs.mkdtempSync("/tmp/lark-worker-approval-");
   const socketPath = path.join(socketDir, "engine.sock");
@@ -250,7 +251,8 @@ test("delegated Worker shares one turn decision after the foreground ends: " + d
               await pause;
             }
             const requestSignal = operation === "withdraw" ? AbortSignal.any([signal, withdrawn.signal]) : signal;
-            decisions.push(await authorizeNative!({ engineId: "codex", text: "fixture " + operation, cwd: dir },
+            const text = operation === "two" ? "Run command: python3 batch.py --execute" : "fixture " + operation;
+            decisions.push(await authorizeNative!({ engineId: "codex", text, cwd: dir },
               requestSignal, () => !requestSignal.aborted));
           }
           return { status: "completed", text: "Result: done\nFixture complete" };
@@ -291,8 +293,9 @@ test("delegated Worker shares one turn decision after the foreground ends: " + d
   db.prepare(`INSERT INTO lark_messages
     (id, message_id, chat_id, chat_type, sender_id, sender_type, direction, message_type, content, reply_trigger,
       codex_status, codex_turn_id, codex_session_id, raw_json, received_at, created_at)
-    VALUES (1,'om_origin','oc_fixture','p2p','ou_requester','user','inbound','text','Run a delegated fixture','p2p',
-      'no_reply','foreground-turn','foreground-session','{}',?,?)`).run(now, now);
+    VALUES (1,'om_origin','oc_fixture','p2p','ou_requester','user','inbound','text',?,'p2p',
+      'no_reply','foreground-turn','foreground-session','{}',?,?)`).run(
+        scenario === "read-only" ? "检查 demo-api 服务状态" : "Run a delegated fixture", now, now);
   const taskId = randomUUID(), jobId = randomUUID();
   const policy = createHash("sha256").update(JSON.stringify([dir, "ou_owner", false, configuredTrustedExecutionEnabled()])).digest("hex");
   db.prepare(`INSERT INTO lark_orchestration_tasks (id,message_id,chat_id,sender_id,trusted,policy,spec,status)
@@ -352,7 +355,7 @@ test("delegated Worker shares one turn decision after the foreground ends: " + d
   runtime = startRuntime();
   resume();
   await waitFor(() => decisions.length === firstCount + 2, "Worker did not receive all native decisions");
-  assert.deepEqual(decisions, decision === "approve-turn" ? [false, true, true, true]
+  assert.deepEqual(decisions, decision === "approve-turn" ? [false, true, scenario !== "read-only", true]
     : decision === "automatic" ? [true, false, false, false, true, true] : [false, false, false]);
   assert.equal(reviews, decision === "automatic" ? 1 : 0);
   assert.equal(cards.length, decision === "approve-turn" ? 2 : decision === "automatic" ? 0 : 1);
