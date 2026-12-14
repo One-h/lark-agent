@@ -36,6 +36,7 @@ export function formatCapabilityApprovalOperation(operation: string): string {
     return "额外本机权限";
   }
   if (operation.startsWith("Modify workspace files")) return "工作区文件修改";
+  if (operation.startsWith("acp.agy.run_command: ")) return "AGY 本机命令";
   if (operation.startsWith("Run command: ") || operation.startsWith("Run command (Codex): ")) return "本机命令";
   if (/^acp\.[a-z0-9-]+\.read_file: /.test(operation)) {
     try {

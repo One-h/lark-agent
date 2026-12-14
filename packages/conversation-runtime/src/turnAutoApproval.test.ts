@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
 import { configureConversationRuntime, setAppSettingValue } from "./context.js";
 import { approvalTask, configuredTurnAutoApprovalDataSources, deploymentOperationMatchesTask, configureTurnApprovalReviewer, decideTurnAutoApproval, finishLarkTurnAutoApproval, humanApprovalHistory, requiresManualTurnApproval, reviewLarkTurnAutoApproval, type TurnApprovalInput, type TurnApprovalReviewer } from "./turnAutoApproval.js";
-import { defaultTurnApprovalPrompt, parseTurnApprovalDecision, turnApprovalModelPrompt, turnApprovalThreadInstructions } from "./turnApprovalReviewer.js";
+import { approvalToolSummary, defaultTurnApprovalPrompt, parseTurnApprovalDecision, turnApprovalModelPrompt, turnApprovalThreadInstructions } from "./turnApprovalReviewer.js";
 import { applyPlanAuthorization, currentApprovalPlanGrant, declareApprovalPlan, parseApprovalPlan } from "./approvalPlan.js";
 import { isProtectedTurnWrite } from "./wholeTurnScope.js";
 import { matchesLarkExecutionApprovalTurn, shouldReuseLarkTurnApproval } from "./responder.js";
@@ -78,6 +78,31 @@ test("command guards distinguish literal examples, summaries and continuations f
   assert.equal(check(agy("ls")), true);
   assert.equal(check('acp.agy.unknown: {"CommandLine":"pwd","toolSummary":"DROP TABLE records"}', "agy"), true);
   assert.equal(check('acp.agy.run_command: {"CommandLine":"pwd","command":"git push"}', "agy"), true);
+});
+
+test("comment lines do not consume shell nesting depth or hide later scope changes", () => {
+  const comments = Array.from({length:80}, (_,i) => "value = " + i + " # explanation " + i).join("\r\n");
+  const code = "python3 - <<'EOF'\n" + comments + "\nprint(value)\nEOF";
+  for (const [engine, tool] of [["agy","run_command"],["claude","Bash"],["opencode","bash"],["dsh","bash"],["codex","command"]]) {
+    const check = (command: string) => requiresManualTurnApproval({...input,nativeEngineId:engine,
+      operation:(engine==="codex" ? "Run command (Codex): " : "acp."+engine+"."+tool+": ") +
+        JSON.stringify(engine==="agy" ? {CommandLine:command, toolSummary:"Example of git push"} : {command})});
+    assert.equal(check(code),false,engine);
+    assert.equal(check(code + "\n# ordinary comment\n# second comment\n/bin/bash -lc 'git push origin main'"),true,engine);
+    assert.equal(check(code + "\nkubectl -n fixture delete pod demo"),true,engine);
+    assert.equal(check(code + "\nmysql -e 'DELETE FROM demo'"),true,engine);
+  }
+});
+
+test("AGY approval summaries are display-only and never fall back to executable arguments", () => {
+  const op = (toolSummary: unknown) => "acp.agy.run_command: " + JSON.stringify({CommandLine:"git push origin fixture",toolSummary});
+  assert.equal(approvalToolSummary(op("Trace prior history\nfor today")), "Trace prior history for today");
+  assert.equal(approvalToolSummary(op("git push origin fixture")),undefined);
+  assert.equal(approvalToolSummary(op({command:"sensitive"})),undefined);
+  assert.equal(approvalToolSummary("acp.agy.run_command: {"),undefined);
+  assert.doesNotMatch(approvalToolSummary(op("Check /tmp/private with password=sensitive"))!,/private|sensitive/);
+  assert.ok(approvalToolSummary(op("a".repeat(300)))!.length<=180);
+  assert.equal(requiresManualTurnApproval({...input,nativeEngineId:"agy",operation:op("Only reading data")}),true);
 });
 
 test("long native ACP reviews include the full operation while ordinary command limits remain unchanged", async () => {

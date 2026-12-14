@@ -50,7 +50,7 @@ import { configuredLarkStickerUsageMode, groupMessageReactionChatIds, groupSpont
 import { type LarkProgressSender, type LarkProgressUpdater } from "@lark-agent/conversation-runtime";
 import { runLarkAttachmentMcpTool, runRetainedLarkMediaTool } from "@lark-agent/conversation-runtime";
 import {
-approvalPlanToolName,confirmExternalLarkMcpTurn,confirmExternalLarkNativeTurn,getLocalLarkMcpToolContext,larkMcpHostCapabilityId,
+approvalPlanToolName,approvalToolSummary,confirmExternalLarkMcpTurn,confirmExternalLarkNativeTurn,getLocalLarkMcpToolContext,larkMcpHostCapabilityId,
 boundedReadApprovalPlan,listLarkMcpTools,setExternalNativeApprovalHandler,submitLarkMcpApprovalPlan,
 approvalStatusToolName,requiresSeparateWriteApproval,hasWholeTurnReadScope,readLarkMcpApprovalStatus,supplementalReadScope,isProtectedTurnWrite,wholeTurnScope
 } from "@lark-agent/conversation-runtime";
@@ -79,7 +79,7 @@ applyPlanAuthorization,approvalPlanSummary,currentApprovalPlan,currentApprovalPl
 planCoversOperation,type ApprovalPlan,type TurnApprovalInput
 } from "@lark-agent/conversation-runtime";
 import {
-onLarkTurnEnded,hasLarkManualTurnApproval,loadApprovalTaskContext,formatApprovalTaskContext,postHostJson,requiresManualTurnApproval,waitForTurnAuthorization,wholeTaskApprovalCapabilityId,
+onLarkTurnEnded,hasLarkManualTurnApproval,loadApprovalTaskContext,formatApprovalTaskContext,postHostJson,requiresManualTurnApproval,turnOperationBoundary,waitForTurnAuthorization,wholeTaskApprovalCapabilityId,
 LarkApprovalError,loadApprovalDirectQuote,type LarkApprovalStatus
 } from "@lark-agent/conversation-runtime";
 
@@ -429,9 +429,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (confirmExternalLarkMcpTurn(messageId, turnId) || confirmExternalLarkNativeTurn(messageId, turnId)) return true;
     return Boolean(config.turnActivityProbe && await config.turnActivityProbe(messageId,turnId) && liveTurn(messageId,turnId));
   };
-  const approvalDetails = (messageId: number, operation: string, capabilityId?: string | null) => {
+  const approvalDetails = (approvalId: number, messageId: number, operation: string, capabilityId?: string | null) => {
     const prefix = "向指定飞书群提问: ";
     let operationPreview: string | undefined;
+    if (operation.startsWith("acp.agy.run_command: ")) {
+      const summary = approvalToolSummary(operation);
+      operationPreview = (summary ? "AGY 操作摘要：" + summary + "\n" : "") + "审批编号：#" + approvalId;
+    }
     if (capabilityId === groupAskCapability && operation.startsWith(prefix)) {
       // Only the scoped tool's validated destination and text are included in this private approval preview.
       try {
@@ -489,7 +493,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     }
     if (row.card_message_id) {
       const shownPlan = pending?.planInput.readOnlyWholeTask ? boundedReadApprovalPlan(pending.plan) : pending?.plan;
-      try { const update = (config.approvalCardUpdater ?? updateApprovalCard)(row.card_message_id, { ...approvalDetails(row.lark_message_id, row.operation, row.capability_id),
+      try { const update = (config.approvalCardUpdater ?? updateApprovalCard)(row.card_message_id, { ...approvalDetails(id, row.lark_message_id, row.operation, row.capability_id),
         ...(pending?.confirmWorkerRequest && { cwd: pending.planInput.cwd }),
         taskPlan: shownPlan ? approvalPlanSummary(shownPlan) : undefined, wholeTask: pending?.wholeTask, supplementalRead: pending?.planInput.supplementalRead,
         taskIntent: pending?.planInput.taskIntent,
@@ -553,7 +557,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (previous) return result;
     try {
       const shownPlan = planInput.readOnlyWholeTask ? boundedReadApprovalPlan(plan) : plan;
-      const sending = (config.approvalCardSender ?? sendApprovalCard)(approverId, { approvalId, ...approvalDetails(input.messageId, input.operation, input.capabilityId),
+      const sending = (config.approvalCardSender ?? sendApprovalCard)(approverId, { approvalId, ...approvalDetails(approvalId, input.messageId, input.operation, input.capabilityId),
         ...(confirmWorkerRequest && { cwd: planInput.cwd }),
         taskIntent: planInput.taskIntent,
         operationIntents: planInput.operationIntent ? [planInput.operationIntent] : undefined,
@@ -581,7 +585,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const workerApprovalReason = (input: TurnApprovalInput, source?: "automatic" | "manual") => {
     if (input.operation.startsWith("Request additional permissions")) return "申请额外本机权限";
     if (source === "automatic" && input.operation.startsWith("Modify workspace files")) return "修改工作区文件";
-    if (requiresManualTurnApproval(input)) return "执行需要人工确认的操作";
+    const boundary = turnOperationBoundary(input, source ? "continuation" : "initial");
+    if (boundary) return boundary;
     if (isProtectedTurnWrite(input.operation, input.nativeEngineId, isReadOnlyTask(input))) return "执行整轮授权未覆盖的写操作";
   };
   // Recover only an actual whole-turn decision for this exact Worker input.
@@ -615,7 +620,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       validate();
       const status = await awaitApproval({ messageId: input.messageId, turnId: input.turnId, operation: options.display,
         capabilityId: options.capabilityId }, options.signal,
-        { ...input, wholeTask: false, taskIntent: wholeTaskIntent(input), operationIntent: "委托任务追加审批，仅限本次" + reason },
+        { ...input, wholeTask: false, taskIntent: wholeTaskIntent(input), operationIntent: "委托任务追加审批（仅本次）：" + reason },
         () => {}, options.stillCurrent, true, options.confirmWorkerRequest);
       if (status !== "approved") throw new LarkApprovalError(status);
       validate();
@@ -788,7 +793,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         // Ordinary reviews grant the active turn, not a list of operations.
         if (!state.limitedReadOnly && !input.readOnlyWholeTask) return;
       }
-      const manual = result.source === "manual" && !requiresManualTurnApproval(input);
+      const manual = result.source === "manual" && !turnOperationBoundary(input, "continuation");
       if (!grant.allows(input, manual))
         throw new LarkApprovalError("blocked");
     };
@@ -884,9 +889,15 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       input.assistSource = source.sender_type === "bot" ? "allowlisted-bot" : "member";
       input.operationIntent = supplementalReadScope(input)?.replace(/^补充只读范围：/, "");
     }
+    // An in-flight decision also owns matching callbacks. They wait for the
+    // same approval or rejection in authorizeWholeTask below.
+    const activeTask = wholeTasks.get(turnId);
+    const sameIntent = activeTask && !activeTask.limitedReadOnly && !assist
+      && activeTask.identity === wholeTaskIdentity(input, initialApprover);
     const approval = await authorizeTurnOperation(input, { required: true, allowModelReview: true,
       display: operation.text, sessionId: source.codex_session_id, signal, assertActive, stillCurrent,
-      exactManualOnly: permission || separateWrite || (assist && config.wholeTaskAutoApproval === false) || requiresManualTurnApproval(input)
+      exactManualOnly: permission || separateWrite || (assist && config.wholeTaskAutoApproval === false)
+        || !!turnOperationBoundary(input, sameIntent ? "continuation" : "initial")
         || isProtectedTurnWrite(operation.text, operation.engineId, isReadOnlyTask(input)) });
     assertActive();
     if (approval.legacyRevoked()) return false;

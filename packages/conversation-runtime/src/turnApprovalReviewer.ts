@@ -40,6 +40,21 @@ function reviewContextText(text: string | null | undefined, maxLength: number): 
   return unicodeSafePrefix(redacted.trim(), maxLength);
 }
 
+// Presentation only. Keep the engine's description out of authorization,
+// and never substitute the executable text when a summary is unavailable.
+export function approvalToolSummary(operation: string): string | undefined {
+  const prefix = "acp.agy.run_command: ";
+  if (!operation.startsWith(prefix)) return;
+  try {
+    const { CommandLine, toolSummary } = JSON.parse(operation.slice(prefix.length));
+    if (typeof CommandLine !== "string" || !CommandLine.trim() || typeof toolSummary !== "string") return;
+    const summary = toolSummary.trim().replace(/\s+/g, " ");
+    if (!summary || summary.includes(CommandLine.trim().replace(/\s+/g, " "))
+      || /[\u0000-\u001f\u202a-\u202e\u2066-\u2069]|(?:^|\s)--\w|[;&|<>]|\$\(|\b(?:token|secret|cookie|authorization)\s*[:=]/i.test(summary)) return;
+    return reviewContextText(summary.replace(/https?:\/\/\S+|(?:^|\s)(?:~?\/|\.{1,2}\/)\S+/gi, " [链接或路径已隐藏]"), 180);
+  } catch { return; }
+}
+
 export function turnApprovalModelPrompt(input: TurnApprovalInput, history: ApprovalPrecedent[]): string {
   return JSON.stringify({
     request: unicodeSafePrefix(input.originalMessage, 2400),

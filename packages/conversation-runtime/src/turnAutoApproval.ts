@@ -133,9 +133,19 @@ export function approvalTask(message: string, dataSources: readonly string[] = [
 }
 
 export function requiresManualTurnApproval(input: TurnApprovalInput): boolean {
-  if (input.operation.length > 32_768 && !isNativeAcpOperation(input.operation, input.nativeEngineId)) return true;
-  return commandPolicyInputs(input.operation, input.nativeEngineId).some(text => requiresManualCliApproval(text)
-    || /\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+table|truncate\s+table)\b/i.test(text));
+  return !!turnOperationBoundary(input, "initial");
+}
+
+// A live whole-turn grant has already passed admission. Recheck effects,
+// not the submission size or the particular script used to achieve the goal.
+export function turnOperationBoundary(input: TurnApprovalInput, phase: "initial" | "continuation"): string | undefined {
+  if (phase === "initial" && input.operation.length > 32_768 && !isNativeAcpOperation(input.operation, input.nativeEngineId))
+    return "首次操作超出完整审核长度";
+  for (const text of commandPolicyInputs(input.operation, input.nativeEngineId)) {
+    if (/\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+table|truncate\s+table)\b/i.test(text))
+      return "数据库写入或结构变更";
+    if (requiresManualCliApproval(text)) return "受保护的命令或无法核实的执行范围";
+  }
 }
 
 function requiresModelScopeReview(message: string): boolean {

@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { configuredTrustedExecutionEnabled, ingestLarkEvent, listenRetainedExecutionHost, RetainedExecutionClient,
   type ExecutionEngine } from "@lark-agent/conversation-runtime";
 import { createRuntime } from "./index.js";
+import { buildCapabilityApprovalCard, buildCapabilityApprovalResultCard } from "@lark-agent/adapter-lark-cli";
 
 async function until(ready: () => boolean) {
   const deadline = Date.now() + 5_000;
@@ -48,6 +49,7 @@ if (process.argv.includes("+messages-mget")) {
   const calls: string[] = [];
   let reviews = 0;
   const cards: number[] = [];
+  const rendered: string[] = [];
   let releaseCard!: () => void;
   const receipt = new Promise<void>(resolve => { releaseCard = resolve; });
   const runtime = createRuntime({ databasePath:path.join(root,"test.sqlite"), workspaceRoot:root, mode:"active",
@@ -61,8 +63,14 @@ if (process.argv.includes("+messages-mget")) {
       call: (req,signal) => { calls.push(String(req.method)); return client.call(req,signal); }
     },
     turnApprovalReviewer: async () => { reviews++; return {decision:"manual",reason:"unexpected re-review"}; },
-    approvalCardSender: async (_,card) => { cards.push(card.approvalId); await receipt; return {ok:true,messageId:"om_fixture"}; },
-    approvalCardUpdater: () => {}, reactionSender: () => ({ok:true}), textReplySender: () => ({ok:false,error:"unused"})
+    approvalCardSender: async (_,card) => {
+      cards.push(card.approvalId);
+      rendered.push(JSON.stringify(buildCapabilityApprovalCard(card)));
+      await receipt;
+      return {ok:true,messageId:"om_fixture"};
+    },
+    approvalCardUpdater: (_,card) => { rendered.push(JSON.stringify(buildCapabilityApprovalResultCard(card))); },
+    reactionSender: () => ({ok:true}), textReplySender: () => ({ok:false,error:"unused"})
   });
   t.after(async () => {
     releaseCard(); writeFileSync(release,"ok"); finish();
@@ -102,7 +110,20 @@ if (process.argv.includes("+messages-mget")) {
   const doc = 'acp.agy.write_file: ' + JSON.stringify({Path:"fixture.md",Content:"a".repeat(32_000),Overwrite:false});
   assert.equal(await ask(doc),true);
   assert.ok(calls.includes("attach"));
-  const protectedRequest = ask('acp.agy.run_command: {"CommandLine":"git push"}');
+  const script = (count: number) => ["python3 - << 'EOF'", "values = []",
+    ...Array.from({length:count}, (_,i) => "# Check sample " + i + "\nvalues.append(" + i + ")"),
+    "print(len(values))", "EOF"].join("\n");
+  const agy = (CommandLine: string, toolSummary: string) =>
+    "acp.agy.run_command: " + JSON.stringify({CommandLine,toolSummary,WaitMsBeforeAsync:100});
+  for (const n of [5,8,12]) {
+    calls.length = 0;
+    const decision = ask(agy(script(n),"Check sample history " + n));
+    await until(() => cards.length > 0 || calls.at(-1)==="answerApproval");
+    assert.equal(cards.length,0);
+    assert.equal(await decision,true);
+  }
+  assert.equal(reviews,0);
+  const protectedRequest = ask(agy(script(8)+"\ngit push origin private-branch","Publish the confirmed changes"));
   await until(() => cards.length === 1);
   const id = cards[0];
   const click = (message_id: string) => runtime.decideApprovalFromCard({ action_value:{approval_id:id,action:"reject"},operator_id:"ou_owner",message_id });
@@ -113,6 +134,15 @@ if (process.argv.includes("+messages-mget")) {
   assert.equal((await early).ok,true);
   assert.equal((await click("om_fixture")).ok,false);
   assert.equal(await protectedRequest,false);
+  assert.equal(cards.length,1);
+  assert.equal(rendered.length,2);
+  for (const card of rendered) {
+    assert.match(card,/AGY 操作摘要：Publish the confirmed changes/);
+    assert.ok(card.includes("审批编号：#"+id));
+    assert.doesNotMatch(card,/private-branch|CommandLine|WaitMsBeforeAsync|values\.append/);
+  }
+  // Refusing an expansion does not revoke the original approved intent.
+  assert.equal(await ask(agy(script(9),"Check another sample")),true);
   assert.equal(cards.length,1);
   const child = randomUUID();
   db.prepare(`INSERT INTO lark_orchestration_jobs(id,task_id,source_id,kind,route,prompt,state,parent_id)

@@ -20,6 +20,7 @@ for (const manual of [false, true]) test(`whole task approval reviews a bounded 
   const cmds = [
     '/bin/zsh -lc "kubectl logs deploy/demo-api --namespace=production --tail=20"',
     "kubectl logs deploy/demo-api --namespace=production --tail=100 --since=20m",
+    "python3 - <<'PY'\n" + "# Read the next batch\n".repeat(1600) + "print(1)\nPY",
     "kubectl logs deploy/demo-worker --namespace=production --tail=20",
     "kubectl logs deploy/demo-api --namespace=staging --tail=20",
 
@@ -73,7 +74,7 @@ for (const manual of [false, true]) test(`whole task approval reviews a bounded 
     await until(() => row() === "answered");
     assert.deepEqual(JSON.parse(fs.readFileSync(outcomes, "utf8")), {
       "approval-0": "accept", "approval-1": "accept", "approval-2": "accept",
-      "approval-3": "accept"
+      "approval-3": "accept", "approval-4": "accept"
     });
     assert.equal(reviews, 1);
     assert.equal(cards.length, manual ? 1 : 0);

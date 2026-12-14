@@ -121,21 +121,30 @@ function commandIndex(tokens: ParseEntry[], start: number, tool: Tool): number |
   return null;
 }
 
+// shell-quote returns everything after an unquoted '#' as one comment,
+// including later commands. Resume at the next line in the same shell.
+// Only entering an actual nested interpreter consumes a depth level.
 export function requiresManualCliApproval(operation: string, depth = 0, readOnly = false): boolean {
-  // Ambiguous continuations (comments or escaped backslashes) remain manual.
   if (depth > 4 || /\\\r?\n/.test(operation)) return true;
-  let tokens: ParseEntry[];
-  try {
-    tokens = parse(operation, (name) => `$${name}`);
-  } catch { return true; }
+  let rest = operation;
+  while (rest) {
+    let tokens: ParseEntry[];
+    try { tokens = parse(rest, name => "$" + name); }
+    catch { return true; }
+    if (requiresManualTokens(tokens, depth, readOnly)) return true;
+    const last = tokens.at(-1);
+    if (!last || typeof last === "string" || !("comment" in last)) break;
+    const newline = last.comment.indexOf("\n");
+    if (newline < 0) break;
+    rest = last.comment.slice(newline + 1).replace(/^(?:[ \t]*#[^\n]*\n)+/, "");
+  }
+  return false;
+}
+
+function requiresManualTokens(tokens: ParseEntry[], depth: number, readOnly: boolean): boolean {
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (typeof token !== "string") {
-      // shell-quote treats the remainder after # as a comment, including later lines.
-      if ("comment" in token) {
-        const newline = /\r?\n/.exec(token.comment);
-        if (newline && requiresManualCliApproval(token.comment.slice(newline.index + newline[0].length), depth + 1, readOnly)) return true;
-      }
       if (readOnly && "op" in token && typeof token.op === "string" && token.op.includes(">")) return true;
       continue;
     }
