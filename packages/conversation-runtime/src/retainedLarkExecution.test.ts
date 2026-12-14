@@ -4,6 +4,11 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
+import os from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+import { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
+import { reconcileLarkCrash } from "./crashRecovery.js";
+import type { ExecutionEngine, ExecutionNativeApproval, ExecutionTurnResult } from "./executionEngines.js";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { AcpDispatchDiagnostic } from "./acpDispatchDiagnostic.js";
@@ -65,7 +70,7 @@ test("retained foreground MCP requires the original live host and native session
   }
 });
 
-test("retained external turns allow a 30-minute deadline and reject longer deadlines", async () => {
+test("retained foreground turns have no implicit deadline and expired requests are rejected", async () => {
   const root = mkdtempSync("/tmp/lark-deadline-");
   const socketPath = path.join(root, "e.sock");
   const token = randomBytes(32).toString("base64url");
@@ -86,18 +91,16 @@ test("retained external turns allow a 30-minute deadline and reject longer deadl
     acceptInput: () => {}, authorize: async () => false, observe: () => false, finish: () => undefined, ended: () => {}
   });
   try {
-    const before = Date.now();
     await retained.start({ messageId: 1, sessionKey: "scope", engineId: "agy", trusted: true,
       prompt: "hello", model: null, sessionId: null }, new AcpDispatchDiagnostic(1, "agy"));
     const row = db.prepare("SELECT deadline FROM lark_retained_turns WHERE message_id=1").get() as { deadline: string };
-    const remainingMs = Date.parse(row.deadline) - before;
-    assert(remainingMs >= 1_790_000 && remainingMs <= 1_810_000, `unexpected deadline: ${remainingMs}`);
+    assert.equal(row.deadline, "");
     const client = new RetainedExecutionClient({ socketPath, token, engineIds: ["agy"] });
     const status = await client.call<{ generation: string }>({ method: "status" });
     await assert.rejects(
       client.call({ method: "start", generation: status.generation, id: randomUUID(), engineId: "agy",
-        text: "too long", sessionId: null, model: null, trusted: true,
-        deadline: new Date(Date.now() + 1_860_000).toISOString() }),
+        text: "expired", sessionId: null, model: null, trusted: true,
+        deadline: new Date(0).toISOString() }),
       (error: unknown) => error instanceof RetainedHostError && error.status === 422
     );
   } finally {
@@ -106,4 +109,133 @@ test("retained external turns allow a 30-minute deadline and reject longer deadl
     db.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+for (const outcome of ["injected", "idle", "lost"] as const)
+test("retained foreground reconciles a live correction across runtime restart: " + outcome, { timeout: 10_000 }, async t => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "lark-correction-"));
+  const socketDir = mkdtempSync("/tmp/lark-correction-");
+  const settings = { socketPath: path.join(socketDir, "h.sock"), token: randomBytes(32).toString("hex"), engineIds: ["fixture"] };
+  const store = new SqliteAgentStore(path.join(root, "test.sqlite"));
+  const db = store.db;
+  const observed = new Set<number>(), permissions: number[] = [], delivered: number[] = [];
+  const prompts: string[] = [];
+  const tokens: string[] = [];
+  let settle!: (state: "injected" | "idle") => void;
+  const correction = new Promise<"injected" | "idle">(resolve => { settle = resolve; });
+  let finish!: (result: ExecutionTurnResult) => void;
+  const result = new Promise<ExecutionTurnResult>(resolve => { finish = resolve; });
+  let authorize!: ExecutionNativeApproval;
+  const image = { mimeType: "image/png", data: "iVBORw0KGgo=" };
+  const engine: ExecutionEngine = {
+    descriptor: { id: "fixture", label: "Fixture", models: [] },
+    supportsLarkMcp: true, supportsImageInput: true, supportsPolicy: () => true,
+    async open(options) {
+      assert.equal(options.reasoningEffort, "high");
+      authorize = options.authorizeNative!;
+      return { id: "original",
+        async run(prompt, signal, emit) {
+          prompts.push(prompt);
+          emit?.({ type: "text-delta", text: "progress" });
+          signal.addEventListener("abort", () => finish({ status: "cancelled" }), { once: true });
+          return result;
+        },
+        async steer(prompt, _, images) {
+          prompts.push(prompt);
+          assert.deepEqual(images, [image]);
+          const response = await correction;
+          if (outcome === "lost") throw new Error("no confirmation");
+          return response;
+        },
+        close() {}
+      };
+    }
+  };
+  const host = await listenRetainedExecutionHost({ ...settings, workspace: root, engines: [engine],
+    foregroundMcpServer: { name: "lark_tools", command: "fixture", args: [], env: [] } });
+  const open = () => new RetainedLarkExecution(db, settings, {
+    workspace: () => root, admit: () => true,
+    current: ({ message_id, turn_id }, session) => Boolean(db.prepare(
+      "SELECT 1 FROM lark_messages WHERE id=? AND codex_turn_id=? AND codex_status='running' AND (? IS NULL OR codex_session_id=?)")
+      .get(message_id, turn_id, session ?? null, session ?? null)),
+    acceptSession: ({ message_id }, id) => { db.prepare("UPDATE lark_messages SET codex_session_id=? WHERE id=?").run(id, message_id); },
+    acceptInput: ({ message_id }) => { observed.add(message_id); },
+    authorize: async binding => { permissions.push(binding.message_id); return true; },
+    observe: () => true,
+    finish: ({ message_id }, output) => {
+      db.prepare("UPDATE lark_messages SET codex_status=? WHERE id=?").run(output ? "answered" : "failed", message_id);
+      return output ? () => { delivered.push(message_id); } : undefined;
+    },
+    ended() {}
+  });
+  let runtime = open();
+  t.after(async () => {
+    settle("idle");
+    finish({ status: "cancelled" });
+    runtime.stop();
+    await host.close();
+    store.close();
+    rmSync(socketDir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+  const until = async (ready: () => boolean) => {
+    const deadline = Date.now() + 4_000;
+    while (!ready()) { assert(Date.now() < deadline, "no expected state"); await delay(20); }
+  };
+  const add = async (id: number, sender: string) => {
+    db.prepare(`INSERT INTO lark_messages(id,message_id,sender_id,sender_type,chat_id,chat_type,reply_trigger,
+      codex_status,codex_dispatch_phase,raw_json,created_at,received_at) VALUES(?,?,?,'user','chat','p2p','p2p',
+      'queued','preparing','{}','now','now')`).run(id, "message-" + id, sender);
+    db.prepare("INSERT INTO lark_topic_engine_runs(lark_message_id,engine_id) VALUES(?,'fixture')").run(id);
+    await runtime.start({ messageId: id, sessionKey: "shared", engineId: "fixture", trusted: false, model: null,
+      sessionId: id === 1 ? null : "original", larkTools: true, reasoningEffort: "high", images: [image],
+      prompt: (token, steered) => {
+        tokens.push(token!);
+        return steered ? "new input" : "x".repeat(24_100) + "last";
+      }
+    }, new AcpDispatchDiagnostic(id, "fixture"));
+  };
+  const phase = (id: number) => db.prepare("SELECT codex_dispatch_phase FROM lark_messages WHERE id=?").pluck().get(id);
+  runtime.resume();
+  await add(1, "owner");
+  await until(() => observed.has(1));
+  assert.equal(prompts[0], "x".repeat(24_100) + "last");
+  assert.equal((await runtime.resolveForegroundMcpBinding(tokens[0]))?.message_id, 1);
+  await add(2, "different-sender");
+  assert.equal(phase(2), "queued");
+  await add(3, "owner");
+  assert.equal(runtime.tracks(3), true);
+  assert.equal(runtime.getForegroundMcpBinding(tokens[0]), undefined);
+  assert.equal(await runtime.resolveForegroundMcpBinding(tokens[0]), undefined);
+  runtime.stop();
+  reconcileLarkCrash(db, new Date().toISOString(), true);
+  assert.equal(phase(3), "submitted");
+  runtime = open();
+  settle(outcome === "idle" ? "idle" : "injected");
+  runtime.resume();
+  if (outcome === "injected") {
+    await until(() => observed.has(3));
+    assert.notEqual(tokens[0], tokens[1]);
+    assert.equal(await runtime.resolveForegroundMcpBinding(tokens[0]), undefined);
+    assert.equal((await runtime.resolveForegroundMcpBinding(tokens[1]))?.message_id, 3);
+    assert.equal(phase(1), "finalized");
+    const allowed = await authorize({ engineId: "fixture", text: "fixture", cwd: root }, new AbortController().signal, () => true);
+    assert.equal(allowed, true);
+    assert.deepEqual(permissions, [3]);
+    // Staged files still belong to message 3. A correction cannot discard
+    // or claim them under a different output directory.
+    const staged = JSON.stringify({ attachments: { files: [{ id: "fixture-attachment" }] } });
+    db.prepare("UPDATE lark_retained_turns SET media_state=? WHERE message_id=3").run(staged);
+    await add(4, "owner");
+    assert.equal(phase(4), "queued");
+    assert.equal(db.prepare("SELECT media_state FROM lark_retained_turns WHERE message_id=3").pluck().get(), staged);
+  } else {
+    await until(() => phase(3) !== "submitted");
+    assert.equal(phase(3), outcome === "idle" ? "queued" : "needs_review");
+    assert.equal(observed.has(3), false);
+  }
+  finish({ status: "completed", text: "answer" });
+  await until(() => !runtime.busySession("shared"));
+  assert.deepEqual(delivered, outcome === "lost" ? [] : outcome === "idle" ? [1] : [3]);
+  assert.deepEqual(prompts.slice(1), ["new input"]);
 });

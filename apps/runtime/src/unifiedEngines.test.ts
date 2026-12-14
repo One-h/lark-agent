@@ -69,6 +69,7 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     runtimeToken: "test-token",
     personEntityEnabled: true,
     executionEngines: [
+      mockEngine("codex"),
       mockEngine("agy", { structuredOutput: false, probeOk: true }),
       mockEngine("claude", { structuredOutput: true, probeOk: false }), dsh
     ]
@@ -92,7 +93,7 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     assert.equal(body.defaults.conversation.engineId, "codex");
     assert.deepEqual(body.defaults.taskWorker, { engineId: "codex", model: null });
     assert.deepEqual(body.engines.map(e => e.id), ["codex", "agy", "claude", "dsh"]);
-    assert.equal(body.engines[0].driverKind, "codex-app-server");
+    assert.equal(body.engines[0].driverKind, "acp");
     assert.equal(body.engines[1].driverKind, "acp");
     assert.equal(body.engines[2].driverKind, "claude-native");
     assert.equal(body.engines[2].capabilities.structuredOutput, true);
@@ -296,7 +297,7 @@ test("GET /v1/engines and PUT /v1/engines/defaults manage unified catalog, probe
     assert.equal(pinned.statusCode, 200);
     assert.equal(pinned.json().effective.engineId, "codex");
     assert.equal(hasExternalExecutionRoute("oc_global_test", null), false);
-    assert.equal(externalExecutionForMessage({ ...row2, reply_trigger: "mention" }), null);
+    assert.equal(externalExecutionForMessage({ ...row2, reply_trigger: "mention" }).engineId, "codex");
   } finally {
     runtime.stop();
     await runtime.app.close();

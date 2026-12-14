@@ -4,7 +4,7 @@ export type ExecutionTrustMode = "full-access" | "restricted-approval" | "read-o
 
 export type ExecutionReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 
-export type EngineDriverKind = "codex-app-server" | "acp" | "claude-native" | "cli-stream";
+export type EngineDriverKind = "acp" | "claude-native" | "cli-stream";
 
 export type CapabilityMode = "native" | "l2-universal";
 
@@ -150,7 +150,7 @@ export class ExecutionEngineRegistry {
 
   register(engine: ExecutionEngine): void {
     const id = engine.descriptor.id;
-    if (!/^[a-z][a-z0-9-]{0,39}$/.test(id) || id === "codex" || this.engines.has(id)) {
+    if (!/^[a-z][a-z0-9-]{0,39}$/.test(id) || (id === "codex" && engine.driverKind !== "acp") || this.engines.has(id)) {
       throw new Error("Invalid or duplicate external execution engine ID");
     }
     this.engines.set(id, engine);

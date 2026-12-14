@@ -4,12 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
-import { codexAppServerArgs } from "@lark-agent/adapter-codex-app-server";
 import { configureConversationRuntime } from "./context.js";
 import { uploadLarkStickers } from "./stickers.js";
 import { applySelectedSticker, runStickerTool } from "./stickerTools.js";
-import { buildLarkCodexThreadParams, deliverLarkOutboxRow, extractLarkReplyMedia } from "./responder.js";
-import { larkStickerMcpCodexConfig } from "./codexRuntime.js";
+import { deliverLarkOutboxRow, extractLarkReplyMedia } from "./responder.js";
 
 test("sticker tools bind selection to message and turn and never send during selection", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sticker-tools-"));
@@ -19,14 +17,6 @@ test("sticker tools bind selection to message and turn and never send during sel
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL4WQAAAABJRU5ErkJggg==";
     const [sticker] = uploadLarkStickers([{ name: "得意", tags: ["得意", "自夸"], fileName: "image.png", mimeType: "image/png", dataBase64: png }]);
     const context = { threadId: "thread-1", turnId: "turn-1", messageId: 1, taskDir: root };
-    assert.equal(buildLarkCodexThreadParams(false).dynamicTools, undefined);
-    const mcpConfig = larkStickerMcpCodexConfig().join("\n");
-    assert.match(mcpConfig, /mcp_servers\.lark_stickers/);
-    assert.match(mcpConfig, /mcp-stickers/);
-    assert.doesNotMatch(mcpConfig, /LARK_AGENT_RUNTIME_TOKEN=/);
-    const launchArgs = codexAppServerArgs(larkStickerMcpCodexConfig());
-    assert.deepEqual(launchArgs.slice(0, 5), ["app-server", "--disable", "hooks", "--listen", "stdio://"]);
-    assert.equal(launchArgs.filter((arg) => arg === "-c").length, larkStickerMcpCodexConfig().length);
     assert.equal(runStickerTool("lark_stickers_select", { sticker_id: sticker.id }, context).result.success, false);
     const search = runStickerTool("lark_stickers_search", { query: "得意" }, context);
     assert.equal(search.result.success, true);

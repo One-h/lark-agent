@@ -4,21 +4,25 @@ import { GroupPrivacy, registerGroupPrivacyRoutes } from "./groupPrivacy.js";
 import { groupQuestionTarget, type AgentMessaging } from "./agentMessaging.js";
 import { setExternalMessageHandler } from "@lark-agent/conversation-runtime";
 import { queueLarkWorkerHandoffProgress } from "@lark-agent/conversation-runtime";
-import Fastify, { type FastifyRequest, type FastifyReply } from "fastify";
+import Fastify,{ type FastifyRequest, type FastifyReply } from "fastify";
 import { createHash } from "node:crypto";
 import { randomBytes } from "node:crypto";
-import { configureNativeLarkRecovery, configureRetainedLarkExecution, confirmRetainedLarkRequest, hasRetainedLarkBinding, startRetainedLarkRecovery, stopRetainedLarkRecovery,
-  type RetainedHostConfig } from "@lark-agent/conversation-runtime";
+import {
+configureRetainedLarkExecution,confirmRetainedLarkRequest,hasRetainedLarkBinding,startRetainedLarkRecovery,stopRetainedLarkRecovery,
+type RetainedHostConfig
+} from "@lark-agent/conversation-runtime";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
 import { sendApprovalCard, sendLarkTextMessage, sendLarkTextReply, updateApprovalCard, type LarkSentMessage } from "@lark-agent/adapter-lark-cli";
-import { config as conversationConfig, configuredLarkCodexModel, configuredLarkCodexReasoningEffort, configureConversationRuntime, defaultConfigurablePrompt, enqueueLarkCodexReply, ingestLarkEvent, larkCodexAppServerStatus, larkMessageWorkerStatus, listLarkCodexModels, reconcileLarkCodexResponder, reconcileOrphanedLarkCodexRuns, reconcilePendingLarkThreadArchives, recordOutboundLarkMessage, retryPendingLarkExecutionReceipts, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, runLarkHistoryImageMcpTool, runLarkStickerMcpTool, setAdditionalLarkApprovalHandler, startLarkMessageWorker, stopLarkCodexResponder, stopLarkMessageWorker, suppressPendingLarkExecutionReceipts, syncLarkContactsFromCli, type LarkReactionSender, type LarkTextReplySender } from "@lark-agent/conversation-runtime";
+import { config as conversationConfig, configuredLarkCodexModel, configuredLarkCodexReasoningEffort, configureConversationRuntime, defaultConfigurablePrompt, enqueueLarkCodexReply, ingestLarkEvent, larkExecutionStatus, larkMessageWorkerStatus, listLarkCodexModels, reconcileLarkCodexResponder, reconcileOrphanedLarkCodexRuns, recordOutboundLarkMessage, retryPendingLarkExecutionReceipts, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, runLarkHistoryImageMcpTool, runLarkStickerMcpTool, setAdditionalLarkApprovalHandler, startLarkMessageWorker, stopLarkCodexResponder, stopLarkMessageWorker, suppressPendingLarkExecutionReceipts, syncLarkContactsFromCli, type LarkReactionSender, type LarkTextReplySender } from "@lark-agent/conversation-runtime";
 import { registerHostOutboundRoutes } from "./outbound.js";
 import { createLarkPluginHost } from "./plugins/host.js";
 import { mountManagedChatsPlugin, disableManagedChatsPlugin } from "./plugins/managedChatsPlugin.js";
-import { mountOutreachPlugin, mountPersonalInboxPlugin, mountGroupQuestionPlugin, disableGroupQuestionPlugin,
-  groupAskCapability, groupReplyCapability } from "./plugins/messagingPlugins.js";
+import {
+mountOutreachPlugin,mountPersonalInboxPlugin,mountGroupQuestionPlugin,disableGroupQuestionPlugin,
+groupAskCapability,groupReplyCapability
+} from "./plugins/messagingPlugins.js";
 import { mountProgressCardsPlugin, mountCompletionReactionsPlugin } from "./plugins/presentationPlugins.js";
 import { createGroupNameCache } from "./groupNames.js";
 import { registerLarkSignalShutdown } from "./shutdown.js";
@@ -29,11 +33,11 @@ import { createManagedLarkChat, type ManagedChatCreator } from "@lark-agent/adap
 import { registerPersonaRoutes } from "./personaRoutes.js";
 import { registerPersonRoutes } from "./personRoutes.js";
 import { anchorGroupDigestWatermark, applyExplicitPersonPreference, personPreferenceToolName, tickPersonEvolution, tickPersonGroupDigest } from "@lark-agent/conversation-runtime";
-import { inspectInterruptedLarkReplies, inspectInterruptedLarkTurns, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
+import { inspectInterruptedLarkReplies, resumeQueuedLarkCodexReplies } from "@lark-agent/conversation-runtime";
 import { cachedDiscovery, registerTopicExecutionRoutes } from "./topicExecutionRoutes.js";
 import { conversationExecutionCommand, conversationExecutionToolName, runConversationExecutionCommand } from "@lark-agent/conversation-runtime";
 import { topicEnrollmentCommand, topicEnrollmentToolName, runTopicEnrollmentCommand, type TopicEnrollmentSource } from "@lark-agent/conversation-runtime";
-import { anchorDefaultExecutionRoute, configuredClaudeNativeEngines, configuredNativeAcpEngines, configureTopicExecutionEngines, getTaskWorkerExecutionRoute, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
+import { anchorDefaultExecutionRoute, configuredNativeAcpEngines, configureTopicExecutionEngines, getTaskWorkerExecutionRoute, hasExternalExecutionRoute, topicExecutionPreviouslyDispatched, type ExecutionEngine, type ExecutionEngineRoute } from "@lark-agent/conversation-runtime";
 import { registerApprovalHistoryRoutes } from "./approvalHistory.js";
 import { mountStickerLibraryPlugin } from "./plugins/stickerLibraryPlugin.js";
 import { createLarkAuthProbe, createLarkCliProbe } from "./health.js";
@@ -44,37 +48,47 @@ import { configuredTrustedExecutionEnabled, isTrustedLarkSender } from "@lark-ag
 import { configuredLarkStickerUsageMode, groupMessageReactionChatIds, groupSpontaneousChatIds, groupSpontaneousReplyCooldownMs, groupSpontaneousReplyRate } from "@lark-agent/conversation-runtime";
 import { type LarkProgressSender, type LarkProgressUpdater } from "@lark-agent/conversation-runtime";
 import { runLarkAttachmentMcpTool, runRetainedLarkMediaTool } from "@lark-agent/conversation-runtime";
-import { approvalPlanToolName, confirmExternalLarkMcpTurn, confirmExternalLarkNativeTurn, getLocalLarkMcpToolContext, larkMcpHostCapabilityId,
-  boundedReadApprovalPlan, listLarkMcpTools, setExternalNativeApprovalHandler, setWholeTurnNativeApprovalHandler, submitLarkMcpApprovalPlan,
-  approvalStatusToolName, boundedReadNamespace, hasWholeTurnReadScope, readLarkMcpApprovalStatus, supplementalReadScope, isProtectedTurnWrite, wholeTurnScope } from "@lark-agent/conversation-runtime";
-import { McpApprovalBridge, mcpApprovalKey } from "./mcpApprovalBridge.js";
+import {
+approvalPlanToolName,confirmExternalLarkMcpTurn,confirmExternalLarkNativeTurn,getLocalLarkMcpToolContext,larkMcpHostCapabilityId,
+boundedReadApprovalPlan,listLarkMcpTools,setExternalNativeApprovalHandler,submitLarkMcpApprovalPlan,
+approvalStatusToolName,boundedReadNamespace,hasWholeTurnReadScope,readLarkMcpApprovalStatus,supplementalReadScope,isProtectedTurnWrite,wholeTurnScope
+} from "@lark-agent/conversation-runtime";
+import { mcpApprovalKey } from "./mcpApprovalBridge.js";
 import { ForgeHostReceipts } from "./forgeHostReceipts.js";
 import { TaskCommandError, TaskOrchestration, taskCommand, taskInputSchema, type TaskEngineHost, type TaskOrigin } from "./plugins/taskOrchestration.js";
 import { registerTaskOrchestrationReadRoutes } from "./plugins/taskOrchestrationReadRoutes.js";
 import { TaskArtifacts } from "./plugins/taskArtifacts.js";
 import { RetainedExecutionClient } from "@lark-agent/conversation-runtime";
-import { codexForegroundMcpBearer, confirmRetainedLarkMcpTurn, getCodexSocketMcpToolContext, getRetainedLarkMcpToolContext, larkTaskDispatchGuidance,
-  resolveRetainedLarkMcpToolContext, retainedForegroundMcpBearer, retainedTaskMcpBearer, retainedTaskMcpContextToken } from "@lark-agent/conversation-runtime";
+import {
+confirmRetainedLarkMcpTurn,getRetainedLarkMcpToolContext,larkTaskDispatchGuidance,
+resolveRetainedLarkMcpToolContext,retainedForegroundMcpBearer,retainedTaskMcpBearer,retainedTaskMcpContextToken
+} from "@lark-agent/conversation-runtime";
 import { readLarkReplyReceipt, renderLarkReply, sendLarkFileReply, uploadLarkReplyFile } from "@lark-agent/adapter-lark-cli";
-import { configureOwnerMentionAssist, reconcileOwnerMentionAssists, retryOwnerAssistNotifications, runLarkOwnerAssistMcpTool, ownerAssistMayExecute,
-  onOwnerAssistContextChanged, refreshOwnerAssistPolicies, cancelOwnerAssistPendingApprovals, drainOwnerAssistNotifications, activeOwnerAssistRequests, ownerMentionAssistSettings } from "@lark-agent/conversation-runtime";
+import {
+configureOwnerMentionAssist,reconcileOwnerMentionAssists,retryOwnerAssistNotifications,runLarkOwnerAssistMcpTool,ownerAssistMayExecute,
+onOwnerAssistContextChanged,refreshOwnerAssistPolicies,drainOwnerAssistNotifications,activeOwnerAssistRequests,ownerMentionAssistSettings
+} from "@lark-agent/conversation-runtime";
 import { registerOwnerMentionAssistRoutes } from "./ownerMentionAssistRoutes.js";
 import { configuredOwnerMentionAssistBotIds } from "@lark-agent/conversation-runtime";
 import { configuredTurnAutoApprovalDataSources, configuredTurnAutoApprovalNotificationsEnabled, configuredTurnAutoApprovalPrompt, maxTurnAutoApprovalPromptChars, turnAutoApprovalPromptSetting } from "@lark-agent/conversation-runtime";
 import { topicNativeModeEnabled, resetTopicNativeEnrollmentEpoch } from "@lark-agent/conversation-runtime";
 import { wholeTaskIntent, approvalTask, deploymentOperationMatchesTask, configureAutoApprovalNotificationSender, retryPendingAutoApprovalNotifications, configureTurnApprovalReviewer, configuredTurnAutoApprovalModel, markTurnAutoApprovalApplied, reviewLarkTurnAutoApproval, type TurnApprovalReviewer, type AutoApprovalNotificationSender } from "@lark-agent/conversation-runtime";
-import { applyPlanAuthorization, approvalPlanSummary, currentApprovalPlan, currentApprovalPlanGrant,
-  planCoversOperation, type ApprovalPlan, type TurnApprovalInput } from "@lark-agent/conversation-runtime";
-import { onLarkTurnEnded, hasLarkManualTurnApproval, loadApprovalTaskContext, formatApprovalTaskContext, postHostJson, reconcilePendingExecutionTurnApprovals, confirmLarkNativeTurnActive, requiresManualTurnApproval, waitForTurnAuthorization, wholeTaskApprovalCapabilityId,
-  LarkApprovalError, loadApprovalDirectQuote, type LarkApprovalStatus } from "@lark-agent/conversation-runtime";
+import {
+applyPlanAuthorization,approvalPlanSummary,currentApprovalPlan,currentApprovalPlanGrant,
+planCoversOperation,type ApprovalPlan,type TurnApprovalInput
+} from "@lark-agent/conversation-runtime";
+import {
+onLarkTurnEnded,hasLarkManualTurnApproval,loadApprovalTaskContext,formatApprovalTaskContext,postHostJson,requiresManualTurnApproval,waitForTurnAuthorization,wholeTaskApprovalCapabilityId,
+LarkApprovalError,loadApprovalDirectQuote,type LarkApprovalStatus
+} from "@lark-agent/conversation-runtime";
 
 type ProactiveMessageSender = (recipientId: string, text: string, idempotencyKey: string) => LarkSentMessage | { ok: false; error: string };
 type RuntimeAdapters = { managedChatCreator?: ManagedChatCreator; groupQuestionCli?: ConstructorParameters<typeof AgentMessaging>[1]["cli"];
-  retainedEngineHost?: RetainedHostConfig; codexSocket?: string; codexSocketMaxPayloadMiB?: number; plugins?: readonly LarkRuntimePlugin[];
+  retainedEngineHost?: RetainedHostConfig; plugins?: readonly LarkRuntimePlugin[];
   disabledBuiltinPlugins?: readonly string[]; personEntityEnabled?: boolean; taskOrchestrationEnabled?: boolean; taskEngineHost?: TaskEngineHost;
   taskOrchestrationChatIds?: readonly string[];
   taskOrchestrationConcurrency?: { global: number; perEngine: number } };
-export type RuntimeConfig = { wholeTaskAutoApproval?: boolean; executionEngines?: readonly ExecutionEngine[]; databasePath: string; mode: "shadow" | "active"; trustedSenderIds: string[]; approverId?: string; workspaceRoot?: string; hostBaseUrl?: string; hostToken?: string; runtimeToken?: string; host?: string; port?: number; turnActivityProbe?: (messageId: number, turnId: string) => Promise<boolean>; approvalCardSender?: typeof sendApprovalCard; approvalCardUpdater?: typeof updateApprovalCard; textReplySender?: LarkTextReplySender; reactionSender?: LarkReactionSender; proactiveMessageSender?: ProactiveMessageSender; turnApprovalReviewer?: TurnApprovalReviewer; autoApprovalNotificationSender?: AutoApprovalNotificationSender; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; ownerMentionAssistMembershipProbe?: (chatId: string, ownerId: string) => Promise<boolean | null>; ownerMentionAssistDelayMs?: number };
+export type RuntimeConfig = { model?:string; defaultExecution?: ExecutionEngineRoute; wholeTaskAutoApproval?: boolean; executionEngines?: readonly ExecutionEngine[]; databasePath: string; mode: "shadow" | "active"; trustedSenderIds: string[]; approverId?: string; workspaceRoot?: string; hostBaseUrl?: string; hostToken?: string; runtimeToken?: string; host?: string; port?: number; turnActivityProbe?: (messageId: number, turnId: string) => Promise<boolean>; approvalCardSender?: typeof sendApprovalCard; approvalCardUpdater?: typeof updateApprovalCard; textReplySender?: LarkTextReplySender; reactionSender?: LarkReactionSender; proactiveMessageSender?: ProactiveMessageSender; turnApprovalReviewer?: TurnApprovalReviewer; autoApprovalNotificationSender?: AutoApprovalNotificationSender; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; ownerMentionAssistMembershipProbe?: (chatId: string, ownerId: string) => Promise<boolean | null>; ownerMentionAssistDelayMs?: number };
 type StoredCapability = { id: string; title: string; description: string; input_schema: string; risk: "read" | "local-write" | "external-write" };
 type PendingApproval = { resolve: (status: LarkApprovalStatus) => void; timer: NodeJS.Timeout; cleanup: () => void; stillCurrent?: () => boolean; wholeTask?: boolean;
   confirmWorkerRequest?: () => Promise<boolean>;
@@ -188,7 +202,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     throw new Error("Invalid, duplicate or reserved Lark plugin ID");
   }
   const app = Fastify({ logger: true });
-  configureTopicExecutionEngines(config.executionEngines ?? []);
+  configureTopicExecutionEngines(config.executionEngines ?? [],config.defaultExecution);
   const probeLarkCli = createLarkCliProbe();
   const probeLarkAuth = createLarkAuthProbe();
   const store = new SqliteAgentStore(config.databasePath);
@@ -218,7 +232,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const configuredPersonEntityEnabled = () => Boolean(config.runtimeToken?.trim())
     && store.setting("personEntityEnabled", config.personEntityEnabled === true ? "true" : "false") === "true";
   const runPersonJobs = () => configuredPersonEntityEnabled() && config.mode === "active";
-  configureConversationRuntime({ database: store.db, groupPrivacyEnforced: store.setting("groupPrivacy.enabled", "false") === "true", mode: config.mode, larkStickerDirectory: path.join(dataDirectory, "stickers"), repoRoot: process.cwd(), workspaceRoot, taskOutputDir: path.join(dataDirectory, "tasks"), approverId, trustedSenderIds: [...trustedSenderIds], runtimeUrl, runtimeToken: attachmentRuntimeToken, mcpToken, textReplySender: config.textReplySender, reactionSender: config.reactionSender, progressSender: config.progressSender, progressUpdater: config.progressUpdater,
+  configureConversationRuntime({ database: store.db, model: config.defaultExecution?.engineId === "codex" ? config.defaultExecution.model ?? undefined : config.model, groupPrivacyEnforced: store.setting("groupPrivacy.enabled", "false") === "true", mode: config.mode, larkStickerDirectory: path.join(dataDirectory, "stickers"), repoRoot: process.cwd(), workspaceRoot, taskOutputDir: path.join(dataDirectory, "tasks"), approverId, trustedSenderIds: [...trustedSenderIds], runtimeUrl, runtimeToken: attachmentRuntimeToken, mcpToken, textReplySender: config.textReplySender, reactionSender: config.reactionSender, progressSender: config.progressSender, progressUpdater: config.progressUpdater,
     taskProgress: (message, phase) => {
       if (!taskOrchestration || !message.chat_id || !message.sender_id || message.sender_type !== "user"
         || !["p2p","mention","topic"].includes(message.reply_trigger)) return;
@@ -231,6 +245,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         : updatedProgress(store.db, origin);
     },
     personEntityEnabled: configuredPersonEntityEnabled(), workerOwnsReply: (messageId, turnId) => taskOrchestration?.ownsForegroundReply(messageId, turnId) ?? false });
+  anchorDefaultExecutionRoute();
   if (runPersonJobs()) anchorGroupDigestWatermark();
   const progress = pluginHost.mount("progress-cards", () => mountProgressCardsPlugin(store.db));
   const completion = pluginHost.mount("completion-reactions", mountCompletionReactionsPlugin);
@@ -266,7 +281,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     ? groupQuestionTarget(process.env.LARK_AGENT_GROUP_QUESTION_TARGET) : undefined;
   if (!questionTarget) disableGroupQuestionPlugin(store);
   configureRetainedLarkExecution(config.retainedEngineHost);
-  configureNativeLarkRecovery(config.codexSocket, config.codexSocketMaxPayloadMiB);
+
   reconcileLarkCodexResponder();
   if (pluginHost.enabled("owner-assist")) reconcileOwnerMentionAssists();
   const pendingApprovals = new Map<number, PendingApproval>();
@@ -275,7 +290,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     limitedReadOnly: boolean; cwd: string | null; readNamespace?: string; supplements: ScopeGrant[] }>();
   const authorizations = new Set<{ turnId: string; messageId: number; controller: AbortController; started: boolean }>();
   const removeOwnerContextListener = onOwnerAssistContextChanged(messageId => {
-    cancelOwnerAssistPendingApprovals(messageId);
+    if (!ownerAssistMayExecute(messageId)) for (const [id, pending] of pendingApprovals)
+      if (pending.planInput.messageId === messageId) settleApproval(id,"failed","once","本人协同上下文已变化。");
     for (const call of authorizations) if (call.messageId === messageId && !call.started) call.controller.abort();
   });
   app.addHook("onClose", async () => { removeOwnerContextListener(); });
@@ -405,11 +421,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const confirmTurn = async (messageId: number, turnId: string) => {
     if (!liveTurn(messageId, turnId)) return false;
     if (confirmExternalLarkMcpTurn(messageId, turnId) || confirmExternalLarkNativeTurn(messageId, turnId)) return true;
-    const row = store.db.prepare("SELECT codex_session_id FROM lark_messages WHERE id=?").get(messageId) as { codex_session_id: string | null };
-    // Native-backed calls must also survive an independent native status read.
-    const active = config.turnActivityProbe ? await config.turnActivityProbe(messageId, turnId)
-      : Boolean(row.codex_session_id && await confirmLarkNativeTurnActive(row.codex_session_id, turnId));
-    return active && liveTurn(messageId, turnId);
+    return Boolean(config.turnActivityProbe && await config.turnActivityProbe(messageId,turnId) && liveTurn(messageId,turnId));
   };
   const approvalDetails = (messageId: number, operation: string, capabilityId?: string | null) => {
     const prefix = "向指定飞书群提问: ";
@@ -749,12 +761,6 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (reviewId !== undefined) markTurnAutoApprovalApplied(reviewId, taskIntent);
     } };
   };
-  const removeWholeTurnHandler = config.wholeTaskAutoApproval === false ? () => {} : setWholeTurnNativeApprovalHandler(async (input, signal, stillCurrent) => {
-    const assertActive = () => {
-      if (signal.aborted || !stillCurrent() || !liveTurn(input.messageId, input.turnId)) throw new Error("本轮任务已失效。");
-    };
-    return authorizeWholeTask(input, { allowModelReview: true, display: input.operation, signal, assertActive, stillCurrent });
-  });
   const authorizeTurnOperation = async (input: TurnApprovalInput, options: {
     required: boolean; allowModelReview: boolean; explicitlyApproved?: boolean; capabilityId?: string; display: string;
     signal: AbortSignal; assertActive: () => void; stillCurrent?: () => boolean; sessionId?: string | null; legacyOnly?: boolean;
@@ -811,22 +817,29 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     };
   };
   const removeExternalNativeApprovalHandler = setExternalNativeApprovalHandler(async (messageId, turnId, operation, signal, stillCurrent, retainedRequestId) => {
-    const source = store.db.prepare("SELECT sender_id, content, codex_session_id FROM lark_messages WHERE id=?").get(messageId) as
-      { sender_id: string | null; content: string; codex_session_id: string | null } | undefined;
-    if (!source?.sender_id || !approverId || isTrustedLarkSender(source.sender_id)) return false;
+    const source = store.db.prepare("SELECT sender_id, content, codex_session_id,reply_trigger,sender_type FROM lark_messages WHERE id=?").get(messageId) as
+      { sender_id: string | null; content: string; codex_session_id: string | null; reply_trigger:string; sender_type:string } | undefined;
+    const assist = source?.reply_trigger === "owner_mention";
+    if (!source?.sender_id || !approverId || (!assist && isTrustedLarkSender(source.sender_id)) || !ownerAssistMayExecute(messageId)) return false;
+    const permission = operation.text.startsWith("Request additional permissions");
+    if (assist && permission) return false;
     const initialApprover = approverId;
     const assertActive = () => {
       if (!store.db.open || signal.aborted || !stillCurrent() || !confirmExternalLarkNativeTurn(messageId, turnId)
-        || !liveTurn(messageId, turnId) || approverId !== initialApprover || isTrustedLarkSender(source.sender_id))
+        || !liveTurn(messageId, turnId) || approverId !== initialApprover || (!assist && isTrustedLarkSender(source.sender_id)) || !ownerAssistMayExecute(messageId))
         throw new Error("ACP 审批上下文已失效。");
       const current = store.db.prepare("SELECT sender_id FROM lark_messages WHERE id=?").get(messageId) as { sender_id?: string } | undefined;
       if (current?.sender_id !== source.sender_id) throw new Error("ACP 审批发送人已变化。");
     };
     assertActive();
     const input: TurnApprovalInput = { messageId, turnId, senderId: source.sender_id, originalMessage: source.content ?? "",
-      operation: operation.text, operationKind: "capability", nativeEngineId: operation.engineId, cwd: operation.cwd, retainedRequestId };
+      operation: operation.text, operationKind: "command", nativeEngineId: operation.engineId, cwd: operation.cwd, retainedRequestId };
+    const botRead = assist && source.sender_type === "bot" && hasWholeTurnReadScope(input);
+    if (botRead) input.readOnlyWholeTask = true;
     const approval = await authorizeTurnOperation(input, { required: true, allowModelReview: true,
-      display: operation.text, sessionId: source.codex_session_id, signal, assertActive, stillCurrent });
+      display: operation.text, sessionId: source.codex_session_id, signal, assertActive, stillCurrent,
+      exactManualOnly:permission || (assist && !botRead) || requiresManualTurnApproval(input)
+        || isProtectedTurnWrite(operation.text, operation.engineId, isReadOnlyTask(input)) });
     assertActive();
     if (approval.legacyRevoked()) return false;
     approval.validate();
@@ -850,7 +863,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         if (!pending.exactManualOnly && !pending.wholeTask && !pending.plan && !pending.requiresPlan && hasLarkManualTurnApproval(store.db, { turnId: row.turn_id!, threadId: row.thread_id, senderId: source.sender_id, approverId })) settleApproval(row.id, "approved", "turn");
       }
     }
-    reconcilePendingExecutionTurnApprovals();
+
   };
   const decide = async (id: number, decision: "approve" | "approve-turn" | "reject", actorId?: string, messageId?: string) => {
     const row = store.approval(id);
@@ -894,7 +907,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     stopRetainedLarkRecovery();
     stopListener();
     removeExternalNativeApprovalHandler();
-    removeWholeTurnHandler();
+
     wholeTasks.clear();
     for (const call of authorizations) if (!call.started) call.controller.abort();
     for (const id of [...pendingApprovals.keys()]) settleApproval(id, "failed", "once", "服务已关闭，操作未执行。");
@@ -958,7 +971,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (!message || message.chat_id !== context.chatId) throw new Error("Invalid capability context");
     if (!ownerAssistMayExecute(larkMessageId)) throw new Error("Owner assistance has not accepted this request; publishing a draft does not authorize execution");
     if (message.chat_type === "group" && conversationConfig.groupPrivacyEnforced) throw new Error("群消息不能调用旧宿主能力；请使用群聊隐私单次审批。");
-    const expectedScope = isTrustedLarkSender(message.sender_id) ? "trusted" : "untrusted";
+    const expectedScope = message.reply_trigger !== "owner_mention" && isTrustedLarkSender(message.sender_id) ? "trusted" : "untrusted";
     if (context.trustScope !== expectedScope) throw new Error("Capability trust scope does not match the current sender");
     const managedChat = isManagedChatCapability(id);
     const ownerCanManage = () => Boolean(contextStillCurrent?.() && approverId && message.sender_id === approverId
@@ -1054,7 +1067,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (signal.aborted || !turnStillLive() || contextStillCurrent && !contextStillCurrent())
         throw new Error("会话已结束、turn 已变化或调用已断开，未开始新的操作。");
       const current = store.db.prepare("SELECT sender_id,chat_id,codex_session_id FROM lark_messages WHERE id=?").get(larkMessageId) as { sender_id: string; chat_id: string; codex_session_id: string | null };
-      if (current.sender_id !== message.sender_id || current.chat_id !== context.chatId || current.codex_session_id !== message.codex_session_id || (isTrustedLarkSender(current.sender_id) ? "trusted" : "untrusted") !== expectedScope)
+      if (current.sender_id !== message.sender_id || current.chat_id !== context.chatId || current.codex_session_id !== message.codex_session_id || (message.reply_trigger !== "owner_mention" && isTrustedLarkSender(current.sender_id) ? "trusted" : "untrusted") !== expectedScope)
         throw new Error("Capability identity changed while awaiting authorization");
     };
     const isOwnerMessageExempt = () => {
@@ -1149,7 +1162,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   };
   let agentMessaging: AgentMessaging | undefined;
   const groupPrivacy = new GroupPrivacy(store, { ownerId: () => approverId ?? "", model: configuredLarkCodexModel,
-    canChangeEnabled: () => activeCapabilityCalls === 0 && larkCodexAppServerStatus().activeTurns === 0
+    canChangeEnabled: () => activeCapabilityCalls === 0 && larkExecutionStatus().activeTurns === 0
       && !store.db.prepare("SELECT 1 FROM lark_messages WHERE codex_status IN ('queued','running') LIMIT 1").get(),
     enabledChanged: enabled => { conversationConfig.groupPrivacyEnforced = enabled; },
     canDispatchOutreach: id => pluginHost.enabled("agent-outreach") &&
@@ -1204,7 +1217,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const ok = larkCli.ok && (!listenersRequired || (listenerRunning && approvalListenerRunning));
     return { ok, mode: config.mode, pid: process.pid, node: process.execPath,
       listenerRunning, approvalListenerRunning, dependencies: { larkCli },
-      activeTurns: larkCodexAppServerStatus().activeTurns,
+      activeTurns: larkExecutionStatus().activeTurns,
       activeOwnerAssists: activeOwnerAssistRequests(),
       activeTaskJobs: taskOrchestration?.activeJobCount() ?? 0,
       delivery: {
@@ -1248,7 +1261,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (!chatId || typeof body?.sessionKey !== "string" || body.sessionKey.length > 300 || typeof body.expectedSessionId !== "string" || body.expectedSessionId.length > 100) {
       return reply.code(400).send({ code: "INVALID_SESSION_RESET", message: "Invalid session reset request", traceId: request.id });
     }
-    if (larkCodexAppServerStatus().activeTurns > 0) return reply.code(409).send({ code: "CODEX_TURN_ACTIVE", message: "Wait for the current Codex turn to finish", traceId: request.id });
+    if (larkExecutionStatus().activeTurns > 0) return reply.code(409).send({ code: "CODEX_TURN_ACTIVE", message: "Wait for the current Codex turn to finish", traceId: request.id });
     const result = store.db.transaction(() => {
       const session = store.db.prepare("SELECT session_key, chat_id, trust_scope, codex_session_id FROM lark_codex_sessions WHERE session_key=? AND chat_id=?")
         .get(body.sessionKey, chatId) as { session_key: string; chat_id: string; trust_scope: string; codex_session_id: string } | undefined;
@@ -1257,6 +1270,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       store.db.prepare("INSERT INTO lark_codex_session_resets (session_key, chat_id, trust_scope, codex_session_id, reset_at) VALUES (?,?,?,?,?)")
         .run(session.session_key, session.chat_id, session.trust_scope, session.codex_session_id, resetAt);
       store.db.prepare("DELETE FROM lark_codex_sessions WHERE session_key=?").run(session.session_key);
+      const binding = store.setting("acp.binding:" + session.session_key, "");
+      if (binding.startsWith("topicExecutionSession:")) {
+        store.db.prepare("DELETE FROM settings WHERE key=? AND value=?").run(binding,session.codex_session_id);
+        store.db.prepare("DELETE FROM settings WHERE key=?").run("acp.binding:"+session.session_key);
+        store.db.prepare("DELETE FROM lark_group_context_cursors WHERE chat_id=?").run(binding);
+      }
       const cursorKey = session.session_key.slice(0, -`::${session.trust_scope}`.length);
       store.db.prepare("DELETE FROM lark_group_context_cursors WHERE chat_id=? AND trust_scope=?").run(cursorKey, session.trust_scope);
       return { sessionKey: session.session_key, oldSessionId: session.codex_session_id, resetAt };
@@ -1452,13 +1471,14 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   app.post("/v1/messages", async (request, reply) => {
     if (!request.body || typeof request.body !== "object") return reply.code(400).send({ error: "invalid Lark event" });
     const event = request.body as Record<string, unknown>;
-    if ((!config.runtimeToken || !authenticated(request)) && typeof event.chat_id === "string"
-      && hasExternalExecutionRoute(event.chat_id, typeof event.thread_id === "string" ? event.thread_id : null)) {
-      return reply.code(401).send({ error: "Runtime authorization required for conversations with an external engine" });
+    if (!pluginApiAuthorized(request) && (config.mode === "active" || typeof event.chat_id === "string"
+      && hasExternalExecutionRoute(event.chat_id, typeof event.thread_id === "string" ? event.thread_id : null))) {
+      return reply.code(401).send({ error: "Runtime authorization required for ACP message injection" });
     }
     return ingestLarkEvent(event);
   });
   app.post("/v1/messages/:id/retry", async (request, reply) => {
+    if (config.mode === "active" && !pluginApiAuthorized(request)) return reply.code(401).send({ error: "Runtime token required" });
     const id = Number((request.params as { id: string }).id);
     const message = store.db.prepare("SELECT id, codex_status, codex_dispatch_phase, chat_id, thread_id FROM lark_messages WHERE id=?").get(id) as { id: number; codex_status: string; codex_dispatch_phase: string | null; chat_id: string | null; thread_id: string | null } | undefined;
     if (!message) return reply.code(404).send({ error: "message not found" });
@@ -1507,15 +1527,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const taskMcpBearer = config.retainedEngineHost ? retainedTaskMcpBearer(config.retainedEngineHost.token) : undefined;
   const taskMcp = (request: FastifyRequest) => Boolean(taskMcpBearer && request.headers.authorization === `Bearer ${taskMcpBearer}`)
     && ["127.0.0.1", "::1"].includes(request.ip);
-  const codexBearer = config.codexSocket ? codexForegroundMcpBearer(config.runtimeToken) : undefined;
-  const codexSocketMcp = (request: FastifyRequest) => Boolean(codexBearer && request.headers.authorization === `Bearer ${codexBearer}`)
-    && ["127.0.0.1", "::1"].includes(request.ip);
   const localRetainedMcp = (request: FastifyRequest) => retainedMcp(request) && ["127.0.0.1", "::1"].includes(request.ip);
   const authenticatedMcp = (request: FastifyRequest) => (request.headers.authorization === `Bearer ${mcpToken}` || retainedMcp(request))
     && ["127.0.0.1", "::1"].includes(request.ip);
   app.get("/v1/internal/mcp/tools", async (request, reply) => {
     const isTaskMcp = taskMcp(request);
-    if (!authenticatedMcp(request) && !codexSocketMcp(request) && !isTaskMcp) return reply.code(403).send({ error: "local MCP token required" });
+    if (!authenticatedMcp(request) && !isTaskMcp) return reply.code(403).send({ error: "local MCP token required" });
     if (isTaskMcp) {
       return { tools: listLarkMcpTools(Boolean(config.runtimeToken)).filter(tool => Boolean(larkMcpHostCapabilityId(tool.name))) };
     }
@@ -1532,15 +1549,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         properties: { context_token: { type: "string", pattern: "^[A-Za-z0-9_-]{32}$" }, input: taskInputSchema } }
     }] : [])] };
   });
-  const mcpApprovals = new McpApprovalBridge();
-  const mcpToolRoute = async (request: FastifyRequest, reply: FastifyReply, prepare: boolean) => {
-    const viaCodexSocket = codexSocketMcp(request);
+  const mcpToolRoute = async (request: FastifyRequest, reply: FastifyReply) => {
+
     const isTaskMcp = taskMcp(request);
-    // Native elicitation is sent by the current runtime, not by the MCP subprocess.
-    if (!authenticatedMcp(request) && !isTaskMcp && (!viaCodexSocket || prepare)) return reply.code(403).send({ error: "local MCP token required" });
+    if (!authenticatedMcp(request) && !isTaskMcp) return reply.code(403).send({ error: "local MCP token required" });
     const retained = retainedMcp(request);
     const payload = request.body as { tool?: unknown; contextToken?: unknown; input?: unknown; callId?: unknown; threadId?: unknown; turnId?: unknown } | null;
-    const keys = prepare ? ["tool", "contextToken", "input", "threadId", "turnId"] : ["tool", "contextToken", "input", "callId"];
+    const keys = ["tool", "contextToken", "input", "callId"];
     if (!payload || typeof payload.tool !== "string" || typeof payload.contextToken !== "string"
       || !/^[A-Za-z0-9_-]{32}$/.test(payload.contextToken) || !("input" in payload)
       || ("callId" in payload && (typeof payload.callId !== "string" || payload.callId.length > 200))
@@ -1551,7 +1566,6 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (!configuredPersonEntityEnabled() && payload.tool === personPreferenceToolName) {
       return reply.code(404).send({ error: "Person profiles are disabled" });
     }
-    if ((retained || isTaskMcp) && prepare) return reply.code(403).send({ error: "MCP preflight requires the runtime's native confirmation channel" });
     if (isTaskMcp && !larkMcpHostCapabilityId(payload.tool)) {
       return reply.code(403).send({ error: "后台 Worker 仅允许调用受控宿主能力工具。" });
     }
@@ -1561,7 +1575,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         ? taskOrchestration.activeWorkerToolContext(token, (gen, id) => retainedTaskMcpContextToken(taskControlKey, gen, id))
         : undefined)
       : retained ? getRetainedLarkMcpToolContext(token)
-      : viaCodexSocket ? getCodexSocketMcpToolContext(token) : getLocalLarkMcpToolContext(token);
+      : getLocalLarkMcpToolContext(token);
     const context = retained ? await resolveRetainedLarkMcpToolContext(token) : readCurrentContext();
     if (!context || (!isTaskMcp && !liveTurn(context.larkMessageId, context.turnId))) return reply.code(409).send({ error: "当前回合的工具令牌不可用。" });
     const confirmContext = () => isTaskMcp
@@ -1571,12 +1585,6 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         : Promise.resolve(false))
       : retained ? confirmRetainedLarkMcpTurn(context.larkMessageId, context.turnId, token)
       : confirmTurn(context.larkMessageId, context.turnId);
-    if (prepare) {
-      const row = store.db.prepare("SELECT codex_session_id FROM lark_messages WHERE id=?").get(context.larkMessageId) as { codex_session_id: string | null };
-      if (!context.native || typeof payload.threadId !== "string" || payload.threadId !== row.codex_session_id || payload.turnId !== context.turnId) {
-        return reply.code(409).send({ error: "MCP 确认与当前原生回合不匹配。" });
-      }
-    }
     if (payload.tool === conversationExecutionToolName) {
       const parsed = conversationExecutionCommand.safeParse(payload.input);
       if (!parsed.success) return reply.code(400).send({ error: "无效的会话配置参数。" });
@@ -1595,7 +1603,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       return withToolConnection(request, reply, async signal => {
         const confirmed = await confirmContext();
         if (signal.aborted || !confirmed || !allowed()) throw new Error("原请求已失效，未修改配置。");
-        return runConversationExecutionCommand(input, target, prepare);
+        return runConversationExecutionCommand(input, target, false);
       });
     }
     if (payload.tool === topicEnrollmentToolName) {
@@ -1621,21 +1629,18 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         const confirmed = await confirmContext();
         const liveSource = readSource();
         if (signal.aborted || !confirmed || !liveSource) throw new Error("原请求已失效，未修改话题续聊状态。");
-        return runTopicEnrollmentCommand(input, liveSource, prepare);
+        return runTopicEnrollmentCommand(input, liveSource, false);
       });
     }
     if (payload.tool === approvalPlanToolName) {
-      if (prepare) return reply.code(409).send({ error: "该工具不支持预审" });
       const result = submitLarkMcpApprovalPlan(context, payload.input);
       return result.success ? result : reply.code(409).send({ error: result.text });
     }
     if (payload.tool === approvalStatusToolName) {
-      if (prepare) return reply.code(409).send({ error: "该工具不支持预审" });
       const result = readLarkMcpApprovalStatus(context, payload.input);
       return result.success ? result : reply.code(400).send({ error: result.text });
     }
     if (payload.tool === personPreferenceToolName) {
-      if (prepare) return reply.code(409).send({ error: "该工具不支持预审" });
       const live = readCurrentContext();
       if (!live || live.larkMessageId !== context.larkMessageId || live.senderId !== context.senderId || live.chatId !== context.chatId) {
         return reply.code(409).send({ error: "当前回合上下文已变更，未更新个人偏好。" });
@@ -1667,8 +1672,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
           return taskAllowed(origin) && live?.larkMessageId === origin.messageId && live.turnId === context.turnId
             && liveTurn(origin.messageId, context.turnId);
         };
-        const key = mcpApprovalKey(token, payload.tool as string, payload.input);
-        const run = async (signal: AbortSignal, beforeCommit?: (signal: AbortSignal) => Promise<void>) => {
+        const run = async (signal: AbortSignal) => {
           const lifetime = AbortSignal.any([signal, runtimeClosing.signal]);
           const active = async () => !lifetime.aborted && current() && await confirmContext() && current();
           if (!taskAllowed(origin))
@@ -1724,39 +1728,19 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
             if (outcome === "approved" && bindWorker) return { turnGrant: "manual" as const };
             return outcome;
           }, async () => {
-            if (beforeCommit) await beforeCommit(lifetime);
             if (!await active()) return false;
             validateGrant?.();
             return true;
           });
-          if (beforeCommit && "status" in result && (result.status === "rejected" || result.status === "expired"))
-            throw new LarkApprovalError(result.status);
           return result;
         };
-        if (prepare) {
-          // Native Codex flattens even JSON-RPC errors during confirmation into a
-          // user rejection. For terminal tasks only, stage the fixed error as the
-          // entire result of the matching call. No command remains to execute.
-          let diagnostic: TaskCommandError["diagnostic"] | undefined;
-          const ready = await mcpApprovals.prepare(key, requestSignal, async (signal, release) => {
-            try { return await run(signal, release); }
-            catch (error) {
-              if (error instanceof TaskCommandError && error.diagnostic.canFollowUp === false) {
-                diagnostic = error.diagnostic;
-                await release(signal);
-              }
-              throw error;
-            }
-          });
-          return ready && diagnostic ? { approved: false, diagnosticOnly: true, diagnostic } : { approved: ready };
-        }
-        const result = await (mcpApprovals.take(key, requestSignal) ?? run(requestSignal));
+        const result = await run(requestSignal);
         return { success: true, text: JSON.stringify(result) };
       });
     }
     const capabilityId = config.runtimeToken ? larkMcpHostCapabilityId(payload.tool) : undefined;
     if (!capabilityId) return reply.code(404).send({ error: "MCP host capability unavailable" });
-    const { native: _native, ...bound } = context;
+    const bound = context;
     const stillCurrent = () => {
       const live = readCurrentContext();
       return live?.turnId === bound.turnId && live.larkMessageId === bound.larkMessageId && live.senderId === bound.senderId
@@ -1765,21 +1749,17 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const input = payload.input ?? {};
     const key = mcpApprovalKey(token, payload.tool, payload.input);
     const boundCall = { ...bound, callId: payload.callId ?? null, hostReceiptKey: key };
-    if (prepare) return withToolConnection(request, reply, async signal => ({
-      approved: await mcpApprovals.prepare(key, signal, (lifetime, beforeExecution) =>
-        executeCapability(capabilityId, input, boundCall, lifetime, stillCurrent, beforeExecution, confirmContext, isTaskMcp))
-    }));
     return withToolConnection(request, reply, async signal => {
-      const result = await (mcpApprovals.take(key, signal) ?? executeCapability(capabilityId, input, boundCall, signal, stillCurrent, undefined, confirmContext, isTaskMcp));
+      const result = await executeCapability(capabilityId, input, boundCall, signal, stillCurrent, undefined, confirmContext, isTaskMcp);
       const visible = result && typeof result === "object" && !Array.isArray(result)
         ? Object.fromEntries(Object.entries(result).filter(([key]) => key !== "_receipt")) : result;
       return { success: true, text: JSON.stringify(visible ?? null) };
     });
   };
-  app.post("/v1/internal/mcp/tools/call", (request, reply) => mcpToolRoute(request, reply, false));
-  app.post("/v1/internal/mcp/tools/approve", (request, reply) => mcpToolRoute(request, reply, true));
+  app.post("/v1/internal/mcp/tools/call", mcpToolRoute);
+  app.post("/v1/internal/mcp/tools/approve", (_, reply) => reply.code(403).send({ error: "ACP requests use live approval callbacks" }));
   app.post("/v1/internal/mcp/tools/receipt", async (request, reply) => {
-    if (!authenticatedMcp(request) && !codexSocketMcp(request) && !taskMcp(request)) return reply.code(403).send({ error: "local MCP token required" });
+    if (!authenticatedMcp(request) && !taskMcp(request)) return reply.code(403).send({ error: "local MCP token required" });
     const body = request.body as { tool?: unknown; contextToken?: unknown; input?: unknown } | null;
     if (!body || typeof body.tool !== "string" || typeof body.contextToken !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(body.contextToken)
       || !("input" in body) || Object.keys(body).some(k => !["tool", "contextToken", "input"].includes(k))) return reply.code(400).send({ error: "invalid receipt query" });
@@ -1795,7 +1775,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     return { status: "completed", text: JSON.stringify(visible ?? null) };
   });
   app.post("/v1/internal/owner-assist/decision", async (request, reply) => {
-    if (request.headers.authorization !== `Bearer ${attachmentRuntimeToken}` || !["127.0.0.1", "::1"].includes(request.ip)) return reply.code(403).send({ error: "local runtime token required" });
+    if (!authenticatedMcp(request) && (request.headers.authorization !== `Bearer ${attachmentRuntimeToken}` || !["127.0.0.1", "::1"].includes(request.ip))) return reply.code(403).send({ error: "local runtime token required" });
     const payload = request.body as { contextToken?: unknown; input?: unknown } | null;
     if (!payload || Object.keys(payload).some(key => !["contextToken", "input"].includes(key)) || typeof payload.contextToken !== "string"
       || !/^[A-Za-z0-9_-]{32}$/.test(payload.contextToken) || !payload.input || typeof payload.input !== "object" || Array.isArray(payload.input)) return reply.code(400).send({ error: "invalid owner assistance MCP request" });
@@ -1804,7 +1784,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   });
   app.post("/v1/internal/attachments/register", async (request, reply) => {
     const retained = localRetainedMcp(request);
-    if (!retained && (request.headers.authorization !== `Bearer ${attachmentRuntimeToken}` || !["127.0.0.1", "::1"].includes(request.ip))) return reply.code(403).send({ error: "local runtime token required" });
+    if (!authenticatedMcp(request) && (request.headers.authorization !== `Bearer ${attachmentRuntimeToken}` || !["127.0.0.1", "::1"].includes(request.ip))) return reply.code(403).send({ error: "local runtime token required" });
     const payload = request.body as { contextToken?: unknown; input?: unknown } | null;
     if (!payload || Object.keys(payload).some(key => !["contextToken", "input"].includes(key))
       || typeof payload.contextToken !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(payload.contextToken)
@@ -1828,7 +1808,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   });
   app.post("/v1/internal/history-images/:tool", async (request, reply) => {
     const retained = localRetainedMcp(request);
-    if (!retained && (!config.runtimeToken || !authenticated(request) || !["127.0.0.1", "::1"].includes(request.ip))) return reply.code(403).send({ error: "local runtime token required" });
+    if (!authenticatedMcp(request) && (!config.runtimeToken || !authenticated(request) || !["127.0.0.1", "::1"].includes(request.ip))) return reply.code(403).send({ error: "local runtime token required" });
     const tool = (request.params as { tool?: unknown }).tool;
     const payload = request.body as { contextToken?: unknown; input?: unknown } | null;
     if ((tool !== "search" && tool !== "open") || typeof payload?.contextToken !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(payload.contextToken)
@@ -1890,7 +1870,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       || (payload.trustedExecutionEnabled !== undefined && payload.trustedExecutionEnabled !== configuredTrustedExecutionEnabled())
       || nextApproverId !== (approverId ?? "")
       || JSON.stringify([...nextTrustedSenderIds].sort()) !== JSON.stringify([...trustedSenderIds].sort());
-    if (executionChanged && (activeCapabilityCalls > 0 || larkCodexAppServerStatus().activeTurns > 0
+    if (executionChanged && (activeCapabilityCalls > 0 || larkExecutionStatus().activeTurns > 0
       || store.db.prepare("SELECT 1 FROM lark_messages WHERE codex_status IN ('queued','running') LIMIT 1").get())) {
       return reply.code(409).send({ code: "CODEX_TURN_ACTIVE", error: "Wait for running and queued Codex tasks to finish before changing workspace or execution permissions" });
     }
@@ -1946,7 +1926,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     }
   };
   return { app, store, decideApprovalFromCard, expireApprovals: expirePendingApprovals, recoverOrphanedRuns: reconcileOrphanedLarkCodexRuns, startListener,
-    tickPlugins, stop: () => { runtimeClosing.abort(); pluginHost.close(); stopRetainedLarkRecovery(); stopListener(); setAdditionalLarkApprovalHandler(null); removeExternalNativeApprovalHandler(); removeWholeTurnHandler(); wholeTasks.clear(); stopLarkCodexResponder(); stopProgressObserver(); removeTurnListener(); removeDetachListener(); store.close(); } };
+    tickPlugins, stop: () => { runtimeClosing.abort(); pluginHost.close(); stopRetainedLarkRecovery(); stopListener(); setAdditionalLarkApprovalHandler(null); removeExternalNativeApprovalHandler(); wholeTasks.clear(); stopLarkCodexResponder(); stopProgressObserver(); removeTurnListener(); removeDetachListener(); store.close(); } };
 }
 
 if (process.argv[1]?.endsWith("index.ts")) {
@@ -1957,20 +1937,15 @@ if (process.argv[1]?.endsWith("index.ts")) {
     engineIds: (process.env.LARK_AGENT_ENGINE_HOST_ENGINES ?? "").split(",").map(id => id.trim()).filter(Boolean)
   } : undefined;
   delete process.env.LARK_AGENT_ENGINE_HOST_TOKEN;
-  // Native first-class CLI drivers take precedence over ACP bridges if sharing an ID.
-  const nativeClaudeEngines = configuredClaudeNativeEngines(process.env, id =>
-    console.warn(`Native Claude engine ${id} is unavailable: check the configured launcher`));
-  const nativeIds = new Set(nativeClaudeEngines.map(engine => engine.descriptor.id));
-  const acpEngines = configuredNativeAcpEngines(process.env, id =>
-    console.warn(`Native ACP engine ${id} is unavailable: check the configured launcher`)).filter(engine => !nativeIds.has(engine.descriptor.id));
-  const executionEngines = [...nativeClaudeEngines, ...acpEngines];
-  const configuredPayload = process.env.LARK_AGENT_CODEX_SOCKET_MAX_PAYLOAD_MIB;
-  const runtime = createRuntime({ executionEngines, retainedEngineHost, codexSocket: process.env.LARK_AGENT_CODEX_APP_SERVER_SOCKET,
+  const executionEngines = configuredNativeAcpEngines(process.env, id =>
+    console.warn("ACP engine is unavailable: check the configured launcher", id));
+  const defaultId = process.env.LARK_AGENT_DEFAULT_EXECUTION_ENGINE;
+  const runtime = createRuntime({ executionEngines, retainedEngineHost,
+    defaultExecution: defaultId ? {engineId:defaultId,model:process.env.LARK_AGENT_DEFAULT_EXECUTION_MODEL || null} : undefined,
     personEntityEnabled: process.env.LARK_AGENT_PERSON_ENTITY_ENABLED === "1",
     taskOrchestrationEnabled: process.env.LARK_AGENT_TASK_ORCHESTRATION === "1",
     taskOrchestrationChatIds: (process.env.LARK_AGENT_TASK_ORCHESTRATION_CHAT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean),
     disabledBuiltinPlugins: (process.env.LARK_AGENT_DISABLED_PLUGINS ?? "").split(",").map(id => id.trim()).filter(Boolean),
-    codexSocketMaxPayloadMiB: configuredPayload === undefined ? undefined : Number(configuredPayload),
     databasePath: process.env.LARK_AGENT_DATABASE ?? "./lark-agent.sqlite", mode: process.env.LARK_AGENT_MODE === "active" ? "active" : "shadow", trustedSenderIds: (process.env.LARK_AGENT_TRUSTED_SENDERS ?? "").split(",").filter(Boolean), approverId: process.env.LARK_AGENT_APPROVER_ID, workspaceRoot: process.env.LARK_AGENT_WORKSPACE_ROOT, hostBaseUrl: process.env.LARK_AGENT_HOST_URL, hostToken: process.env.LARK_AGENT_HOST_TOKEN, runtimeToken: process.env.LARK_AGENT_RUNTIME_TOKEN, host: "127.0.0.1", port });
   await runtime.app.listen({ host: "127.0.0.1", port });
   const recoveryLifetime = new AbortController();
@@ -1978,12 +1953,11 @@ if (process.argv[1]?.endsWith("index.ts")) {
   setInterval(() => { runtime.expireApprovals(); runtime.recoverOrphanedRuns(); retryPendingLarkTextReplies(); retryPendingLarkMediaReplies(); retryPendingLarkExecutionReceipts();
     if (!recoveryLifetime.signal.aborted) {
       resumeQueuedLarkCodexReplies();
-      void inspectInterruptedLarkTurns(recoveryLifetime.signal).catch(() => console.warn("lark_execution_recovery_readback_failed"));
       void inspectInterruptedLarkReplies(recoveryLifetime.signal).catch(() => console.warn("lark_reply_recovery_readback_failed"));
     }
     runtime.tickPlugins();
     void retryPendingAutoApprovalNotifications().catch((error) => console.warn(`Auto-approval notification retry failed: ${error instanceof Error ? error.message : String(error)}`));
-    void reconcilePendingLarkThreadArchives().catch((error) => console.warn(`Lark thread archive reconciliation failed: ${error instanceof Error ? error.message : String(error)}`)); }, 2_000).unref();
+}, 2_000).unref();
   if (process.env.LARK_AGENT_LISTEN !== "false") runtime.startListener();
   registerLarkSignalShutdown(runtime, () => recoveryLifetime.abort());
 }

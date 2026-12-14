@@ -5,10 +5,10 @@ import path from "node:path";
 import test from "node:test";
 import Fastify from "fastify";
 import {SqliteAgentStore} from "@lark-agent/adapter-sqlite";
-import {GroupPrivacy,registerGroupPrivacyRoutes} from "./groupPrivacy.js";
+import {GroupPrivacy, registerGroupPrivacyRoutes} from "./groupPrivacy.js";
 import {CompanyFiles} from "./companyFiles.js";
 import {executeCompanyOperation} from "./companyOperation.js";
-import {isolatedPrivacyPlan,privateProcessEnvironment} from "./privacyIsolation.js";
+import {isolatedPrivacyPlan, privateProcessEnvironment} from "./privacyIsolation.js";
 const message={messageId:"om_group",chatId:"oc_group",chatType:"group" as const,chatName:"工作群",senderId:"ou_peer",senderName:"同事",content:"请解释本群方案",sourceTime:new Date().toISOString(),messageType:"text"};
 async function fixture(run:(f:any)=>Promise<void>){
  const temporary=fs.mkdtempSync(path.join(os.tmpdir(),"lark-group-privacy-")),root=fs.realpathSync(temporary),work=path.join(root,"work");fs.mkdirSync(work);
@@ -82,17 +82,21 @@ test("isolated model uses a clean home and refuses built-in tool requests",async
 import fs from 'node:fs';import readline from 'node:readline';
 const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({argv:process.argv.slice(2),env:{runtime:process.env.LARK_AGENT_RUNTIME_TOKEN,api:process.env.OPENAI_API_KEY,home:process.env.CODEX_HOME}})+'\\n');
-readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);fs.appendFileSync(${JSON.stringify(log)},line+'\\n');if(m.method==='thread/start')send({id:m.id,result:{thread:{id:'isolated-fixture'}}});else if(m.method==='turn/start'){send({id:m.id,result:{turn:{id:'turn'}}});send({id:'tool-call',method:'item/tool/call',params:{threadId:'isolated-fixture',tool:'shell_exec',arguments:{command:'cat private'}}});}else if(m.id)send({id:m.id,result:{}});});`);fs.chmodSync(fake,0o755);
- const previous={executable:process.env.CODEX_EXECUTABLE,home:process.env.CODEX_HOME,token:process.env.LARK_AGENT_RUNTIME_TOKEN,key:process.env.OPENAI_API_KEY};
- process.env.CODEX_EXECUTABLE=fake;process.env.CODEX_HOME=root;process.env.LARK_AGENT_RUNTIME_TOKEN="FAKE_RUNTIME_CANARY";process.env.OPENAI_API_KEY="FAKE_API_CANARY";
+readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);fs.appendFileSync(${JSON.stringify(log)},line+'\\n');const configOptions=[{id:"model",name:"Model",type:"select",category:"model",currentValue:"fixture",options:[{name:"fixture",value:"fixture"}]}];
+const result=m.method==='session/set_config_option'?{configOptions}:m.method==='initialize'?{protocolVersion:1,agentCapabilities:{},authMethods:[]}:m.method==='session/new'?{sessionId:'test',configOptions,modes:{currentModeId:'read-only',availableModes:[]}}:{};
+if(m.method==='session/prompt')send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'test',update:{sessionUpdate:'tool_call',toolCallId:'test',title:'forbidden'}}});
+if(m.id!=null)send({jsonrpc:'2.0',id:m.id,result});});`);fs.chmodSync(fake,0o755);
+ const previous={executable:process.env.LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER,home:process.env.CODEX_HOME,token:process.env.LARK_AGENT_RUNTIME_TOKEN,key:process.env.OPENAI_API_KEY};
+ process.env.LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER=fake;process.env.CODEX_HOME=root;process.env.LARK_AGENT_RUNTIME_TOKEN="FAKE_RUNTIME_CANARY";process.env.OPENAI_API_KEY="FAKE_API_CANARY";
  try{
-  await assert.rejects(isolatedPrivacyPlan({model:"fixture",instructions:"test",input:{request:"public"},schema:{type:"object"},timeoutMs:10000}),/未授权工具|stopped/);
+  await assert.rejects(isolatedPrivacyPlan({model:"fixture",instructions:"test",input:{request:"public"},schema:{type:"object"},timeoutMs:10000}),/受限权限模式/);
   const calls=fs.readFileSync(log,"utf8").trim().split("\n").map(x=>JSON.parse(x));
   assert.equal(calls[0].env.runtime,undefined);assert.equal(calls[0].env.api,undefined);assert.notEqual(calls[0].env.home,root);
-  assert.ok(calls[0].argv.some((x:string)=>x.includes('":root"="deny"')));
-  const start=calls.find(x=>x.method==="thread/start");assert.equal(start.params.permissions,"lark-privacy");assert.equal(start.params.sandbox,undefined);assert.deepEqual(start.params.dynamicTools,[]);
+  assert.equal(calls[1].method,"initialize");
+  assert(calls.some(x=>x.method==="session/prompt"));
+  assert.deepEqual(calls.find(x=>x.method==="session/new").params.mcpServers,[]);
  }finally{
-  for(const [key,value] of Object.entries({CODEX_EXECUTABLE:previous.executable,CODEX_HOME:previous.home,LARK_AGENT_RUNTIME_TOKEN:previous.token,OPENAI_API_KEY:previous.key})){if(value===undefined)delete process.env[key];else process.env[key]=value;}
+  for(const [key,value] of Object.entries({LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER:previous.executable,CODEX_HOME:previous.home,LARK_AGENT_RUNTIME_TOKEN:previous.token,OPENAI_API_KEY:previous.key})){if(value===undefined)delete process.env[key];else process.env[key]=value;}
   fs.rmSync(root,{recursive:true,force:true});
  }
 });

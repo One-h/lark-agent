@@ -1,7 +1,6 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { CodexAppServerClient, unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { getApprovalReviewerExecutionRoute, resolveRegisteredExecutionEngine } from "./topicExecution.js";
+import { isolatedAcpJson } from "./isolatedAcp.js";
+import { unicodeSafePrefix } from "./unicode.js";
 import type { ApprovalPrecedent, ModelApprovalDecision, TurnApprovalInput } from "./turnAutoApproval.js";
 import { adapterCapabilities, type ExecutionEngine } from "./executionEngines.js";
 import { runStructuredOutputWithEngine } from "./universalCapabilities.js";
@@ -83,80 +82,19 @@ export function parseTurnApprovalDecision(answer: string): ModelApprovalDecision
   return decision;
 }
 
-export async function reviewTurnWithCodex(input: TurnApprovalInput, history: ApprovalPrecedent[], signal: AbortSignal,
+export async function reviewTurnWithConfiguredAcp(input: TurnApprovalInput, history: ApprovalPrecedent[], signal: AbortSignal,
   model = "gpt-6.1-sol", prompt = defaultTurnApprovalPrompt): Promise<ModelApprovalDecision> {
   if (signal.aborted) throw new Error("Approval review cancelled");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-turn-review-"));
-  const reviewerConfig = [
-    "mcp_servers={}", "features.apps=false", "features.plugins=false", "features.shell_tool=false",
-    "features.memories=false", "features.skill_search=false", "skills.max_context_tokens=1",
-    "project_doc_max_bytes=0", 'web_search="disabled"'
-  ];
-  let disabledMcpConfig: string[] = [];
-  const client = new CodexAppServerClient(() => root, { config: () => [...reviewerConfig, ...disabledMcpConfig] });
-  let threadId: string | null = null;
-  let answer = "";
-  let usage: Record<string, unknown> | undefined;
-  let finish!: (value: ModelApprovalDecision) => void;
-  let fail!: (error: Error) => void;
-  const completed = new Promise<ModelApprovalDecision>((resolve, reject) => { finish = resolve; fail = reject; });
-  void completed.catch(() => undefined);
-  const abort = () => { fail(new Error("Approval review cancelled")); client.stop(); };
-  const timer = setTimeout(() => { fail(new Error("Approval review timed out")); client.stop(); }, 45_000);
-  signal.addEventListener("abort", abort, { once: true });
-  client.onExit((error) => fail(error));
-  client.onRequest((request) => {
-    client.rejectRequest(request.id, -32601, "Approval reviewer cannot use tools");
-    fail(new Error("Approval reviewer requested a tool"));
-    return true;
-  });
-  client.onNotification((notification) => {
-    const params = notification.params as {
-      threadId?: string; item?: { type?: string; text?: string };
-      tokenUsage?: Record<string, unknown>;
-      turn?: { status?: string; error?: { message?: string }; items?: Array<{ type?: string; text?: string }> };
-    } | undefined;
-    if (!threadId || params?.threadId !== threadId) return;
-    if (notification.method === "thread/tokenUsage/updated") usage = params.tokenUsage;
-    if (notification.method === "item/started" && params.item?.type && !["userMessage", "agentMessage", "reasoning"].includes(params.item.type)) {
-      fail(new Error("Approval reviewer attempted tool execution"));
-    }
-    if (notification.method === "item/completed" && params.item?.type === "agentMessage") answer = params.item.text ?? "";
-    if (notification.method !== "turn/completed") return;
-    if (params.turn?.status !== "completed") return fail(new Error(params.turn?.error?.message ?? "Approval review did not complete"));
-    if (!answer) answer = params.turn.items?.filter((item) => item.type === "agentMessage").at(-1)?.text ?? "";
-    try {
-      finish({ ...parseTurnApprovalDecision(answer), usage });
-    } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
-  });
-  try {
-    // An empty MCP table merges with user config; disable each inherited entry.
-    const effective = await client.request<{ config?: { mcp_servers?: Record<string, unknown> } }>("config/read", { includeLayers: false }, 10_000);
-    disabledMcpConfig = Object.keys(effective.config?.mcp_servers ?? {}).map((name) => {
-      if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error("Cannot disable inherited MCP configuration");
-      return `mcp_servers.${name}.enabled=false`;
-    });
-    if (disabledMcpConfig.length) client.stop();
-    if (signal.aborted) throw new Error("Approval review cancelled");
-    const started = await client.request<{ thread: { id: string }; model: string }>("thread/start", {
-      model, cwd: root, ephemeral: true, approvalPolicy: "never", sandbox: "read-only",
-      ...turnApprovalThreadInstructions(prompt, input.wholeTask),
-      config: { model_reasoning_effort: "low" }
-    }, 20_000);
-    if (started.model !== model) throw new Error(`Unexpected approval model: ${started.model}`);
-    threadId = started.thread.id;
-    if (signal.aborted) throw new Error("Approval review cancelled");
-    await client.request("turn/start", {
-      threadId, model, effort: "low", approvalPolicy: "never",
-      input: [{ type: "text", text: turnApprovalModelPrompt(input, history) }], outputSchema: input.wholeTask ? wholeTaskSchema : outputSchema
-    }, 20_000);
-    return await completed;
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", abort);
-    client.stop();
-    fs.rmSync(root, { recursive: true, force: true });
+  const route = getApprovalReviewerExecutionRoute();
+  if (route.engineId !== "codex") {
+    const engine = resolveRegisteredExecutionEngine(route);
+    if (!engine) throw new Error("Configured ACP reviewer unavailable");
+    return reviewTurnWithEngine(engine, input, history, signal, route.model, prompt);
   }
+  const instructions = turnApprovalThreadInstructions(prompt, input.wholeTask);
+  return isolatedAcpJson({ model, signal, timeoutMs: 45_000, schema: input.wholeTask ? wholeTaskSchema : outputSchema,
+    prompt: [instructions.baseInstructions, instructions.developerInstructions, turnApprovalModelPrompt(input, history)].join("\n\n"),
+    parse: parseTurnApprovalDecision });
 }
 
 /**

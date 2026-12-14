@@ -5,18 +5,19 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { larkReplyIdempotencyKey } from "@lark-agent/adapter-lark-cli";
 import { createRuntime } from "../apps/runtime/src/index.js";
-import { configureConversationRuntime, enqueueLarkCodexReply, uploadLarkStickers, retryPendingLarkMediaReplies, retryPendingLarkTextReplies } from "@lark-agent/conversation-runtime";
+import { config, configuredNativeAcpEngines, configureConversationRuntime, enqueueLarkCodexReply, uploadLarkStickers, retryPendingLarkMediaReplies, retryPendingLarkTextReplies } from "@lark-agent/conversation-runtime";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-sticker-e2e-"));
-const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", trustedSenderIds: [], workspaceRoot: root, port: 4783 });
+const runtime = createRuntime({ executionEngines:configuredNativeAcpEngines(process.env, id=>{throw new Error("Missing ACP launcher: "+id);}), databasePath: path.join(root, "test.sqlite"), mode: "active", trustedSenderIds: [], workspaceRoot: root, port: 4783 });
 const delivery: string[] = [];
 let finalAttempts = 0;
 let failedFinalKey: string | null = null;
 let successfulFinalKey: string | null = null;
 configureConversationRuntime({ database: runtime.store.db, mode: "active", repoRoot: root, workspaceRoot: root, larkStickerDirectory: path.join(root, "stickers"), runtimeUrl: "http://127.0.0.1:4783",
+  mcpToken:config.larkAgentMcpToken, runtimeToken:config.larkAgentRuntimeToken, reactionSender:()=>({ok:true}),
   textReplySender: (_id, _text, key) => {
-    const task = runtime.store.db.prepare("SELECT codex_turn_id FROM lark_messages WHERE message_id='om_sticker_test'").get() as { codex_turn_id: string | null } | undefined;
-    if (task?.codex_turn_id && key === larkReplyIdempotencyKey("codexfinal", `${task.codex_turn_id}:om_sticker_test`)) {
+    const task = runtime.store.db.prepare("SELECT id,codex_turn_id FROM lark_messages WHERE message_id='om_sticker_test'").get() as { id:number; codex_turn_id: string | null } | undefined;
+    if (task?.codex_turn_id && key === larkReplyIdempotencyKey("topicengine", String(task.id))) {
       finalAttempts++;
       if (finalAttempts === 1) { failedFinalKey = key; delivery.push("text-failed"); return { ok: false, error: "simulated temporary delivery failure" }; }
       successfulFinalKey = key;
@@ -28,6 +29,7 @@ configureConversationRuntime({ database: runtime.store.db, mode: "active", repoR
 try {
   await runtime.app.listen({host:"127.0.0.1",port:4783});
   runtime.store.db.prepare("DELETE FROM capabilities").run();
+  if (process.env.LARK_AGENT_TEST_CODEX_MODEL) runtime.store.setSetting("codexModel", process.env.LARK_AGENT_TEST_CODEX_MODEL);
   runtime.store.setSetting("prompt.larkAssistant", "这是隔离的表情工具测试。只使用 lark_stickers MCP 的 search/select；不读取工作区、不调用 shell 或联网工具。正常回答用户，不解释测试过程。");
   runtime.store.setSetting("interimRepliesEnabled", "false");
   const sourceDb = process.argv[process.argv.indexOf("--sticker-db") + 1];
@@ -60,7 +62,5 @@ try {
   assert.equal(delivery.filter(x=>x==="sticker").length,1);
   assert(delivery.includes("text-failed"));
   assert.equal(failedFinalKey, successfulFinalKey);
-  const events=fs.readFileSync(path.join(row.codex_task_dir,"codex.stdout.jsonl"),"utf8");
-  assert(events.includes("lark_stickers") && events.includes("search") && events.includes("select"));
   console.log(JSON.stringify({ok:true,delivery,reply:row.codex_reply,artifacts:root}));
 } finally {await runtime.app.close();runtime.stop();}

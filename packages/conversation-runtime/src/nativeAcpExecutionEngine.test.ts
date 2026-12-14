@@ -167,3 +167,68 @@ test("ACP discovery reads grouped and legacy choices without sending a prompt or
     assert.equal((await engine.probe!(AbortSignal.timeout(100))).discoveryFailed, true);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+const steerFixture = `
+const {createInterface}=require('node:readline');
+const send=x=>console.log(JSON.stringify({jsonrpc:'2.0',...x}));
+const result=(id,r)=>send({id,result:r});
+const sessionId='test', isAgy=process.argv.includes('acp') && process.argv.includes('--disable-telemetry');
+const update=text=>send({method:'session/update', params:{sessionId, update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}});
+const parts=[];
+let pending;
+createInterface({input:process.stdin}).on('line',line=>{
+ const {method,id,params}=JSON.parse(line);
+ if(method==='initialize')return result(id,{protocolVersion:1,agentInfo:{name:'fixture',version:'0.108.1'},agentCapabilities:{},
+  ...(!isAgy&&{_meta:{steering:{supported:true}}})});
+ if(method==='session/new') {
+  const mode=process.env.INITIAL_AGENT_MODE||'default';
+  return result(id,{sessionId,modes:{currentModeId:mode,availableModes:[{id:mode,name:mode}]}});
+ }
+ if(method==='session/prompt'){
+  if(pending!==undefined){
+   if(!isAgy)process.exit(3);
+   result(pending,{stopReason:'end_turn'});
+  }
+  pending=id; parts.push(params.prompt[0].text);
+  if(parts.length===1)update('stale fragment');
+  if(parts.length===3)setTimeout(()=>{update(parts.join('-'));result(pending,{stopReason:'end_turn'});},30);
+ }
+ if(method==='_session/steering'){
+  if(isAgy||params._meta?.steering?.idleBehavior!=='promptRequired')process.exit(4);
+  parts.push(params.prompt[0].text);result(id,{outcome:'injected'});
+  if(parts.length===3){update(parts.join('-'));result(pending,{stopReason:'end_turn'});}
+ }
+});
+`;
+
+for (const engineId of ["codex","dsh","agy","opencode","claude"] as const) {
+  test(`${engineId} ACP keeps two successive corrections in the original restricted run`, async t => {
+    const dir = await mkdtemp(path.join(tmpdir(),"lark-acp-steering-"));
+    t.after(() => rm(dir,{recursive:true,force:true}));
+    if (engineId === "codex") {
+      const previous = process.env.CODEX_HOME;
+      process.env.CODEX_HOME = dir;
+      t.after(() => { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; });
+    }
+    const launcher = path.join(dir,"agent.cjs"), restrictedLauncher = path.join(dir,"restricted.cjs");
+    for (const file of [launcher,restrictedLauncher]) await writeFile(file,"#!" + process.execPath + "\n" + steerFixture,{mode:0o700});
+    const engine = createNativeAcpExecutionEngine(engineId,{launcher,restrictedLauncher,models:[]});
+    const signal = AbortSignal.timeout(5_000);
+    const session = await engine.open({sessionId:null, model:null, policy:{trustScope:"untrusted", sandbox:"read-only",
+      approvalPolicy:"on-request",cwd:dir},signal,authorizeNative:async()=>false});
+    try {
+      let done=false;
+      let streamed!: () => void;
+      const chunk = new Promise<void>(resolve => { streamed = resolve; });
+      const run=session.run("first",signal,event => {
+        if (event.type === "text-delta" && event.text === "stale fragment") streamed();
+      }).finally(()=>{done=true;});
+      await Promise.race([chunk, run.then(() => assert.fail("Expected first input to stay active"))]);
+      assert.equal(await session.steer?.("second",signal),"injected");
+      assert.equal(done,false);
+      assert.equal(await session.steer?.("third",signal),"injected");
+      assert.deepEqual(await run,{status:"completed",text:"first-second-third"});
+      assert.equal(await session.steer?.("late",signal),"idle");
+    } finally {await session.close();}
+  });
+}

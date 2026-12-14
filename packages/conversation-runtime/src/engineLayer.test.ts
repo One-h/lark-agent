@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createGenericAcpDialect } from "./acpDialects.js";
-import { configuredClaudeNativeEngines, createClaudeNativeExecutionEngine } from "./claudeNativeEngine.js";
+import { configuredClaudeNativeEngines } from "./claudeNativeEngine.js";
 import { ExecutionEngineRegistry, adapterCapabilities, larkExecutionPolicy, type ExecutionEngine } from "./executionEngines.js";
 import { configuredNativeAcpEngines, createAcpExecutionEngine } from "./nativeAcpExecutionEngine.js";
 import { reviewTurnWithEngine } from "./turnApprovalReviewer.js";
@@ -34,7 +34,7 @@ test("custom ACP dialect registers via LARK_AGENT_ENGINES_JSON with universal L2
     const caps = adapterCapabilities(engines[0]);
     assert.equal(caps.imageInput, true);
     assert.equal(caps.mcpServers, true);
-    assert.equal(caps.sameTurnSteer, true);
+    assert.equal(caps.sameTurnSteer, false);
     assert.equal(caps.nativeApproval, true);
     assert.equal(caps.restrictedSandbox, true);
     assert.equal(caps.reasoningEffort, true);

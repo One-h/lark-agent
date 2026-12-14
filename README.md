@@ -1,8 +1,8 @@
 # Lark Agent
 
-Standalone local runtime for Feishu conversations, Codex turns, approvals, delivery, and recovery.
+Standalone local runtime for Feishu conversations, ACP turns, approvals, delivery, and recovery.
 
-Requires Node.js 24, `codex`, `lark-cli`, and a configured Feishu bot identity.
+Requires Node.js 24, an ACP launcher, `lark-cli`, and a configured Feishu bot identity.
 
 ## Relationship to Agent Forge
 
@@ -30,7 +30,7 @@ npx tsx apps/cli/src/index.ts serve --config ./lark-agent.toml
 
 `shadow` is the default. It records inbound messages without replying or invoking host capabilities. Change `mode` to `active` only after the Feishu listener and approval recipient pass `doctor`.
 
-The runtime binds only to `127.0.0.1`. Its SQLite database, attachments, replies, approvals, and Codex thread state stay on the deploying user's computer. Host writes follow the configured trust and approval policy and retain execution/authorization records; owner exemptions or automatic turn approval may avoid an interactive approval card. Trusted senders, approval recipient, prompts, and message settings are persisted in SQLite after their initial deployment defaults are applied.
+The runtime binds only to `127.0.0.1`. Its SQLite database, attachments, replies, approvals, and session bindings stay on the deploying user's computer. Host writes follow the configured trust and approval policy and retain execution/authorization records; owner exemptions or automatic turn approval may avoid an interactive approval card. Trusted senders, approval recipient, prompts, and message settings are persisted in SQLite after their initial deployment defaults are applied.
 
 Keep the control plane local; it is not a multi-user or internet-facing server.
 Host capability registration and invocation require a nonempty runtime token
@@ -49,22 +49,34 @@ write profile preferences, initialize the digest watermark, or run either
 extractor. Existing profile data and settings are retained. Do not enable it
 without reviewing the conversation-data scope and access policy.
 
-The Feishu Codex model is persisted as `codexModel` in runtime settings. It is
-passed only to `thread/start`; `thread/resume`, `turn/start`, and `turn/steer`
-preserve the model already attached to an existing thread. Changing the setting
-therefore affects only conversations that create a new Codex thread.
+### Engine setup
+
+Codex, Claude, DSH, OpenCode and AGY use the same ACP execution path.
+For the default Codex route, install `@agentclientprotocol/codex-acp`
+(tested with 2.13.0) and make `codex-acp` available on PATH or set
+`LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER` to its absolute executable.
+`CODEX_PATH` can select the underlying CLI. No separate Lark Codex App Server
+or dedicated Codex socket is needed. The external desktop reply bridge is
+only for returning a colleague's answer to the desktop thread that requested it.
+
+See [engine settings and steering](docs/topic-execution-engines.md) and
+[host upgrade and recovery](docs/engine-reattach.md). Active HTTP message
+injection and retries require a runtime token. The Feishu listener continues
+to use its own verified inbound channel.
 
 ## Testing
 
 Run automated tests with `npm test`. Every test store must use a newly created SQLite file under the operating system temporary directory. `SqliteAgentStore` detects Node test processes and refuses to open the persistent `data/lark-agent.sqlite`, any configured runtime database, or an arbitrary non-temporary path.
 
-Do not run individual `*.test.ts` files directly or set `LARK_AGENT_DATABASE` for tests. Real App Server verification scripts also use isolated temporary directories; they must never point their writable database argument at an existing runtime database.
+Do not run individual `*.test.ts` files directly or set `LARK_AGENT_DATABASE` for tests. Real ACP verification scripts also use isolated temporary directories; they must never point their writable database argument at an existing runtime database.
 
 ## Forge Host Integration
 
 Run Forge with `LARK_AGENT_URL=http://127.0.0.1:4780` and the shared runtime/host tokens. Forge registers PR review, issue triage and todo capabilities; deployment tools are optional and require the host's local adapter configuration. Its message page and listener switch proxy the standalone runtime; it does not start the legacy listener while this URL is configured.
 
-Registered host capabilities are exposed to each Codex thread through App Server Dynamic Tools. The tool callback carries the current thread and turn, so the runtime can bind the call to the exact Feishu message and trust scope before invoking the host. Text and media deliveries are durable and idempotent; failed media remains in `lark_delivery_outbox` for bounded retry.
+Registered capabilities use the shared `lark_tools` gateway. The runtime
+checks the live input, sender, session and authorization before execution.
+Replies and attachments are committed to the durable outbox before sending.
 
 Spontaneous group replies also require an exact chat ID in `groupSpontaneousChatIds`
 (GET/PATCH `/v1/settings`). The default empty list permits no spontaneous replies.
@@ -83,15 +95,13 @@ runtime-token authentication when a token is configured. A custom persona replac
 persona in the model input; the two style prompts are never injected together.
 Factuality, complete answers, progress privacy, permissions, approvals and tool
 protocols remain independent of persona selection. New turns capture the current
-persona and global prompt; steers retain their active turn's snapshot. The used
-persona version and global-prompt hash are recorded in `resume-session.json`.
+persona and global prompt; steers retain their active turn's snapshot. The persona version and global-prompt hash for accepted requests are recorded in `execution-configs.jsonl`.
 Sticker search and selection use a process-local stdio MCP server. Existing
 threads can use it after resume, including threads created before the sticker
 tools existed. Selection does not send: the outbox waits for the current final
 text's delivery receipt before sending one sticker. See
 [the sticker tool contract](docs/sticker-prompt-contract.md),
-`npm run test:sticker-tools`, and `npm run test:sticker-mcp-resume`
-(real Codex, simulated Feishu delivery).
+`npm run test:sticker-tools` (real ACP, simulated delivery).
 Current and directly quoted images, including multiple images in a rich-text
 message, are downloaded for the current turn without depending on old Codex
 context. The same MCP process also offers read-only history image search/open:
@@ -113,7 +123,7 @@ Approval plans and registered host capabilities use the separate
 [`lark_tools` stdio MCP](docs/shared-tool-mcp.md). Resumed Codex threads and
 supported local engine adapters use the same runtime authorization checks.
 
-Native Codex and ACP share [internal turn observations](docs/turn-observations.md)
+All ACP engines share [internal turn observations](docs/turn-observations.md)
 for progress cards. They are distinct from approval and delivery receipts.
 See [crash recovery](docs/crash-recovery.md) for queued execution and delivery
 recovery, and for what cannot be resumed after losing an engine connection.
@@ -145,7 +155,7 @@ member. Keep these identifiers in deployment configuration. Only one pair
 is supported and group privacy mode blocks this feature.
 
 A trusted human can explicitly request a cross-group question in a verified
-direct mention or private message in a native Codex conversation.
+direct mention or private message in an ACP conversation.
 `lark__group__ask` requests approval for the specific destination and text,
 then sends a message as the bot, mentions the configured responder, and
 returns a request ID. Use `lark__group__ask_reply` with that ID in the
@@ -158,38 +168,20 @@ actions.
 
 The authenticated host API also exposes `POST /v1/internal/outbound` for delayed workflow notifications. A host may send to a configured contact or reply to a stored source-message ID; group replies automatically mention the original sender. The runtime token and loopback binding protect this endpoint, and callers must provide a stable idempotency key.
 
-Write-risk capabilities and observed mutating App Server commands produce a
-separate Feishu execution receipt. A receipt distinguishes `executed` from
-`verified`; only explicit host verification metadata can produce `verified`.
+Host capability receipts distinguish execution from verification. A completion
+reaction depends on delivery of the final text and any registered attachments.
+A failed or uncertain operation is never replayed just because a callback was lost.
 
-In active mode, the existing receipt reaction is kept. After a native Codex
-turn completes normally and its final text/attachments have been delivered,
-the bot also adds a `DONE` reaction to every original message handled by that
-turn, including messages merged through steer. Intentional no-reply completion
-also gets this signal. Failed, interrupted or approval-rejected turns do not.
-`DONE` means this processing turn ended, not independent business verification.
-Completion reactions use the durable outbox with at most eight send attempts;
-reaction failures never change a successful text reply into a failed task.
-Only newly completed turns are marked; historical tasks are not backfilled.
-
-Execution approval diagnostics appear as `approval/decision` events in each
-message's `codex.stdout.jsonl` and in `data/tasks/execution-approval-audit.jsonl`
-(relative to the configured database directory). Events include thread, turn,
-item and request IDs, an outcome, a source and a reason code, without copying
-commands or credentials. Sources distinguish policy blocks, human decisions,
-expiry, lifecycle/transport failures and automatic-review handoff. A native
-`declined` without a matching application decision is `native_unknown`, not
-evidence of a human or model rejection. Historical denials retain their explicit
-scope; new tasks request their own authorization, while an explicit rejection
-cannot be bypassed by rewriting the same operation.
+The local approval record retains the scoped request. A single-operation card
+only authorizes that pending request. New input cannot reuse an older tool
+token. See [approval rules](docs/turn-auto-approval.md).
 
 ## Layout
 
 - `packages/core`: conversation, trust, and capability contracts.
 - `packages/adapter-sqlite`: default durable state and outbox model.
 - `packages/adapter-lark-cli`: Feishu event parsing, replies, media, reactions, and approval cards.
-- `packages/adapter-codex-app-server`: the shared App Server client and executable resolution.
-- `packages/conversation-runtime`: sessions, context, worker policy, approvals, contacts, stickers, and Codex turn orchestration.
+- `packages/conversation-runtime`: sessions, context, worker policy, approvals, contacts, stickers, and ACP turn orchestration.
 - `apps/runtime`: local HTTP runtime on port `4780`.
 - `apps/cli`: `lark-agent serve --config` and `lark-agent doctor --config`.
 

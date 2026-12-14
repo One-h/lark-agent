@@ -1,29 +1,24 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
-  cancelExternalTopicTurns,
-  codexEngineCatalogEntry,
-  configuredLarkCodexModel,
-  getApprovalReviewerExecutionRoute,
-  getConversationExecutionSettings,
-  getGlobalDefaultExecutionRoute,
-  getPersonEvolutionExecutionRoute,
-  getTaskWorkerExecutionRoute,
-  getTopicExecutionSettings,
-  larkCodexAppServerStatus,
-  listLarkCodexModels,
-  listRegisteredEngineCatalog,
-  listRegisteredEngines,
-  updateApprovalReviewerExecutionRoute,
-  updateConversationExecutionSettings,
-  updateGlobalDefaultExecutionRoute,
-  updatePersonEvolutionExecutionRoute,
-  updateTaskWorkerExecutionRoute,
-  updateTopicExecutionSettings,
-  validExternalExecutionModel,
-  validLarkCodexModel,
-  type EngineCatalogEntry,
-  type EngineProbeResult,
-  type ExecutionEngineRoute
+cancelExternalTopicTurns,getApprovalReviewerExecutionRoute,
+getConversationExecutionSettings,
+getGlobalDefaultExecutionRoute,
+getPersonEvolutionExecutionRoute,
+getTaskWorkerExecutionRoute,
+getTopicExecutionSettings,listLarkCodexModels,
+listRegisteredEngineCatalog,
+listRegisteredEngines,
+updateApprovalReviewerExecutionRoute,
+updateConversationExecutionSettings,
+updateGlobalDefaultExecutionRoute,
+updatePersonEvolutionExecutionRoute,
+updateTaskWorkerExecutionRoute,
+updateTopicExecutionSettings,
+validExternalExecutionModel,
+validLarkCodexModel,
+type EngineCatalogEntry,
+type EngineProbeResult,
+type ExecutionEngineRoute
 } from "@lark-agent/conversation-runtime";
 
 function validRouteSelection(value: unknown): value is ExecutionEngineRoute {
@@ -78,13 +73,8 @@ function withModels(entry: EngineCatalogEntry, result: EngineProbeResult) {
 function engineDiscovery(codexModels: (force: boolean) => ReturnType<typeof listLarkCodexModels>) {
   const probes = new Map<string, (force: boolean) => Promise<EngineProbeResult>>();
   return async (force: boolean) => {
-    const status = larkCodexAppServerStatus();
-    const codex = codexEngineCatalogEntry({
-      models: [configuredLarkCodexModel()], available: true,
-      detail: status.running ? `App Server running (${status.activeTurns} active)` : "App Server on-demand"
-    });
     const registered = new Map(listRegisteredEngines().map(engine => [engine.descriptor.id, engine]));
-    return Promise.all([codex, ...listRegisteredEngineCatalog()].map(async entry => {
+    return Promise.all(listRegisteredEngineCatalog().map(async entry => {
       try {
         if (entry.id === "codex") return withModels(entry, { ok: true, modelOptions: await codexModels(force) });
         const engine = registered.get(entry.id);

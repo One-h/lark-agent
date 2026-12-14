@@ -175,7 +175,8 @@ export async function runStructuredOutputWithEngine<T>(
     session = await engine.open({
       sessionId: null,
       model: options.model ?? null,
-      policy: options.policy ?? larkExecutionPolicy(root, true),
+      policy: options.policy ?? larkExecutionPolicy(root, false),
+      authorizeNative: async () => false,
       signal: controller.signal,
       mcpServers: [],
       reasoningEffort: options.reasoningEffort ?? "low",

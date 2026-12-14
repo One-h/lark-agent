@@ -8,7 +8,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { config, enqueueLarkCodexReply, retryPendingLarkMediaReplies, retryPendingLarkTextReplies, retryPendingLarkCompletionReactions } from "@lark-agent/conversation-runtime";
-import { codexAppServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
+import { acpFixture } from "./acpFixture.js";
 import { createRuntime } from "./index.js";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL4WQAAAABJRU5ErkJggg==";
@@ -19,24 +19,8 @@ async function until(check: () => boolean) {
 
 async function fixture(sharedToken = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-attachment-native-"));
-  const executable = path.join(root, "codex.mjs"), cli = path.join(root, "lark-cli"), log = path.join(root, "cli.jsonl"), failureFile = path.join(root, "fail-media");
-  fs.writeFileSync(executable, `#!${process.execPath}
-import readline from "node:readline";
-const send=x=>process.stdout.write(JSON.stringify(x)+"\\n");
-let turn=0;
-readline.createInterface({input:process.stdin}).on("line",line=>{
- const m=JSON.parse(line);
- if(m.method==="thread/start"||m.method==="thread/resume")send({id:m.id,result:{thread:{id:"attachment-thread"}}});
- else if(m.method==="thread/loaded/list")send({id:m.id,result:{data:["attachment-thread"],nextCursor:null}});
- else if(m.method==="thread/list")send({id:m.id,result:{data:m.params.archived?[]:[{id:"attachment-thread"}],nextCursor:null}});
- else if(m.method==="turn/start"||m.method==="turn/steer"){
-  if(m.method==="turn/start")turn++;
-  send({id:m.id,result:{turn:{id:"attachment-turn-"+turn,status:"inProgress"}}});
-  send({method:"item/completed",params:{threadId:"attachment-thread",turnId:"attachment-turn-"+turn,item:{type:"userMessage",clientId:m.params.clientUserMessageId}}});
- }else if(m.method==="fixture/emit"){send({id:m.id,result:{}});for(const n of m.params.notifications)send(n);}
- else if(m.method)send({id:m.id,result:{}});
-});
-`); fs.chmodSync(executable, 0o755);
+  const acp = acpFixture();
+  const cli=path.join(root,"lark-cli"),log=path.join(root,"cli.jsonl"),failureFile=path.join(root,"fail-media");
   fs.writeFileSync(cli, `#!${process.execPath}
 import fs from "node:fs";
 const a=process.argv.slice(2);
@@ -44,11 +28,11 @@ fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+"\\n");
 if(fs.existsSync(${JSON.stringify(failureFile)})&&(a.includes("--file")||a.includes("--msg-type"))){console.error("fixture upload failed");process.exit(1);}
 console.log(JSON.stringify({ok:true,data:{message_id:"om_cli_fixture",chat_id:"oc_fixture",image_key:"img_fixture",messages:[]}}));
 `); fs.chmodSync(cli, 0o755);
-  const oldPath = process.env.PATH, oldCodex = process.env.CODEX_EXECUTABLE;
-  process.env.PATH = `${root}:${oldPath ?? ""}`; process.env.CODEX_EXECUTABLE = executable;
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${root}:${oldPath ?? ""}`;
   const texts: Array<{ id: string; text: string; key: string }> = [], reactions: string[] = [];
   let failText = false;
-  const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root, trustedSenderIds: [], runtimeToken: sharedToken ? "fixture-secret" : undefined, port: 0,
+  const runtime = createRuntime({executionEngines:[acp.engine], databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root, trustedSenderIds: [], runtimeToken: sharedToken ? "fixture-secret" : undefined, port: 0,
     textReplySender: (id, text, key) => { if (failText) return { ok: false, error: "fixture text failure" }; texts.push({ id, text, key });
       return { ok: true, messageId: `om_text_${texts.length}`, chatId: "oc_fixture", messageAt: null, messageType: "text" }; },
     reactionSender: (id, emoji) => { reactions.push(`${id}:${emoji}`); return { ok: true }; } });
@@ -83,15 +67,12 @@ console.log(JSON.stringify({ok:true,data:{message_id:"om_cli_fixture",chat_id:"o
       return { token: token!, taskDir: row(id).codex_task_dir as string, turnId: row(id).codex_turn_id as string };
     },
     async complete(text: string | null, status = "completed", id = 1) {
-      const turnId = row(id).codex_turn_id;
-      const notifications = text === null ? [] : [{ method: "item/completed", params: { threadId: "attachment-thread", turnId, item: { id: "answer", type: "agentMessage", phase: "final_answer", text } } }];
-      await codexAppServer.request("fixture/emit", { notifications: [...notifications, { method: "turn/completed", params: { threadId: "attachment-thread", turn: { id: turnId, status } } }] });
+      acp.finish(row(id).codex_session_id,text ?? "",status==="completed");
       await until(() => !["running", "queued"].includes(row(id).codex_status));
     },
     async close() {
       await client.close(); await runtime.app.close(); runtime.stop(); await immediate();
       if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
-      if (oldCodex === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = oldCodex;
       fs.rmSync(root, { recursive: true, force: true });
     }
   };
@@ -167,7 +148,7 @@ test("a steered message cannot redirect an earlier message's registered attachme
     const first = await f.start(); fs.writeFileSync(path.join(first.taskDir, "output", "report.csv"), "fixture");
     assert.equal((await f.client.callTool({ name: "attach_files", arguments: { context_token: first.token, files: [{ path: "report.csv" }] } })).isError, false);
     const second = await f.start(2); assert.equal(second.turnId, first.turnId);
-    await until(() => fs.readFileSync(path.join(second.taskDir, "codex.stdout.jsonl"), "utf8").includes('"type":"userMessage"'));
+    assert.equal(f.row(2).codex_session_id,f.row(1).codex_session_id);
     assert.equal((await f.client.callTool({ name: "attach_files", arguments: { context_token: first.token, files: [] } })).isError, true);
     await f.complete("补充问题已处理。", "completed", 2);
     const sentFile = f.mediaCalls().find(a => a.includes("--file")); assert(sentFile);

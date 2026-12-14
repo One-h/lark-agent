@@ -1,16 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { promisify } from "node:util";
-import { WebSocketServer } from "ws";
-import { AcpExecutionError, config as conversationConfig, enqueueLarkCodexReply, larkCodexAppServerStatus, larkShutdownBlockingTurnCount, listenRetainedExecutionHost,
+import { AcpExecutionError, config as conversationConfig, enqueueLarkCodexReply, larkExecutionStatus, larkShutdownBlockingTurnCount, listenRetainedExecutionHost,
   onLarkTurnObservation, retryPendingLarkTextReplies, type ExecutionEngine, type LarkTurnObservation } from "@lark-agent/conversation-runtime";
 import { createRuntime } from "./index.js";
 
@@ -22,7 +17,7 @@ async function until(predicate: () => boolean) {
   }
 }
 
-for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
+for (const id of ["codex", "claude", "dsh", "opencode", "agy"] as const) {
   test(id + ": Lark restarts, reuses the original card, and delivers once", { timeout: 30_000 }, async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "lark-retained-runtime-"));
     const socketRoot = mkdtempSync("/tmp/lark-retained-runtime-");
@@ -33,7 +28,7 @@ for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
     const replies: string[] = [];
     const observations: LarkTurnObservation[] = [];
     const engine: ExecutionEngine = {
-      descriptor: { id, label: id, models: [] }, supportsNativeApproval: true, supportsPolicy: () => true,
+      descriptor: { id, label: id, models: [] }, driverKind: "acp", supportsNativeApproval: true, supportsPolicy: () => true,
       async open({ authorizeNative }) {
         if (failOpen) throw new AcpExecutionError({ stage: "model", code: "selector" });
         return {
@@ -96,7 +91,7 @@ for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
       const originalTurn = row(2).codex_turn_id;
       const original = cards[0]!;
       assert.equal(effects, 0);
-      assert.equal(larkCodexAppServerStatus().activeTurns, 1);
+      assert.equal(larkExecutionStatus().activeTurns, 1);
       assert.equal(larkShutdownBlockingTurnCount(), 0);
       await until(() => observations.some(event => event.kind === "turn.progress" && event.turnId === originalTurn && event.progressKey === "work:read"));
       await closeRuntime();
@@ -173,128 +168,3 @@ for (const id of ["claude", "dsh", "opencode", "agy"] as const) {
     }
   });
 }
-
-test("Codex reattaches to the native socket, recovers the original Lark card and replies once", { timeout: 30_000 }, async () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), "lark-native-recovery-"));
-  const socketRoot = mkdtempSync("/tmp/lark-native-test-");
-  const socketPath = path.join(socketRoot, "c.sock");
-  const server = http.createServer();
-  const websocket = new WebSocketServer({ server });
-  const threadId = "fixture-thread", turnId = "fixture-turn";
-  const request = { id: "request-original", method: "item/commandExecution/requestApproval", params: {
-    threadId, turnId, itemId: "item-original", command: "printf fixture-only", cwd: root
-  } };
-  let starts = 0, granted = 0, running = false, ready = false, resumed = 0;
-  const finalItem = { id: "fixture-answer", type: "agentMessage", phase: "final_answer", text: "confirmed native reply" };
-  websocket.on("connection", peer => peer.on("message", data => {
-    const rpc = JSON.parse(data.toString());
-    const send = (value: unknown) => peer.send(JSON.stringify(value));
-    const result = (value: unknown) => send({ id: rpc.id, result: value });
-    if (rpc.method === "thread/start") result({ thread: { id: threadId } });
-    else if (rpc.method === "thread/resume") {
-      resumed++;
-      result({ thread: { id: threadId } });
-      if (running && ready) send(request);
-    } else if (rpc.method === "turn/start") {
-      starts++;
-      running = true;
-      result({ turn: { id: turnId } });
-    } else if (rpc.method === "thread/read") {
-      result({ thread: { id: threadId, status: { type: running ? "active" : "idle" } } });
-    } else if (rpc.method === "thread/turns/list") {
-      result({ data: [{ id: turnId, status: running ? "inProgress" : "completed", items: [] }] });
-    } else if (rpc.method === "thread/items/list") {
-      result({ data: [{ turnId, item: finalItem }], nextCursor: null });
-    } else if (rpc.id === request.id && rpc.result?.decision === "accept") {
-      granted++;
-      running = false;
-      // The reconnect may have missed the final item notification; verify native readback.
-      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
-    } else if (rpc.method && rpc.id !== undefined) result({});
-  }));
-  server.listen(socketPath);
-  await once(server, "listening");
-  const cards: number[] = [], replies: string[] = [];
-  const setup = () => createRuntime({
-    databasePath: path.join(root, "runtime.sqlite"), mode: "active", workspaceRoot: root, trustedSenderIds: [],
-    approverId: "ou_owner", runtimeToken: "fixture-auth", codexSocket: socketPath, reactionSender: () => ({ ok: true }),
-    approvalCardSender: (_recipient, card) => {
-      cards.push(card.approvalId);
-      return { ok: true, messageId: "om_original_card", chatId: "oc_fixture", messageAt: null, messageType: "interactive" };
-    },
-    approvalCardUpdater: () => ({ ok: true }),
-    textReplySender: (_messageId, text) => {
-      replies.push(text);
-      return { ok: true, messageId: "om_reply", chatId: "oc_fixture", messageAt: null, messageType: "text" };
-    }
-  });
-  let runtime = setup();
-  const closeRuntime = async () => { await runtime.app.close(); runtime.stop(); };
-  const turn = () => runtime.store.db.prepare("SELECT codex_turn_id FROM lark_messages WHERE id=1").pluck().get();
-  try {
-    runtime.store.setSetting("executionReceiptsEnabled","false");
-    runtime.store.setSetting("stickerUsageMode","off");
-    runtime.store.db.prepare(`INSERT INTO lark_messages
-      (id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,mentioned,reply_trigger,reply_status,codex_status,content,raw_json,received_at,created_at)
-      VALUES(1,'om_native','oc_fixture','p2p','ou_sender','user','text',1,'p2p','pending','skipped','fixture question','{}','2026-11-23','2026-11-23')`).run();
-    assert(enqueueLarkCodexReply(1));
-    await until(() => turn() === turnId);
-    ready = true;
-    for (const peer of websocket.clients) peer.send(JSON.stringify(request));
-    await until(() => cards.length === 1);
-    assert.equal(granted,0);
-    const approval = cards[0]!;
-    await closeRuntime();
-    const child = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
-      import assert from "node:assert/strict";
-      import path from "node:path";
-      import { setTimeout as delay } from "node:timers/promises";
-      import { createRuntime } from "./apps/runtime/src/index.ts";
-      const [root, codexSocket, initialApproval] = process.argv.slice(1);
-      const approval = Number(initialApproval);
-      const replies = [];
-      const runtime = createRuntime({
-        databasePath: path.join(root,"runtime.sqlite"), workspaceRoot:root, codexSocket, mode:"active", trustedSenderIds:[],
-        approverId:"ou_owner", runtimeToken:"fixture-auth", reactionSender:()=>({ok:true}),
-        approvalCardSender:()=>{throw new Error("Duplicated card")},
-        approvalCardUpdater:()=>({ok:true}),
-        textReplySender:(_messageId,text)=>{
-          replies.push(text);
-          return {ok:true,messageId:"om_reply",chatId:"oc_fixture",messageAt:null,messageType:"text"};
-        }
-      });
-      const click = () => runtime.decideApprovalFromCard({
-        action_value:{approval_id:approval,action:"approve-turn"},operator_id:"ou_owner",message_id:"om_original_card"
-      });
-      try {
-        assert.equal(runtime.store.approval(approval)?.status,"pending");
-        assert.equal((await click()).ok,true);
-        assert.equal((await click()).ok,false);
-        const end = Date.now() + 5000;
-        while (runtime.store.db.prepare("SELECT reply_status FROM lark_messages WHERE id=1").pluck().get() !== "sent") {
-          assert(Date.now() < end, "missing restored final reply");
-          await delay(25);
-        }
-        console.log(JSON.stringify(replies));
-      } finally { await runtime.app.close(); runtime.stop(); }
-    `, root, socketPath, String(approval)], { timeout: 15_000 });
-    replies.push(...JSON.parse(child.stdout.trim().split("\n").at(-1)!));
-    runtime = setup();
-    assert.equal(turn(),turnId);
-    assert.equal(starts,1);
-    assert.equal(resumed,1);
-    assert.equal(granted,1);
-    assert.deepEqual(cards,[approval]);
-    assert.deepEqual(replies,["confirmed native reply"]);
-    assert.equal(retryPendingLarkTextReplies(),0);
-    assert.deepEqual(replies,["confirmed native reply"]);
-  } finally {
-    await runtime.app.close();
-    if (runtime.store.db.open) runtime.stop();
-    for (const peer of websocket.clients) peer.terminate();
-    await Promise.all([new Promise<void>(resolve => websocket.close(() => resolve())),
-      new Promise<void>(resolve => server.close(() => resolve()))]);
-    rmSync(root,{recursive:true,force:true});
-    rmSync(socketRoot,{recursive:true,force:true});
-  }
-});

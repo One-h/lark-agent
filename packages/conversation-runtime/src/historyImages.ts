@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { unicodeSafePrefix } from "./unicode.js";
 import type { LarkMessageRow } from "./context.js";
 import { downloadLarkImageToTask, imageKeysFromContent } from "./mediaImages.js";
 import { detectStickerImage } from "./stickers.js";

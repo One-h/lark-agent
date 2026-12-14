@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { unicodeSafePrefix } from "@lark-agent/conversation-runtime";
 import type { TaskOrigin } from "./taskOrchestration.js";
 
 type Db = Database.Database;

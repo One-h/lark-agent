@@ -5,9 +5,9 @@ import path from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import test from "node:test";
 import { createRuntime, type RuntimeConfig } from "./index.js";
-import { codexAppServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
+import { acpFixture } from "./acpFixture.js";
 import { ingestLarkEvent, enqueueLarkCodexReply, isOwnerMentionAssistMessage, ownerAssistMayExecute, ownerAssistPublicAllowed, ownerAssistRow, retryOwnerAssistNotifications,
-  retryPendingLarkTextReplies, retryPendingLarkExecutionReceipts, setAppSettingValue, decideLarkExecutionApprovalFromCard, reconcileOwnerMentionAssists,
+  retryPendingLarkTextReplies, retryPendingLarkExecutionReceipts, setAppSettingValue, reconcileOwnerMentionAssists,
   activeOwnerAssistRequests, declareApprovalPlan, drainOwnerAssistNotifications, retryPendingAutoApprovalNotifications } from "@lark-agent/conversation-runtime";
 
 async function until(check: () => boolean) {
@@ -17,31 +17,15 @@ async function until(check: () => boolean) {
 
 function fixture(trustedMember = false, overrides: Partial<RuntimeConfig> = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-owner-assist-"));
-  const executable = path.join(root, "codex.mjs"), log = path.join(root, "rpc.jsonl");
-  fs.writeFileSync(executable, `#!${process.execPath}
-import fs from "node:fs";import readline from "node:readline";
-const send=x=>process.stdout.write(JSON.stringify(x)+"\\n");let next=0;const threads=new Map();
-readline.createInterface({input:process.stdin}).on("line",line=>{const m=JSON.parse(line);fs.appendFileSync(${JSON.stringify(log)},line+"\\n");
-if(m.method==="thread/start"){const id="thread-"+(threads.size+1);threads.set(id,null);send({id:m.id,result:{thread:{id}}});}
-else if(m.method==="thread/resume")send({id:m.id,result:{thread:{id:m.params.threadId}}});
-else if(m.method==="thread/loaded/list")send({id:m.id,result:{data:[...threads.keys()],nextCursor:null}});
-else if(m.method==="thread/list")send({id:m.id,result:{data:m.params.archived?[]:[...threads.keys()].map(id=>({id})),nextCursor:null}});
-else if(m.method==="turn/start"){const turn={id:"turn-"+(++next),status:"inProgress"};threads.set(m.params.threadId,turn);send({id:m.id,result:{turn}});}
-else if(m.method==="thread/read")send({id:m.id,result:{thread:{id:m.params.threadId,status:{type:threads.get(m.params.threadId)?.status==="inProgress"?"active":"idle"}}}});
-else if(m.method==="thread/turns/list")send({id:m.id,result:{data:[threads.get(m.params.threadId)].filter(Boolean)}});
-else if(m.method==="fixture/approval"){send({id:m.id,result:{}});send(m.params.request);}
-else if(m.method==="fixture/emit"){send({id:m.id,result:{}});for(const item of m.params.notifications){if(item.method==="turn/completed")threads.set(item.params.threadId,item.params.turn);send(item);}}
-else if(m.method)send({id:m.id,result:{}});
-});`);
-  fs.chmodSync(executable, 0o755);
+  const acp = acpFixture();
   const cli = path.join(root, "lark-cli");
   fs.writeFileSync(cli, `#!${process.execPath}\nconsole.log(JSON.stringify({ok:true,identities:{bot:{openId:"ou_bot"}},data:{message_id:"om_card",messages:[]}}));\n`); fs.chmodSync(cli, 0o755);
-  const previous = { executable: process.env.CODEX_EXECUTABLE, path: process.env.PATH };
-  process.env.CODEX_EXECUTABLE = executable; process.env.PATH = `${root}:${previous.path ?? ""}`;
+  const previous = { path: process.env.PATH };
+  process.env.PATH = `${root}:${previous.path ?? ""}`;
   const sent: string[] = [], notices: Array<{recipient: string; text: string; key: string}> = [];
   let membership: boolean | null = true, failText = false, failNotice = false, missingNoticeReceipt = false;
   let membershipGate: Promise<void> | null = null;
-  const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root,
+  const runtime = createRuntime({executionEngines:[acp.engine], databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root,
     runtimeToken: "fixture-token", trustedSenderIds: trustedMember ? ["ou_owner","ou_member"] : ["ou_owner"], approverId: "ou_owner", ownerMentionAssistDelayMs: 0,
     ownerMentionAssistMembershipProbe: async () => { if(membershipGate)await membershipGate; return membership; },
     proactiveMessageSender: (recipient, text, key) => { notices.push({recipient,text,key}); return failNotice ? {ok:false,error:"fixture notice failed"} : {ok:true,messageId:missingNoticeReceipt?null:"om_notice",chatId:"oc_private",messageAt:null,messageType:"text"}; },
@@ -50,15 +34,11 @@ else if(m.method)send({id:m.id,result:{}});
   });
   for (const [key,value] of Object.entries({ownerMentionAssistEnabled:"true",stickerUsageMode:"off",interimRepliesEnabled:"false",executionReceiptsEnabled:"false",trustedExecutionEnabled:"true"})) setAppSettingValue(key,value);
   const headers = { authorization: "Bearer fixture-token" };
-  const records = () => fs.existsSync(log) ? fs.readFileSync(log,"utf8").trim().split("\n").filter(Boolean).map(line=>JSON.parse(line)) : [];
+  const records = ():any[] => acp.calls;
   const row = (messageId: string) => runtime.store.db.prepare("SELECT * FROM lark_messages WHERE message_id=?").get(messageId) as any;
   const event = (messageId: string, extra: Record<string,unknown> = {}) => ({ event_id:`event-${messageId}`,message_id:messageId,chat_id:"oc_group",chat_type:"group",sender_id:"ou_member",sender_type:"user",message_type:"text",content:"请核查任务失败原因",mentions:[{id:{open_id:"ou_owner"}}],...extra });
   const complete = async (messageId: string, answer = "fixture final") => {
-    const source = row(messageId);
-    await codexAppServer.request("fixture/emit",{notifications:[
-      {method:"item/completed",params:{threadId:source.codex_session_id,turnId:source.codex_turn_id,item:{type:"agentMessage",id:`answer-${messageId}`,phase:"final_answer",text:answer}}},
-      {method:"turn/completed",params:{threadId:source.codex_session_id,turn:{id:source.codex_turn_id,status:"completed"}}}
-    ]});
+    acp.finish(row(messageId).codex_session_id,answer);
     await until(()=>["answered","no_reply"].includes(row(messageId).codex_status));
   };
   const start = async (messageId = "om_question", extra: Record<string,unknown> = {}) => {
@@ -75,10 +55,10 @@ else if(m.method)send({id:m.id,result:{}});
     if(value.state==="owner_context_updated")contextAcks.set(messageId,value.owner_context_cursor);
     return value;
   };
-  return {root,runtime,headers,sent,notices,event,row,records,start,decision,complete,
+  return {acp,root,runtime,headers,sent,notices,event,row,records,start,decision,complete,
     membership(value:boolean|null){membership=value;},failText(value:boolean){failText=value;},failNotice(value:boolean){failNotice=value;},missingNoticeReceipt(value:boolean){missingNoticeReceipt=value;},
     holdMembership(){let release!:()=>void;membershipGate=new Promise<void>(resolve=>{release=resolve;});return()=>{membershipGate=null;release();};},
-    async close(){await runtime.app.close();runtime.stop();if(previous.executable===undefined)delete process.env.CODEX_EXECUTABLE;else process.env.CODEX_EXECUTABLE=previous.executable;process.env.PATH=previous.path;fs.rmSync(root,{recursive:true,force:true});}
+    async close(){await runtime.app.close();runtime.stop();process.env.PATH=previous.path;fs.rmSync(root,{recursive:true,force:true});}
   };
 }
 
@@ -127,7 +107,7 @@ test("bot owner mentions require an authenticated allowlist, real mentions and e
     assert.equal(enqueueLarkCodexReply(f.row("om_other_owner_only").id),false);
     const source=await f.start("om_allowed_alert",{sender_type:"bot",sender_id:"ou_alert",message_type:"interactive",content:"告警，需核查"});
     assert.equal(source.reply_trigger,"owner_mention");
-    const params=f.records().find(r=>r.method==="thread/start").params;
+    const params=f.records().find(r=>r.method==="session/new").params;
     assert.equal(params.sandbox,"read-only");
     assert.equal(params.approvalPolicy,"on-request");
     assert.equal(ingestLarkEvent(bot("om_allowed_alert")).duplicate,true);
@@ -188,10 +168,7 @@ for (const manual of [false, true]) test(`allowlisted bot read-only assistance h
     fs.writeFileSync(path.join(f.root, script), "");
     const logs = (service: string, limit: number) => `python3 ${script} logs --uid fixture --query '{namespace="${service === "demo-api" ? "prod" : "infra"}",app="${service}"} |= "error"' --since 20m --limit ${limit}`;
     const apply = "kubectl apply -f fixture.yaml";
-    const params = { threadId: source.codex_session_id, turnId: source.codex_turn_id };
-    const request = (id: string, command: string) => codexAppServer.request("fixture/approval", { request: {
-      id, method: "item/commandExecution/requestApproval", params: { ...params, itemId: id, command, cwd: f.root }
-    } });
+    const request = (id:string,command:string) => f.acp.request(source.codex_session_id,id,"Run command (Codex): " + JSON.stringify({ command, cwd: f.root }));
     const response = (id: string) => f.records().find(row => row.id === id && row.result)?.result;
     await request("before-handle", logs("demo-api", 30));
     await until(() => response("before-handle")?.decision === "decline");
@@ -235,19 +212,17 @@ for (const manual of [false, true]) test(`allowlisted bot read-only assistance h
     await request("private-repeat", logs("private-api", 50));
     await request("original-again", logs("demo-api", 60));
     await until(() => response("private-repeat")?.decision === "decline" && response("original-again")?.decision === "accept");
-    await codexAppServer.request("fixture/approval", { request: { id: "permission-bundle", method: "item/permissions/requestApproval",
-      params: { ...params, itemId: "network", permissions: { network: { enabled: true } } } } });
-    await until(() => Boolean(response("permission-bundle")));
-    assert.deepEqual(response("permission-bundle").permissions, {});
+    f.acp.request(source.codex_session_id,"permission-bundle","Request additional permissions");
+    await until(()=>Boolean(response("permission-bundle")));
+    assert.equal(response("permission-bundle").decision,"decline");
     await request("write-needs-own-approval", apply);
-    await until(() => Boolean(db.prepare("SELECT 1 FROM lark_execution_approvals WHERE item_id='write-needs-own-approval' AND status='pending'").get()));
-    assert.equal(response("write-needs-own-approval"), undefined);
-    const write = db.prepare("SELECT token,card_message_id FROM lark_execution_approvals WHERE item_id='write-needs-own-approval'").get() as { token: string; card_message_id: string };
-    assert.equal(decideLarkExecutionApprovalFromCard({ token: write.token, messageId: write.card_message_id, decision: "reject", operatorId: "ou_owner" }).ok, true);
+    await until(()=>cards.length===(manual?4:2));
+    assert.equal(response("write-needs-own-approval"),undefined);
+    assert.equal((await f.runtime.app.inject({method:"POST",url:"/v1/approvals/"+cards.at(-1)!.approvalId+"/reject",headers:f.headers})).statusCode,200);
     await until(() => response("write-needs-own-approval")?.decision === "decline");
     await retryPendingAutoApprovalNotifications();
     assert.equal(reviews, 3);
-    assert.equal(cards.length, manual ? 3 : 1);
+    assert.equal(cards.length, manual ? 4 : 2);
     assert.equal(notices, manual ? 0 : 1);
     assert.equal((db.prepare("SELECT approval_scope FROM lark_turn_auto_reviews WHERE applied_at IS NOT NULL").get() as {approval_scope: string} | undefined)?.approval_scope, manual ? undefined : "turn");
     await f.runtime.app.inject({ method: "PATCH", url: "/v1/settings", headers: f.headers, payload: { ownerMentionAssistBotIds: [] } });
@@ -266,12 +241,11 @@ test("external bots directly mentioning the agent bypass only owner-assist polic
     const source=await f.start("om_bot_direct",extra);
     assert.equal(source.reply_trigger,"mention");assert.equal(source.mentioned,1);
     assert.equal(source.sender_id,"ou_external");assert.equal(ownerAssistRow(source.id),undefined);
-    assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+    assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
     assert.equal(ingestLarkEvent(f.event("om_bot_direct",extra)).duplicate,true);
-    const thread=f.records().find(r=>r.method==="thread/start").params;
+    const thread=f.records().find(r=>r.method==="session/new").params;
     assert.equal(thread.sandbox,"read-only");assert.equal(thread.approvalPolicy,"on-request");
-    await codexAppServer.request("fixture/approval",{request:{id:"bot-direct-command",method:"item/commandExecution/requestApproval",params:{
-      threadId:source.codex_session_id,turnId:source.codex_turn_id,itemId:"direct-command",command:"echo check",cwd:f.root}}});
+    f.acp.request(source.codex_session_id,"bot-direct-command","echo check");
     const pending=()=>f.runtime.store.db.prepare("SELECT * FROM lark_capability_approvals WHERE lark_message_id=? AND status='pending' AND card_message_id IS NOT NULL").get(source.id) as any;
     await until(()=>Boolean(pending()));
     const approval=pending();assert.equal(approval.requester_id,"ou_external");assert.equal(approval.approver_id,"ou_owner");
@@ -280,7 +254,7 @@ test("external bots directly mentioning the agent bypass only owner-assist polic
     await until(()=>f.records().some(r=>r.id==="bot-direct-command"&&r.result?.decision==="decline"));
     await f.complete("om_bot_direct","该操作未执行。");
     assert.deepEqual(f.sent,['<at user_id="ou_external"></at> 该操作未执行。']);
-    assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+    assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
   }finally{await f.close();}
 });
 
@@ -303,7 +277,7 @@ test("bot mentions of both owner and agent are direct replies regardless of the 
         assert.match(presentation.content.zh_cn.content[0][0].text,/^<at user_id="ou_external"><\/at>/);
       }
       assert(!JSON.stringify(presentation.content).includes("ou_owner"));
-      assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+      assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
     }finally{await f.close();}
   }
 });
@@ -329,7 +303,7 @@ test("self bot, plain text, quoted mentions and unrelated mentions do not trigge
     ingestLarkEvent(f.event("om_bot_replies_off",{sender_type:"bot",sender_id:"ou_external",mentions:[{id:"ou_bot"}]}));
     assert.equal(f.row("om_bot_replies_off").mentioned,1);
     assert.equal(enqueueLarkCodexReply(f.row("om_bot_replies_off").id),false);
-    assert(!f.records().some(r=>r.method==="turn/start"));assert.deepEqual(f.sent,[]);
+    assert(!f.records().some(r=>r.method==="session/prompt"));assert.deepEqual(f.sent,[]);
   }finally{await f.close();}
 });
 
@@ -354,13 +328,13 @@ test("owner and bot mentions dispatch once; accepted work retains the actual sen
   const f=fixture();try{
     const source=await f.start("om_question",{mentions:[{id:{open_id:"ou_owner"}},{id:{open_id:"ou_bot"}}]});
     assert.equal(source.reply_trigger,"owner_mention");assert.equal(ownerAssistMayExecute(source.id),false);
-    const params=f.records().find(r=>r.method==="thread/start").params;
+    const params=f.records().find(r=>r.method==="session/new").params;
     assert.equal(params.sandbox,"read-only");
     assert.equal((await f.decision("om_question","handle")).state,"handle");assert.equal(ownerAssistMayExecute(source.id),true);
     assert.equal((await f.decision("om_question","handle",{reply:"已核实，补充两个事实。"})).state,"ready");
     await f.complete("om_question");assert.equal(f.sent.length,1);assert.match(f.sent[0],/已核实，补充两个事实/);
     assert.equal(ingestLarkEvent(f.event("om_question")).duplicate,true);
-    assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+    assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
     assert.equal(ownerAssistRow(source.id)?.status,"sent");
   }finally{await f.close();}
 });
@@ -401,7 +375,7 @@ test("owner replies are appended to the running turn and returned for supplement
   const f=fixture();try{
     const source=await f.start();await f.decision("om_question","handle");
     ingestLarkEvent(f.event("om_ownerreply",{sender_id:"ou_owner",mentions:[],content:"我查到原因 A 了，你补充其他原因。",reply_to:"om_question"}));
-    await until(()=>f.records().some(r=>r.method==="turn/steer"));
+    await until(()=>f.records().some(r=>r.method==="_session/steering"));
     assert.equal(f.row("om_ownerreply").codex_status,"skipped");
     const first=await f.decision("om_question","handle",{reply:"已经准备的 A 和 B 两点说明。"});
     assert.equal(first.state,"owner_context_updated");assert.equal(first.ownerResponses.length,1);
@@ -409,7 +383,7 @@ test("owner replies are appended to the running turn and returned for supplement
     assert.equal(f.sent.length,0);
     assert.equal((await f.decision("om_question","handle",{reply:"我补充原因 B 和修复结果。"})).state,"ready");
     await f.complete("om_question");assert.equal(f.sent.length,1);assert.match(f.sent[0],/我补充原因 B/);
-    assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+    assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
   }finally{await f.close();}
 });
 
@@ -436,7 +410,7 @@ test("owner_required sends only a private draft; explicit review publishes as bo
     const item=listing.json().items[0];assert.equal(item.draft,"供本人确认的草稿");assert.equal(item.enabled,true);
     const approve=await f.runtime.app.inject({method:"POST",url:`/v1/owner-mention-assists/${source.id}/decision`,headers:f.headers,payload:{action:"send",version:item.version,text:"本人审核后，机器人补充的事实。"}});
     assert.equal(approve.statusCode,200,approve.body);assert.equal(f.sent.length,1);
-    assert.equal(ownerAssistMayExecute(source.id),false);assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+    assert.equal(ownerAssistMayExecute(source.id),false);assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
     assert.equal((f.runtime.store.db.prepare("SELECT count(*) n FROM lark_capability_invocations").get() as any).n,0);
     assert.equal((await f.runtime.app.inject({method:"POST",url:`/v1/owner-mention-assists/${source.id}/decision`,headers:f.headers,payload:{action:"send",version:item.version,text:"duplicate"}})).statusCode,409);
   }finally{await f.close();}
@@ -500,112 +474,17 @@ test("owner assist endpoints reject unauthenticated, foreign-context and malform
   }finally{await f.close();}
 });
 
-test("trusted owner-assist senders still start read-only and undecided execution requests are declined",async()=>{
-  const f=fixture(true);try{
+test("trusted original senders still have restricted owner context and cannot request blanket permissions", async()=>{
+  const f=fixture(true);
+  try {
     const source=await f.start();
-    const thread=f.records().find(r=>r.method==="thread/start").params,turn=f.records().find(r=>r.method==="turn/start").params;
-    assert.equal(thread.sandbox,"read-only");assert.equal(thread.approvalPolicy,"on-request");assert.deepEqual(turn.sandboxPolicy,{type:"readOnly",networkAccess:false});
-    await codexAppServer.request("fixture/approval",{request:{id:"approval-before",method:"item/commandExecution/requestApproval",params:{threadId:source.codex_session_id,turnId:source.codex_turn_id,itemId:"cmd",command:"touch file.txt",cwd:f.root}}});
-    await until(()=>f.records().some(r=>r.id==="approval-before"&&r.result));
-    assert.equal(f.records().find(r=>r.id==="approval-before"&&r.result).result.decision,"decline");
+    assert.equal(f.records().find(r=>r.method==="session/new")!.params.sandbox,"read-only");
+    f.acp.request(source.codex_session_id,"initial","echo hello");
+    await until(()=>f.records().some(r=>r.id==="initial" && r.result.decision==="decline"));
     await f.decision("om_question","handle");
-    await codexAppServer.request("fixture/approval",{request:{id:"whole-permissions",method:"item/permissions/requestApproval",params:{threadId:source.codex_session_id,turnId:source.codex_turn_id,itemId:"permissions",permissions:{network:{enabled:true}}}}});
-    await until(()=>f.records().some(r=>r.id==="whole-permissions"&&r.result));
-    assert.deepEqual(f.records().find(r=>r.id==="whole-permissions"&&r.result).result.permissions,{});
-    await codexAppServer.request("fixture/approval",{request:{id:"legacy-permissions",method:"execCommandApproval",params:{conversationId:source.codex_session_id,callId:"legacy",command:["touch","file.txt"],cwd:f.root}}});
-    await until(()=>f.records().some(r=>r.id==="legacy-permissions"&&r.result));
-    assert.equal(f.records().find(r=>r.id==="legacy-permissions"&&r.result).result,"decline");
-    const audits=fs.readFileSync(path.join(source.codex_task_dir,"codex.stdout.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line))
-      .filter(event=>event.method==="approval/decision").map(event=>event.params);
-    assert.equal(audits.find(a=>a.requestId==="approval-before"&&a.outcome==="rejected").reasonCode,"owner_assist_not_executable");
-    assert.equal(audits.find(a=>a.requestId==="whole-permissions"&&a.outcome==="rejected").reasonCode,"owner_assist_permission_bundle");
-    assert.equal(audits.find(a=>a.requestId==="legacy-permissions"&&a.outcome==="rejected").reasonCode,"owner_assist_legacy_protocol");
-    assert(audits.every(a=>a.outcome!=="rejected"||a.source==="policy"));
-    await f.decision("om_question","ignore");await f.complete("om_question","<lark-no-reply/>");
-    await f.start("om_direct",{mentions:[{id:{open_id:"ou_bot"}}]});
-    assert.equal(f.records().filter(r=>r.method==="thread/start").at(-1).params.sandbox,"danger-full-access");
-    await f.complete("om_direct");
-  }finally{await f.close();}
-});
-
-test("native declines without an application decision stay unknown and policy declines retain their cause",async()=>{
-  const f=fixture();try{
-    const source=await f.start();
-    await codexAppServer.request("fixture/approval",{request:{id:"policy-request",method:"item/commandExecution/requestApproval",params:{
-      threadId:source.codex_session_id,turnId:source.codex_turn_id,itemId:"policy-item",command:"echo private-fixture-value",cwd:f.root}}});
-    await until(()=>f.records().some(r=>r.id==="policy-request"&&r.result));
-    await codexAppServer.request("fixture/emit",{notifications:["policy-item","unknown-item","unknown-item"].map(id=>({
-      method:"item/completed",params:{threadId:source.codex_session_id,turnId:source.codex_turn_id,
-        item:{id,type:"commandExecution",status:"declined",command:"echo private-fixture-value"}}}))});
-    const events=()=>fs.readFileSync(path.join(source.codex_task_dir,"codex.stdout.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
-    await until(()=>events().filter(e=>e.method==="approval/decision"&&e.params.outcome==="declined").length===3);
-    const audits=events().filter(e=>e.method==="approval/decision").map(e=>e.params);
-    const known=audits.find(a=>a.outcome==="declined"&&a.itemId==="policy-item");
-    assert.equal(known.source,"policy");assert.equal(known.requestId,"policy-request");assert.equal(known.reasonCode,"owner_assist_not_executable");
-    for(const unknown of audits.filter(a=>a.outcome==="declined"&&a.itemId==="unknown-item")){
-      assert.equal(unknown.source,"native_unknown");assert.equal(unknown.requestId,null);
-      assert.equal(unknown.reasonCode,"native_declined_without_matching_decision");
-    }
-    assert.doesNotMatch(JSON.stringify(audits),/private-fixture-value|context_token|fixture-token/);
-    await f.decision("om_question","ignore");await f.complete("om_question","<lark-no-reply/>");
-    await codexAppServer.request("fixture/approval",{request:{id:"late-unmatched",method:"item/commandExecution/requestApproval",params:{
-      threadId:"thread-gone",turnId:"turn-gone",itemId:"late-item",command:"echo private-fixture-value",cwd:f.root}}});
-    await until(()=>f.records().some(r=>r.id==="late-unmatched"&&r.result?.decision==="decline"));
-    const ledger=fs.readFileSync(path.join(f.root,"tasks","execution-approval-audit.jsonl"),"utf8");
-    const late=ledger.trim().split("\n").map(line=>JSON.parse(line)).find(a=>a.requestId==="late-unmatched"&&a.outcome==="rejected");
-    assert.equal(late.source,"lifecycle");assert.equal(late.reasonCode,"inactive_or_mismatched_turn");
-    assert.equal(late.messageId,null);assert.equal(late.turnId,"turn-gone");
-    assert.doesNotMatch(ledger,/private-fixture-value|fixture-token/);
-  }finally{await f.close();}
-});
-
-test("a prior human rejection or expiry does not prevent a new alert from requesting approval",async()=>{
-  for(const expired of [false,true]){
-    const f=fixture();try{
-      const first=await f.start();await f.decision("om_question","handle");
-      const ask=(source:any,id:string)=>codexAppServer.request("fixture/approval",{request:{id,method:"item/commandExecution/requestApproval",params:{
-        threadId:source.codex_session_id,turnId:source.codex_turn_id,itemId:id,command:"echo readonly-check",cwd:f.root}}});
-      await ask(first,"first-request");
-      const pending=()=>f.runtime.store.db.prepare("SELECT * FROM lark_execution_approvals WHERE status='pending' AND card_message_id IS NOT NULL ORDER BY id DESC LIMIT 1").get() as any;
-      await until(()=>Boolean(pending()));const approval=pending();
-      if(expired)f.runtime.store.db.prepare("UPDATE lark_execution_approvals SET expires_at=? WHERE id=?").run("2000-01-01T00:00:00Z",approval.id);
-      assert.equal(decideLarkExecutionApprovalFromCard({token:approval.token,decision:"reject",operatorId:"ou_owner",messageId:approval.card_message_id}).ok,true);
-      const auditText=fs.readFileSync(path.join(first.codex_task_dir,"codex.stdout.jsonl"),"utf8");
-      const audit=auditText.trim().split("\n").map(line=>JSON.parse(line)).filter(e=>e.method==="approval/decision").map(e=>e.params);
-      assert(audit.some(a=>a.reasonCode===(expired?"approval_expired":"human_rejected")&&a.source===(expired?"timeout":"manual")));
-      await f.decision("om_question","handle",{reply:"本次申请未获授权。"});await f.complete("om_question","本次申请未获授权。");
-      const second=await f.start("om_new_alert",{content:"新的告警时间窗口，请核查当前错误"});await f.decision("om_new_alert","handle");
-      assert.equal(second.codex_session_id,first.codex_session_id);
-      const prompt=fs.readFileSync(path.join(second.codex_task_dir,"prompt.md"),"utf8");
-      assert.match(prompt,/历史拒绝只约束当时请求及明确拒绝的范围/);
-      assert.doesNotMatch(prompt,/lark_approval_plan|先登记审批/);
-      await ask(second,"second-request");await until(()=>pending()?.lark_message_id===second.id);
-      const next=pending();
-      assert.equal(decideLarkExecutionApprovalFromCard({token:next.token,decision:"approve-turn",operatorId:"ou_owner",messageId:next.card_message_id}).ok,true);
-      await until(()=>f.records().some(r=>r.id==="second-request"&&r.result?.decision==="accept"));
-      await f.decision("om_new_alert","handle",{reply:"新告警已核查。"});await f.complete("om_new_alert","新告警已核查。");
-    }finally{await f.close();}
-  }
-});
-
-test("pending native approvals are revoked on owner context, private handoff and group policy changes",async()=>{
-  for(const scenario of ["context","owner_required","off"]){
-    const f=fixture();try{
-      const source=await f.start();await f.decision("om_question","handle");
-      await codexAppServer.request("fixture/approval",{request:{id:"approval-pending",method:"item/commandExecution/requestApproval",params:{threadId:source.codex_session_id,turnId:source.codex_turn_id,itemId:"cmd",command:"touch file.txt",cwd:f.root}}});
-      await until(()=>Boolean(f.runtime.store.db.prepare("SELECT 1 FROM lark_execution_approvals WHERE status='pending'").get()));
-      const approval=f.runtime.store.db.prepare("SELECT * FROM lark_execution_approvals WHERE status='pending'").get() as any;
-      if(scenario==="context")ingestLarkEvent(f.event("om_stop",{sender_id:"ou_owner",mentions:[],content:"先不要执行，先补充依据"}));
-      else if(scenario==="owner_required")await f.decision("om_question","owner_required",{reply:"请本人确认"});
-      else assert.equal((await f.runtime.app.inject({method:"PATCH",url:"/v1/chats/oc_group/settings",headers:f.headers,payload:{ownerMentionAssistMode:"off"}})).statusCode,200);
-      assert.equal(ownerAssistMayExecute(source.id),false);
-      const accepted=decideLarkExecutionApprovalFromCard({token:approval.token,decision:"approve-turn",operatorId:"ou_owner",messageId:approval.card_message_id});
-      assert.equal(accepted.ok,false);
-      await until(()=>f.records().some(r=>r.id==="approval-pending"&&r.result));
-      assert.equal(f.records().find(r=>r.id==="approval-pending"&&r.result).result.decision,"decline");
-      await f.complete("om_question","<lark-no-reply/>");
-    }finally{await f.close();}
-  }
+    f.acp.request(source.codex_session_id,"whole","Request additional permissions");
+    await until(()=>f.records().some(r=>r.id==="whole" && r.result.decision==="decline"));
+  } finally {await f.close();}
 });
 
 test("owner context freezes pending host calls before they can execute after approval",async()=>{
@@ -645,7 +524,7 @@ test("exhausted delivery and restart retain reviewable drafts and restart privat
     reconcileOwnerMentionAssists();item=ownerAssistRow(source.id)!;
     assert.equal(item.status,"needs_owner");assert.equal(item.manual_approved,0);assert.equal(item.notified,0);assert.match(item.draft,/reviewed draft/);
     await retryOwnerAssistNotifications();assert.equal(ownerAssistRow(source.id)?.notified,1);
-    assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+    assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
   }finally{await f.close();}
 });
 
@@ -690,39 +569,6 @@ test("off then on does not revive the old handling decision without a fresh mode
   }finally{await f.close();}
 });
 
-test("backend turn permission remains scoped to the original turn and still checks the refreshed owner decision",async()=>{
-  const f=fixture();try{
-    const source=await f.start();await f.decision("om_question","handle");
-    const request=(id:string)=>codexAppServer.request("fixture/approval",{request:{id,method:"item/commandExecution/requestApproval",params:{threadId:source.codex_session_id,turnId:source.codex_turn_id,itemId:id,command:"node check-original-task.mjs",cwd:f.root}}});
-    await request("command-A");await until(()=>Boolean(f.runtime.store.db.prepare("SELECT 1 FROM lark_execution_approvals WHERE status='pending'").get()));
-    const approval=f.runtime.store.db.prepare("SELECT * FROM lark_execution_approvals WHERE status='pending'").get() as any;
-    assert.equal(decideLarkExecutionApprovalFromCard({token:approval.token,decision:"approve-turn",operatorId:"ou_owner",messageId:approval.card_message_id}).ok,true);
-    await until(()=>f.records().some(r=>r.id==="command-A"&&r.result));
-    ingestLarkEvent(f.event("om_ownerfacts",{sender_id:"ou_owner",mentions:[],content:"补充一个事实，仍核查原任务"}));
-    await request("command-B-before-review");await until(()=>f.records().some(r=>r.id==="command-B-before-review"&&r.result));
-    assert.equal(f.records().find(r=>r.id==="command-B-before-review"&&r.result).result.decision,"decline");
-    assert.equal((await f.decision("om_question","handle")).state,"owner_context_updated");
-    assert.equal((await f.decision("om_question","handle")).state,"handle");
-    await request("command-B-refreshed");await until(()=>f.records().some(r=>r.id==="command-B-refreshed"&&r.result));
-    assert.equal(f.records().find(r=>r.id==="command-B-refreshed"&&r.result).result.decision,"accept");
-    assert.equal((f.runtime.store.db.prepare("SELECT count(*) n FROM lark_execution_approvals WHERE status='pending'").get() as any).n,0);
-    assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
-    await f.decision("om_question","ignore");await f.complete("om_question","<lark-no-reply/>");
-  }finally{await f.close();}
-});
-
-test("a legacy callback from an earlier owner-assist turn cannot borrow the next turn on the reused thread",async()=>{
-  const f=fixture();try{
-    const first=await f.start();await f.decision("om_question","ignore");await f.complete("om_question","<lark-no-reply/>");
-    const next=await f.start("om_next");assert.equal(first.codex_session_id,next.codex_session_id);assert.notEqual(first.codex_turn_id,next.codex_turn_id);
-    await f.decision("om_next","handle");
-    await codexAppServer.request("fixture/approval",{request:{id:"old-turn-callback",method:"execCommandApproval",params:{conversationId:first.codex_session_id,callId:"old-command",command:["touch","old-task.txt"],cwd:f.root}}});
-    await until(()=>f.records().some(r=>r.id==="old-turn-callback"&&r.result));assert.equal(f.records().find(r=>r.id==="old-turn-callback"&&r.result).result,"decline");
-    assert.equal((f.runtime.store.db.prepare("SELECT count(*) n FROM lark_execution_approvals WHERE status='pending'").get() as any).n,0);
-    await f.decision("om_next","ignore");await f.complete("om_next","<lark-no-reply/>");
-  }finally{await f.close();}
-});
-
 test("off then on cannot silently resume undelivered automatic or human-confirmed text after the native turn ends",async()=>{
   for(const manual of [false,true]){
     const f=fixture();try{
@@ -738,7 +584,7 @@ test("off then on cannot silently resume undelivered automatic or human-confirme
       for(const enabled of [false,true])assert.equal((await f.runtime.app.inject({method:"PATCH",url:"/v1/settings",headers:f.headers,payload:{ownerMentionAssistEnabled:enabled}})).statusCode,200);
       assert.equal(ownerAssistRow(source.id)?.status,"needs_owner");assert.equal(ownerAssistRow(source.id)?.manual_approved,0);
       f.failText(false);f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='1970-01-01' WHERE id=?").run(source.id);retryPendingLarkTextReplies();
-      assert.deepEqual(f.sent,[]);assert.equal(f.records().filter(r=>r.method==="turn/start").length,1);
+      assert.deepEqual(f.sent,[]);assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
     }finally{await f.close();}
   }
 });

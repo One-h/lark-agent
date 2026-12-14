@@ -1,5 +1,5 @@
 
-import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { unicodeSafePrefix } from "./unicode.js";
 import { unavailableEngineImages, type EngineImage } from "./executionEngines.js";
 import type { LarkMessageRow } from "./context.js";
 export type LarkReferencedFile = {

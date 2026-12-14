@@ -1,9 +1,5 @@
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CodexAppServerClient } from "@lark-agent/adapter-codex-app-server";
 import { configuredNativeAcpEngines, listenRetainedExecutionHost, retainedForegroundMcpBearer, retainedTaskMcpBearer } from "@lark-agent/conversation-runtime";
-import { createTaskCodexEngine, createTaskRestrictedCodexPool } from "./taskCodexEngine.js";
 
 const socketPath = process.env.LARK_AGENT_ENGINE_HOST_SOCKET;
 const workspace = process.env.LARK_AGENT_WORKSPACE_ROOT;
@@ -12,14 +8,6 @@ delete process.env.LARK_AGENT_ENGINE_HOST_TOKEN;
 if (!socketPath || !workspace || !token) throw new Error("Set the private engine socket, control token, and workspace");
 const engines = configuredNativeAcpEngines(process.env, id => console.warn("Engine host launcher unavailable:", id));
 const tasksEnabled = process.env.LARK_AGENT_TASK_ORCHESTRATION === "1";
-const taskSocket = process.env.LARK_AGENT_TASK_CODEX_APP_SERVER_SOCKET;
-const foregroundSocket = process.env.LARK_AGENT_CODEX_APP_SERVER_SOCKET;
-const socketTarget = (socket: string) => {
-  try { return realpathSync(socket); } catch { return resolve(socket); }
-};
-if (tasksEnabled && taskSocket && foregroundSocket && socketTarget(taskSocket) === socketTarget(foregroundSocket)) {
-  throw new Error("Task Codex requires an App Server socket separate from foreground Codex");
-}
 function foregroundRuntimeUrl(value: string | undefined): string | undefined {
   if (!value) return;
   try {
@@ -38,32 +26,6 @@ const taskMcpServer = runtimeUrl ? {
   env: [{ name: "LARK_AGENT_RUNTIME_URL", value: runtimeUrl },
     { name: "LARK_AGENT_MCP_TOKEN", value: retainedTaskMcpBearer(token) }]
 } : undefined;
-const taskCodexMcpConfig = taskMcpServer ? [
-  `mcp_servers.lark_tools.command=${JSON.stringify(taskMcpServer.command)}`,
-  `mcp_servers.lark_tools.args=${JSON.stringify(taskMcpServer.args)}`,
-  'mcp_servers.lark_tools.env_vars=["LARK_AGENT_RUNTIME_URL","LARK_AGENT_MCP_TOKEN"]',
-  "mcp_servers.lark_tools.startup_timeout_sec=10",
-  "mcp_servers.lark_tools.tool_timeout_sec=1200"
-] : [];
-const taskCodexEnvironment = () => {
-  const env = { ...process.env };
-  delete env.LARK_AGENT_RUNTIME_TOKEN;
-  delete env.LARK_AGENT_MCP_TOKEN;
-  delete env.LARK_AGENT_HOST_TOKEN;
-  if (taskMcpServer && runtimeUrl) {
-    env.LARK_AGENT_RUNTIME_URL = runtimeUrl;
-    env.LARK_AGENT_MCP_TOKEN = retainedTaskMcpBearer(token);
-  }
-  return env;
-};
-const codex = tasksEnabled ? new CodexAppServerClient(() => workspace, {
-  socketPath: taskSocket, env: taskCodexEnvironment,
-  ...(taskCodexMcpConfig.length ? { config: () => taskCodexMcpConfig } : {})
-}) : undefined;
-const restrictedCodex = tasksEnabled ? createTaskRestrictedCodexPool(taskCodexEnvironment, taskCodexMcpConfig) : undefined;
-const taskCodexModels = (process.env.LARK_AGENT_TASK_CODEX_MODELS ?? "").split(",").map(id => id.trim()).filter(Boolean);
-if (codex) engines.push(createTaskCodexEngine(codex,
-  taskCodexModels, restrictedCodex, Boolean(taskMcpServer), taskCodexModels.length === 0));
 if (!engines.length) throw new Error("No engine host launchers are configured");
 
 let taskWorkspaces: unknown = [];
@@ -96,7 +58,7 @@ function close() {
     return;
   }
   closing = true;
-  void host.close().catch(() => { process.exitCode = 1; }).finally(() => { codex?.stop(); restrictedCodex?.close(); });
+  void host.close().catch(() => { process.exitCode = 1; });
 }
 process.on("SIGTERM", close);
 process.on("SIGINT", close);

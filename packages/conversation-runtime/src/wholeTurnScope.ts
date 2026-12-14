@@ -109,9 +109,15 @@ function readScope(command: string, cwd: string | null, botReadScope = false): s
 }
 
 // Only named, bounded service reads may request an additional grant.
+function scopedCommand(input: TurnApprovalInput): string {
+  if (!input.nativeEngineId) return input.operation;
+  const commands = commandPolicyInputs(input.operation, input.nativeEngineId);
+  return commands.length === 1 ? commands[0] : "";
+}
+
 export function supplementalReadScope(input: TurnApprovalInput): string | undefined {
   if (!input.readOnlyWholeTask || input.operationKind !== "command") return;
-  const key = readScope(input.operation, input.cwd, true);
+  const key = readScope(scopedCommand(input), input.cwd, true);
   if (!key) return;
   const parts = JSON.parse(key) as unknown[];
   if (parts[0] === "kubectl") {
@@ -129,12 +135,12 @@ export function supplementalReadScope(input: TurnApprovalInput): string | undefi
 }
 
 export function hasWholeTurnReadScope(input: TurnApprovalInput): boolean {
-  return input.operationKind === "command" && readScope(input.operation, input.cwd) !== undefined;
+  return input.operationKind === "command" && readScope(scopedCommand(input), input.cwd) !== undefined;
 }
 
 export function boundedReadNamespace(input: TurnApprovalInput): string | undefined {
   if (input.operationKind !== "command") return;
-  const key = readScope(input.operation, input.cwd, true);
+  const key = readScope(scopedCommand(input), input.cwd, true);
   if (!key) return;
   const parts = JSON.parse(key) as unknown[];
   if (parts[0] === "kubectl") {
@@ -169,7 +175,7 @@ export function wholeTurnScope(first: TurnApprovalInput, plan?: ApprovalPlan, re
   if (first.readOnlyWholeTask) plan = boundedReadApprovalPlan(plan);
   const initial = { operation: first.operation, cwd: first.cwd, kind: first.operationKind };
   const reads = [initial, ...(plan?.steps.filter(step => step.effect === "read") ?? [])]
-    .flatMap(step => step.kind === "command" ? [{ key: readScope(step.operation, step.cwd, first.readOnlyWholeTask), cwd: step.cwd }] : [])
+    .flatMap(step => step.kind === "command" ? [{ key: readScope(step === initial ? scopedCommand(first) : step.operation, step.cwd, first.readOnlyWholeTask), cwd: step.cwd }] : [])
     .filter(step => step.key !== undefined);
   return (candidate: TurnApprovalInput, manual = false): boolean => {
     if (candidate.messageId !== first.messageId || candidate.senderId !== first.senderId || candidate.turnId !== first.turnId
@@ -182,7 +188,7 @@ export function wholeTurnScope(first: TurnApprovalInput, plan?: ApprovalPlan, re
     if (candidate.operationKind === initial.kind && candidate.operation === initial.operation && candidate.cwd === initial.cwd) return true;
     if (plan && planCoversOperation(plan, candidate)) return true;
     if (candidate.operationKind !== "command") return false;
-    const key = readScope(candidate.operation, candidate.cwd, first.readOnlyWholeTask);
+    const key = readScope(scopedCommand(candidate), candidate.cwd, first.readOnlyWholeTask);
     return key !== undefined && reads.some(step => step.key === key && step.cwd === candidate.cwd);
   };
 }

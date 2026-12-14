@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
-import { larkCodexAppServerStatus } from "@lark-agent/conversation-runtime";
+import { larkExecutionStatus } from "@lark-agent/conversation-runtime";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { replaceStickersFromBundle } from "../stickerBundleImport.js";
 
@@ -36,7 +36,7 @@ export function mountStickerLibraryPlugin({ app, store, dataDirectory, authentic
     try {
       return await replaceStickersFromBundle({
         db: store.db, databasePath, bundleDirectory: directory,
-        ensureIdle: () => { if (larkCodexAppServerStatus().activeTurns > 0) throw new Error("Wait for active Codex turns before replacing stickers"); }
+        ensureIdle: () => { if (larkExecutionStatus().activeTurns > 0) throw new Error("Wait for active Codex turns before replacing stickers"); }
       });
     } catch (error) {
       return reply.code(409).send({ code: "STICKER_IMPORT_FAILED", message: error instanceof Error ? error.message : String(error) });

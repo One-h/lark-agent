@@ -16,7 +16,7 @@ const engines = ["codex", "claude", "dsh", "opencode", "agy"];
 const origin: TaskOrigin = { messageId: 1, chatId: "chat", senderId: "requester", trusted: true, policy: "policy" };
 type Native = {
   engineId: string; status: { state: string; diagnostic?: unknown; sessionId?: string; result?: { status: string; text: string } };
-  inputs: { id: string; state: string }[]; approvals: { id: string; operation?: { engineId: string; text: string; cwd: string } }[];
+  inputs: { id: string; state: string }[]; approvals: { id: string; inputId?: string; operation?: { engineId: string; text: string; cwd: string } }[];
 };
 
 function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boolean; artifacts?: boolean; handoffProgress?: string[]; issues?: string[];
@@ -899,4 +899,27 @@ test("old pending sends keep the original anchor on migration and never resend",
   await tick(f);
   assert.deepEqual(f.targets, [1]);
   assert.deepEqual(f.readTargets, [1]);
+});
+
+test("a lost steer receipt and simultaneous Worker approval use the accepted source only", async t => {
+  const seen: number[] = [];
+  const f = fixture(t, { approve: async () => {
+    seen.push(f.service.workerTurn(String(f.starts[0].id))!.sourceId);
+    return true;
+  } });
+  const task = await f.service.command(origin, dispatch, approved);
+  await tick(f);
+  const job = String(f.starts[0].id);
+  await f.service.command({ ...origin, messageId: 2 }, { action: "follow_up", taskId: taskId(task),
+    expectedRevision: f.revision(taskId(task)), text: "change target", expandsScope: false }, approved);
+  f.loseSteer();
+  await tick(f);
+  const snapshot = f.native.get(job)!;
+  const operation = {engineId:snapshot.engineId,cwd:f.dir,text:"read"};
+  snapshot.approvals.push({id:"new",inputId:snapshot.inputs[0].id,operation},{id:"stale",operation});
+  await tick(f);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen,[2]);
+  assert.equal(f.answers.find(a => a.requestId === "new")?.allow,true);
+  assert.equal(f.answers.find(a => a.requestId === "stale")?.allow,false);
 });

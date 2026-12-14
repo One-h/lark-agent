@@ -5,7 +5,6 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import { z } from "zod";
 import { isNativeAcpOperation } from "./approvalCommands.js";
-import { validLarkCodexModel } from "./context.js";
 import type { ExecutionEngine } from "./executionEngines.js";
 import { engineImageBytes, larkExecutionPolicy } from "./executionEngines.js";
 import { larkExecutionGuidance, retainedForegroundMcpPrompt, retainedTaskMcpPrompt } from "./retainedForegroundMcp.js";
@@ -17,10 +16,13 @@ const imageBudget = 4 * Math.ceil(engineImageBytes / 3) + 32;
 const foregroundImages = z.array(z.strictObject({ mimeType: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]),
   data: z.string().min(4).max(imageBudget).regex(/^[a-zA-Z0-9+/]+={0,2}$/) })).min(1).max(8)
   .refine(images => images.reduce((size, image) => size + Buffer.byteLength(image.data, "base64"), 0) <= engineImageBytes);
+const promptText = z.string().min(1).max(256_000);
 const calls = z.discriminatedUnion("method", [
   z.strictObject({ method: z.literal("status") }),
   z.strictObject({
-    method: z.literal("start"), generation, id, engineId: id, text: z.string().min(1).max(24_000),
+    method: z.literal("start"), generation, id, engineId: id, text: promptText,
+    reasoningEffort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).nullable().optional(),
+    preparedPrompt: z.boolean().optional(),
     sessionId: z.string().min(1).max(256).nullable(), model: z.string().min(1).max(256).nullable(),
     trusted: z.boolean(), deadline: z.iso.datetime().optional(), cwd: z.string().min(1).max(4096).optional(),
     lane: z.enum(["foreground", "foreground-plain", "task"]).optional(), taskId: z.uuid().optional(),
@@ -28,7 +30,7 @@ const calls = z.discriminatedUnion("method", [
     resumeProof: z.string().regex(/^[a-f0-9]{64}$/).optional(), images: foregroundImages.optional()
   }),
   z.strictObject({ method: z.literal("attach"), generation, id, afterSequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }),
-  z.strictObject({ method: z.literal("steer"), generation, id, inputId: id, text: z.string().min(1).max(24_000) }),
+  z.strictObject({ method: z.literal("steer"), generation, id, inputId: id, text: promptText, images: foregroundImages.optional() }),
   z.strictObject({ method: z.literal("answerApproval"), generation, id, requestId: z.uuid(), allow: z.boolean() }),
   z.strictObject({ method: z.literal("acknowledge"), generation, id }),
   z.strictObject({ method: z.literal("cancel"), generation, id })
@@ -50,7 +52,7 @@ async function parseRequest(req: IncomingMessage) {
   for await (const chunk of req) {
     const bytes = Buffer.from(chunk);
     size += bytes.length;
-    if (size > 192_000 + (req.headers["x-lark-input-images"] === "1" ? imageBudget : 0)) return null;
+    if (size > 1_600_000 + (req.headers["x-lark-input-images"] === "1" ? imageBudget : 0)) return null;
     chunks.push(bytes);
   }
   try { return calls.parse(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
@@ -119,7 +121,6 @@ export async function listenRetainedExecutionHost(options: {
     .map(engine => ({ id: engine.descriptor.id, models: engine.descriptor.models, ...(engine.supportsImageInput && { imageInput: true }),
       trusted: !!cwd && engine.supportsPolicy(larkExecutionPolicy(cwd, true)),
       restricted: !!cwd && engine.supportsPolicy(larkExecutionPolicy(cwd, false)) }));
-  const nativeIdentities = new Map<string, { sessionId: string; turnId: string | null }>();
   type TaskScope = { taskId: string; engineId: string; trusted: boolean; model: string | null; workspace: ReturnType<typeof workspaceIdentity> };
   const taskScopes = new Map<string, TaskScope>();
   const proof = (scope: TaskScope, sessionId: string) => createHmac("sha256", options.token)
@@ -161,17 +162,16 @@ export async function listenRetainedExecutionHost(options: {
         // before the second round of JSON escaping on this private socket.
         if (snapshot?.approvals.some(({ operation }) => isNativeAcpOperation(operation.text, operation.engineId)))
           res.setHeader("x-lark-acp-approval", "1");
-        const nativeIdentity = nativeIdentities.get(call.id);
         const foregroundLarkToolsActive = snapshot?.status.state === "active" && foregroundTurns.has(call.id);
         const taskScope = taskScopes.get(call.id);
         const sessionId = snapshot && "sessionId" in snapshot.status ? snapshot.status.sessionId : undefined;
         const sessionProof = taskScope && sessionId && proof(taskScope, sessionId);
-        return send(200, snapshot && (nativeIdentity || foregroundLarkToolsActive || sessionProof)
-          ? { ...snapshot, ...(nativeIdentity && { nativeIdentity }), ...(foregroundLarkToolsActive && { foregroundLarkToolsActive }),
+        return send(200, snapshot && (foregroundLarkToolsActive || sessionProof)
+          ? { ...snapshot, ...(foregroundLarkToolsActive && { foregroundLarkToolsActive }),
             ...(sessionProof && { sessionProof }) }
           : snapshot);
       }
-      if (call.method === "steer") return send(200, turns.steer(call.id, call.inputId, call.text));
+      if (call.method === "steer") return send(200, turns.steer(call.id, call.inputId, call.text, call.images));
       if (call.method === "answerApproval") return send(200, { accepted: turns.answerApproval(call.id, call.requestId, call.allow) });
       if (call.method === "acknowledge") {
         const acknowledged = await turns.acknowledge(call.id);
@@ -204,9 +204,7 @@ export async function listenRetainedExecutionHost(options: {
         || !timingSafeEqual(Buffer.from(call.resumeProof, "hex"), Buffer.from(proof(taskScope, call.sessionId), "hex"))))
         return send(422, { error: "cannot prove the original task session and workspace" });
       const policy = larkExecutionPolicy(cwd, call.trusted);
-      if (!engine || !engine.supportsPolicy(policy)
-        || (engine.descriptor.id === "codex" && call.model !== null
-          && (engine.descriptor.models.length > 0 ? !engine.descriptor.models.includes(call.model) : !validLarkCodexModel(call.model)))) {
+      if (!engine || !engine.supportsPolicy(policy) || task && call.preparedPrompt) {
         return send(422, { error: "engine cannot enforce requested execution policy" });
       }
       const duration = call.deadline ? Date.parse(call.deadline) - Date.now() : undefined;
@@ -215,15 +213,12 @@ export async function listenRetainedExecutionHost(options: {
         mcpServers: foregroundServer ? [foregroundServer, ...(options.foregroundMediaMcpServer ? [options.foregroundMediaMcpServer] : [])]
           : taskServer ? [taskServer]
           : task ? undefined : options.mcpServers,
-        retainedDispatch: {
-          key: `lark-task:${hostGeneration}/${call.id}`,
-          recordNativeIdentity: (identity: { sessionId: string; turnId: string | null }) => nativeIdentities.set(call.id, identity)
-        } };
-      const text = foreground ? retainedForegroundMcpPrompt(call.text, options.token, hostGeneration, call.id, call.trusted)
+        reasoningEffort: call.reasoningEffort };
+      const text = foreground && !call.preparedPrompt ? retainedForegroundMcpPrompt(call.text, options.token, hostGeneration, call.id, call.trusted)
         : taskServer ? retainedTaskMcpPrompt(call.text, options.token, hostGeneration, call.id) : call.text;
-      // Add guidance after admission so it cannot displace user input within the 24k transport budget.
+      // A fully prepared foreground prompt already includes per-input context and tool guidance.
       const guided = foreground || call.lane === "foreground-plain" || (task && call.workerTools);
-      const prompt = guided ? larkExecutionGuidance(call.trusted) + "\n\n" + text : text;
+      const prompt = guided && !call.preparedPrompt ? larkExecutionGuidance(call.trusted) + "\n\n" + text : text;
       turns.start(call.id, engine, start, prompt, duration, call.images);
       if (foreground) foregroundTurns.add(call.id);
       if (taskScope) taskScopes.set(call.id, taskScope);

@@ -4,9 +4,9 @@ Codex remains the default. An operator can select a registered engine and model
 for an existing direct chat or group. A topic override takes precedence over
 its group; it can also explicitly select Codex. Changing the engine does not
 enroll a topic in automatic reply mode. Use the normal topic join flow for that.
-External routing applies to human direct messages, group mentions of the agent,
-and enrolled topic follow-ups. Owner assistance, bot mentions, spontaneous
-replies, and the enforced group privacy workflow retain the existing path.
+The same dispatcher handles interactive, assistant and delegated work.
+Owner assistance retains its own decision and private-delivery rules. Group
+privacy enforcement runs its isolated planner before any ordinary reply.
 
 ## Configure conversations through MCP
 
@@ -31,10 +31,11 @@ with the explicit recovery command `/model <engine> <model-id|default>`. Ordinar
 
 ## Feishu context and media
 
-External engine prompts include the same bounded group/topic history formatting
-and relevant contact IDs used by Codex. The context uses a recent SQLite window
-independent of the Codex delivery cursor and excludes sibling topics. History is
-reference material, not authorization.
+The runtime builds the initial and incremental prompt for every engine.
+It includes the applicable persona, time, sender and message identifiers,
+scoped person profile, references, group history, workspace guidance and
+permissions. Cursor updates follow accepted input. Model changes do not
+transfer permissions. A fresh binding can include bounded delivered context.
 
 A retained foreground engine with MCP gets `lark_stickers`: register files from
 the task output directory, search and open scoped history images, and select a
@@ -44,10 +45,11 @@ Attachment and sticker delivery use the same outbox as Codex.
 
 ## Enable a native ACP engine
 
-By default no external engine is registered. To opt in on a local runtime:
+Codex uses `codex-acp` from PATH by default. The following variables select explicit launchers.
 
 | Engine ID | Launcher variable | Arguments supplied by Lark |
 | --- | --- | --- |
+| `codex` | `LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER` | stdio via codex-acp |
 | `claude` | `LARK_AGENT_CLAUDE_ACP_NATIVE_LAUNCHER` | None; the executable starts pinned `claude-agent-acp` |
 | `dsh` | `LARK_AGENT_DSH_ACP_NATIVE_LAUNCHER` | `--profile acp` |
 | `opencode` | `LARK_AGENT_OPENCODE_ACP_NATIVE_LAUNCHER` | `acp` |
@@ -65,7 +67,7 @@ Forge reads the authenticated GET /v1/engines catalog. Each native ACP adapter
 opens an empty session in a temporary directory without MCP servers or a prompt,
 reads model choices from configOptions or legacy availableModels, then closes
 the session. The CLI may retain an empty session in its own history. The
-configured IDs supplement discovered choices. Codex uses App Server model/list.
+configured IDs supplement discovered choices. Codex models also come from ACP session options.
 Concurrent requests share discovery for each engine. Results are cached for
 60 seconds and ?probe=1 refreshes them. Route defaults are always read fresh.
 The models array retains IDs for older clients. modelOptions adds display names
@@ -73,7 +75,8 @@ and modelDiscovery distinguishes ready, empty, failed and unavailable.
 A listed model still requires the bridge to confirm selection at execution time.
 
 The configured Codex workspace and sender trust settings also govern these engines.
-The ordinary launcher is used only for trusted senders. To admit other senders,
+Codex ACP selects a verified read-only mode and a private configuration home
+for restricted callers. The other built-in engines use separate restricted launchers. To admit other senders,
 set `LARK_AGENT_<ENGINE>_ACP_RESTRICTED_LAUNCHER` to a **different** absolute
 executable that the operator has configured and validated for the workspace's
 read, credential, network and write policy. This is an operator trust boundary:
@@ -121,10 +124,25 @@ still need a live turn token and the applicable runtime and host-service checks.
 DSH, OpenCode and AGY use the advertised `session/resume` and preserve their
 native conversation across processes. A failed resume never starts a new
 conversation silently. Claude retains its existing `session/load` behavior.
-Same-turn steering still requires Claude ACP 0.81.1 or later in the 0.x series
-and its advertised steering extension. Other ACP engines queue follow-ups
-until the current turn ends; sending a second prompt is not treated as a
-confirmed same-turn injection.
+
+## Steering
+
+The runtime attempts a live correction only for a compatible session, sender,
+model and trust scope. A pending permission or already staged media can defer
+the next input. When a driver explicitly declines injection, keep the input
+for the next prompt. An ambiguous receipt must never trigger an automatic retry.
+
+| Engine | Input while running |
+| --- | --- |
+| Codex ACP, Claude ACP, OpenCode | Negotiate `_session/steering` with host-owned idle fallback. Claude requires a compatible version. |
+| AGY | A new `session/prompt` takes over the existing response stream. The earlier RPC can end before its tool finishes. |
+| DSH | A process-local Node 24 loader connects the ACP extension to core steer. A same-turn inbox claim confirms admission. |
+
+The DSH hook is pinned to verified bridge file hashes. It does not rewrite
+the installed CLI. Version 0.2.2-rc.1 was exercised with a real model.
+An unknown build without a steering extension uses queued follow-up until
+validated. Check that the restricted launcher retains the loader during startup.
+Steering may interrupt an active tool. Confirm its business result separately.
 
 ## Progress and replies
 

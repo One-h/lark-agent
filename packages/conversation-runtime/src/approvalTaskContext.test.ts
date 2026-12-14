@@ -8,7 +8,7 @@ import { configureConversationRuntime, setAppSettingValue } from "./context.js";
 import { loadApprovalDirectQuote, loadApprovalTaskContext, formatApprovalTaskContext } from "./approvalTaskContext.js";
 import { configureTurnApprovalReviewer, reviewLarkTurnAutoApproval, stopLarkTurnAutoApprovalReviews } from "./turnAutoApproval.js";
 import { turnApprovalModelPrompt } from "./turnApprovalReviewer.js";
-import { serializeCodexAppServerMessage } from "@lark-agent/adapter-codex-app-server";
+import { serializeRpcMessage } from "./unicode.js";
 
 test("approval background is bounded, chronological and isolated by person, chat, thread, topic and time", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-approval-background-"));
@@ -59,6 +59,6 @@ test("approval background is bounded, chronological and isolated by person, chat
     const bounded = loadApprovalTaskContext(store.db, 20, "ou_sender");
     assert.equal(bounded.length, 6);
     assert.ok(bounded.reduce((n, row) => n + row.request.length + row.result.length, 0) <= 2400);
-    assert.doesNotThrow(() => serializeCodexAppServerMessage({ context: bounded }));
+    assert.doesNotThrow(() => serializeRpcMessage({ context: bounded }));
   } finally { stopLarkTurnAutoApprovalReviews(); configureTurnApprovalReviewer(); store.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });

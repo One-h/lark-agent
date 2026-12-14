@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import path from "node:path";
 import { config, appSettingValue, db, nowIso, validLarkCodexModel } from "./context.js";
-import { defaultTurnApprovalPrompt, reviewTurnWithCodex, wholeTaskIntent } from "./turnApprovalReviewer.js";
+import { defaultTurnApprovalPrompt, reviewTurnWithConfiguredAcp, wholeTaskIntent } from "./turnApprovalReviewer.js";
 import { queueTurnAutoApprovalNotification } from "./turnApprovalNotifications.js";
 import { commandPolicyInputs, executesDeploymentScript, isNativeAcpOperation, requiresManualCliApproval } from "./approvalCommands.js";
 import { loadApprovalDirectQuote, loadApprovalTaskContext, type ApprovalTaskContext } from "./approvalTaskContext.js";
@@ -74,10 +74,10 @@ export type TurnApprovalDecision = {
 
 type RefreshApprovalInput = () => (TurnApprovalInput & { requestId: string | number }) | undefined;
 const reviews = new WeakMap<Database.Database, Map<AbortController, string>>();
-let reviewer: TurnApprovalReviewer = reviewTurnWithCodex;
+let reviewer: TurnApprovalReviewer = reviewTurnWithConfiguredAcp;
 
 export function configureTurnApprovalReviewer(value?: TurnApprovalReviewer): void {
-  reviewer = value ?? reviewTurnWithCodex;
+  reviewer = value ?? reviewTurnWithConfiguredAcp;
 }
 
 export function turnAutoApprovalEnabled(): boolean {
@@ -253,7 +253,7 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
   }
   try {
     const judge = async (candidate: TurnApprovalInput) => {
-      const judged = await (options.reviewer ?? reviewTurnWithCodex)(candidate, history.slice(0, 3), options.signal ?? new AbortController().signal, model, prompt);
+      const judged = await (options.reviewer ?? reviewTurnWithConfiguredAcp)(candidate, history.slice(0, 3), options.signal ?? new AbortController().signal, model, prompt);
       if (!["approve_turn", "approve_once", "manual"].includes(judged.decision) || typeof judged.reason !== "string" || !judged.reason.trim()) throw new Error("Invalid approval reviewer result");
       return judged;
     };

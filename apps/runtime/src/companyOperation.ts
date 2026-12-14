@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { resolveCodexExecutable } from "@lark-agent/adapter-codex-app-server";
+import { resolveCodexExecutable } from "./codexSandboxExecutable.js";
 import { filesystemProfile, privateProcessEnvironment } from "./privacyIsolation.js";
 function sandboxCommand(file:string,args:string[],root:string,control:string):Promise<{output:string;code:number|null;reason:string}>{
   return new Promise(resolve=>{

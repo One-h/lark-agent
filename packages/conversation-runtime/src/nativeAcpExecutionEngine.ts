@@ -1,3 +1,4 @@
+import { codexApproval, codexEnvironment, findExecutable } from "./codexAcp.js";
 import { spawn } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import path from "node:path";
@@ -6,7 +7,7 @@ import { tmpdir } from "node:os";
 import { AcpExecutionError, agyFailureNotice, classifyAcpError, type AcpFailure } from "./acpFailure.js";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type LoadSessionResponse, type NewSessionResponse, type PromptResponse, type ResumeSessionResponse, type SetSessionConfigOptionResponse, type ToolKind } from "@agentclientprotocol/sdk";
-import { builtinAcpDialects, createGenericAcpDialect, type AcpDialect } from "./acpDialects.js";
+import { builtinAcpDialects, createGenericAcpDialect, type AcpDialect, type NativeAcpEngineId } from "./acpDialects.js";
 import { unavailableEngineImages, type AdapterCapabilities, type AdapterCapabilityModes, type EngineImage, type EngineModelOption, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionReasoningEffort, type ExecutionWorkStage, type LarkExecutionPolicy } from "./executionEngines.js";
 import { normalizeReasoningEffort, reasoningEffortPromptDirective, stageUniversalImages } from "./universalCapabilities.js";
 
@@ -33,9 +34,9 @@ function sessionModels(session: NewSessionResponse | LoadSessionResponse | Resum
     ? [{ id: row.modelId, displayName: typeof row.name === "string" ? row.name : row.modelId }] : []);
 }
 
-function unsafeMode(options: ConfigOptions | null | undefined) {
+function unsafeMode(options: ConfigOptions | null | undefined, expected: string) {
   const modes = selectors(options, "mode");
-  return modes.length > 1 || modes.some(mode => mode.type !== "select" || mode.currentValue !== "default");
+  return modes.length > 1 || modes.some(mode => mode.type !== "select" || mode.currentValue !== expected);
 }
 function confirmedModel(engine: string, requested: string, actual: string, options: ConfigOptions): boolean {
   if (actual === requested) return true;
@@ -46,25 +47,12 @@ function confirmedModel(engine: string, requested: string, actual: string, optio
   return levels.length === 1 && level?.type === "select" && !!level.currentValue
     && requested === actual + "-" + level.currentValue;
 }
-const profiles = {
-  claude: { label: "Claude Code", args: [], env: ["CLAUDE_CONFIG_DIR"] },
-  dsh: { label: "DeepSeek Harness", args: ["--profile", "acp"], env: ["DSH_HOME"] },
-  opencode: { label: "OpenCode", args: ["acp"], env: ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] },
-  agy: { label: "Antigravity CLI", args: ["acp", "--disable-telemetry"], env: [] }
-} as const;
-export type NativeAcpEngineId = keyof typeof profiles;
-
+export type { NativeAcpEngineId };
 function workStage(kind: ToolKind | null | undefined): ExecutionWorkStage {
   if (kind === "read" || kind === "execute" || kind === "search") return kind;
   if (kind === "fetch") return "search";
   if (kind === "edit" || kind === "move" || kind === "delete") return "change";
   return "other";
-}
-
-function supportsOwnedClaudeSteering(version: string | undefined): boolean {
-  const [, minor, patch] = /^0\.(\d+)\.(\d+)$/.exec(version ?? "") ?? [];
-  // 0.81.1 keeps the prompt pending until the injected message has a result.
-  return Number(minor) > 81 || Number(minor) === 81 && Number(patch) >= 1;
 }
 
 function supportsNativeAcpPolicy(policy: LarkExecutionPolicy): boolean {
@@ -107,20 +95,23 @@ function permissionOperation(engineId: string, tool: PermissionTool, knownName?:
 
 export function createAcpExecutionEngine(
   dialect: AcpDialect,
-  options: { launcher: string; models: string[]; restrictedLauncher?: string }
+  options: { launcher: string; models: string[]; restrictedLauncher?: string; codexPath?: string; privateEnvironment?: NodeJS.ProcessEnv }
 ): ExecutionEngine {
   const engineId = dialect.id;
   const profile = { label: dialect.label, args: dialect.baseArgs, env: dialect.envPassthrough };
   const launcher = executable(options.launcher);
   const restrictedLauncher = options.restrictedLauncher ? executable(options.restrictedLauncher) : undefined;
   if (restrictedLauncher === launcher) throw new Error("Restricted ACP requires a distinct operator-managed executable");
-  const supportsPolicy = (policy: LarkExecutionPolicy) => supportsNativeAcpPolicy(policy)
-    || Boolean(restrictedLauncher && policy.trustScope === "untrusted" && policy.sandbox === "read-only" && policy.approvalPolicy === "on-request");
-  const hasRestricted = Boolean(restrictedLauncher);
+  const codex = engineId === "codex";
+  const isolated = options.privateEnvironment;
+  const codexPath = options.codexPath;
+  const hasRestricted = codex || Boolean(restrictedLauncher);
+  const supportsPolicy = (policy: LarkExecutionPolicy) => (!isolated && supportsNativeAcpPolicy(policy))
+    || (hasRestricted && policy.trustScope === "untrusted" && policy.sandbox === "read-only" && policy.approvalPolicy === "on-request");
   const capabilities: AdapterCapabilities = {
     imageInput: true,
-    mcpServers: true,
-    sameTurnSteer: true,
+    mcpServers: !isolated,
+    sameTurnSteer: dialect.capabilities?.sameTurnSteer === true,
     nativeApproval: hasRestricted,
     restrictedSandbox: hasRestricted,
     reasoningEffort: true,
@@ -143,7 +134,7 @@ export function createAcpExecutionEngine(
     dialect: engineId,
     capabilities,
     capabilityModes,
-    supportsLarkMcp: true,
+    supportsLarkMcp: !isolated,
     supportsImageInput: true,
     supportsNativeApproval: hasRestricted,
     supportsPolicy,
@@ -169,17 +160,24 @@ export function createAcpExecutionEngine(
     async open({ sessionId, model, policy, signal, mcpServers, authorizeNative, reasoningEffort }) {
       signal.throwIfAborted();
       const restricted = policy.trustScope === "untrusted";
-      const requireDefaultMode = restricted && (dialect.requireDefaultModeWhenRestricted === true || engineId === "claude" || engineId === "agy");
+      if (isolated && (sessionId !== null || mcpServers?.length)) throw new Error("Tool-free Codex cannot attach tools or resume a session");
+      const expectedMode = codex ? restricted ? "read-only" : "agent-full-access" : "default";
+      const requireMode = codex || (restricted && dialect.requireDefaultModeWhenRestricted === true);
       if (!supportsPolicy(policy) || restricted && !authorizeNative) throw new Error(`${profile.label} cannot enforce this execution policy`);
       const { cwd } = policy;
       if (!path.isAbsolute(cwd) || !statSync(cwd).isDirectory()) throw new Error("Invalid shared workspace");
-      const env = Object.fromEntries(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL",
+      const env: NodeJS.ProcessEnv = isolated ? { ...isolated } : Object.fromEntries(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL",
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         ...profile.env]
         .flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
-      if (restricted && engineId === "dsh") env.DSH_PERMISSION_MODE = "read-only";
-      const args = restricted && engineId === "agy" ? [...profile.args, "--sandbox"] : [...profile.args];
-      const child = spawn(restricted ? restrictedLauncher! : launcher, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      const mode = restricted ? "restricted-approval" : "full-access";
+      Object.assign(env, dialect.restrictedEnv?.(mode));
+      if (engineId === "dsh") env.NODE_OPTIONS = "--import=" + new URL("./dshSteering.mjs", import.meta.url).href;
+      if (codex && codexPath) env.CODEX_PATH = codexPath;
+      const launch = codex ? codexEnvironment(env, restricted, !!isolated, cwd) : { env };
+      const args = [...profile.args, ...(dialect.restrictedArgs?.(mode) ?? [])];
+      const child = spawn(restricted && restrictedLauncher ? restrictedLauncher : launcher, args, { cwd, env: launch.env, stdio: ["pipe", "pipe", "pipe"] });
+      if (launch.cleanup) child.once("close", launch.cleanup);
       let stderr = "", stage: AcpFailure["stage"] = "initialize", forced: AcpExecutionError | undefined;
       child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
       let id = sessionId;
@@ -187,23 +185,29 @@ export function createAcpExecutionEngine(
         pendingNames: Map<string, string>; permissionTools: Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>; requestedPermissions: Set<string>;
         emit?: (event: ExecutionEngineEvent) => void } | null = null;
       let turnPermissionSignal: AbortSignal | null = null;
-      const streamsToolInput = engineId === "opencode" || engineId === "claude";
+      const streamsToolInput = dialect.allowStreamedToolInputUpdate || engineId === "claude";
       const isOpenCodeChild = (meta?: Record<string, unknown> | null) =>
         engineId === "opencode" && Boolean(meta?.["opencode/child-session"]);
       const connection = client()
         .onRequest("session/request_permission", async ({ params, signal: requestSignal }) => {
           const cancel = { outcome: { outcome: "cancelled" as const } };
           const turn = turnPermissionSignal, current = output;
-          if (!id || params.sessionId !== id || !turn || turn.aborted || requestSignal.aborted || !current
+          if (isolated || !id || params.sessionId !== id || !turn || turn.aborted || requestSignal.aborted || !current
             || isOpenCodeChild(params.toolCall._meta) || (params.toolCall._meta?.claudeCode as { parentToolUseId?: unknown } | undefined)?.parentToolUseId)
             return cancel;
           const option = params.options.find(candidate => candidate.kind === "allow_once");
           if (!option) return cancel;
           if (restricted && authorizeNative) {
             const callId = params.toolCall.toolCallId;
+            if (codex) {
+              if (current.requestedPermissions.has(callId) || current.tools.get(callId) === null) return cancel;
+              const operation = codexApproval(params.toolCall) ?? current.permissionTools.get(callId)?.operation;
+              if (!operation) return cancel;
+              current.permissionTools.set(callId, { operation, cancelled: new AbortController() });
+            }
             const record = current.permissionTools.get(callId);
             if (!record || current.requestedPermissions.has(callId)) return cancel;
-            if (params.toolCall.rawInput !== undefined && permissionOperation(engineId, params.toolCall, record.operation.name)?.text !== record.operation.text) return cancel;
+            if (!codex && params.toolCall.rawInput !== undefined && permissionOperation(engineId, params.toolCall, record.operation.name)?.text !== record.operation.text) return cancel;
             current.requestedPermissions.add(callId);
             if (!isSafeBuiltinStickerTool(record.operation.name, mcpServers)) {
               const lifetime = AbortSignal.any([turn, requestSignal, record.cancelled.signal]);
@@ -220,15 +224,20 @@ export function createAcpExecutionEngine(
           if (updatedId !== id || isOpenCodeChild(update._meta)) return;
           const meta = engineId === "claude" ? update._meta?.claudeCode as { parentToolUseId?: unknown; kind?: unknown } | undefined : undefined;
           if (meta?.parentToolUseId || meta?.kind === "informational" || meta?.kind === "mcpServerStatus") return;
-          if (requireDefaultMode && (
-            update.sessionUpdate === "current_mode_update" && update.currentModeId !== "default"
-            || update.sessionUpdate === "config_option_update" && unsafeMode(update.configOptions)
+          if (requireMode && (
+            update.sessionUpdate === "current_mode_update" && update.currentModeId !== expectedMode
+            || update.sessionUpdate === "config_option_update" && unsafeMode(update.configOptions, expectedMode)
           )) {
             forced = new AcpExecutionError({ stage, code: "policy" });
             terminate();
             return;
           }
           if (!output) return;
+          if (isolated && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
+            forced = new AcpExecutionError({ stage, code: "policy" });
+            terminate();
+            return;
+          }
           if (engineId === "agy" && update.sessionUpdate === "notice" && update.severity === "error") {
             output.notice = classifyAcpError(new Error([update.title, update.description].filter(Boolean).join(" ")), "prompt", "", null).diagnostic;
             return;
@@ -237,7 +246,7 @@ export function createAcpExecutionEngine(
             const record = output.permissionTools.get(update.toolCallId);
             const knownName = record?.operation.name ?? output.pendingNames.get(update.toolCallId);
             const operation = update.rawInput === undefined ? record?.operation
-              : permissionOperation(engineId, update, knownName);
+              : codex ? codexApproval(update) : permissionOperation(engineId, update, knownName);
             const finished = update.status === "completed" || update.status === "failed";
             const changed = update.rawInput !== undefined && operation?.text !== record?.operation.text;
             if (record && (finished || changed)) {
@@ -303,12 +312,11 @@ export function createAcpExecutionEngine(
       try {
         const hello = await peer.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } });
         if (hello.protocolVersion !== 1) throw new Error("ACP protocol version is unsupported");
-        const request = { cwd, mcpServers: mcpServers ?? [],
-          ...(restricted && engineId === "claude" ? { _meta: { claudeCode: { options: { allowDangerouslySkipPermissions: false } } } } : {}) };
+        const request = { cwd, mcpServers: mcpServers ?? [], _meta: dialect.sessionMeta?.(mode) };
         stage = sessionId ? "resume" : "session";
         const session = sessionId
           ? await (async () => {
-              if (engineId !== "claude" && hello.agentCapabilities?.sessionCapabilities?.resume != null) {
+              if (dialect.resumeStrategy === "resume-or-load" && hello.agentCapabilities?.sessionCapabilities?.resume != null) {
                 const result = await peer.request<ResumeSessionResponse>("session/resume", { ...request, sessionId });
                 return result;
               }
@@ -325,10 +333,10 @@ export function createAcpExecutionEngine(
         const activeId = id;
         const options = session.configOptions;
         const modeOptions = selectors(options, "mode");
-        if (requireDefaultMode && (
+        if (requireMode && (
           (!session.modes && modeOptions.length === 0)
-          || (session.modes && session.modes.currentModeId !== "default")
-          || unsafeMode(options)
+          || (session.modes && session.modes.currentModeId !== expectedMode)
+          || unsafeMode(options, expectedMode)
         )) throw new AcpExecutionError({ stage, code: "policy" });
         let latestOptions = options;
         let nativeEffortApplied = false;
@@ -343,7 +351,7 @@ export function createAcpExecutionEngine(
             ? /^(.*)-(low|medium|high|xhigh)$/.exec(model) : null;
           const modelValue = combined?.[1] ?? model;
           const result = await peer.request<SetSessionConfigOptionResponse>("session/set_config_option", { sessionId: activeId, configId: option.id, value: modelValue });
-          if (requireDefaultMode && unsafeMode(result.configOptions)) throw new AcpExecutionError({ stage, code: "policy" });
+          if (requireMode && unsafeMode(result.configOptions, expectedMode)) throw new AcpExecutionError({ stage, code: "policy" });
           const confirmed = selectors(result.configOptions, "model");
           const selected = confirmed[0];
           if (confirmed.length !== 1 || selected?.id !== option.id || result.configOptions.filter(item => item.id === option.id).length !== 1
@@ -354,7 +362,7 @@ export function createAcpExecutionEngine(
             const thoughtLevel = result.configOptions?.find(item => item.type === "select" && item.category === "thought_level");
             if (!thoughtLevel) throw new AcpExecutionError({ stage, code: "selector" });
             const thoughtRes = await peer.request<SetSessionConfigOptionResponse>("session/set_config_option", { sessionId: activeId, configId: thoughtLevel.id, value: combined[2] });
-            if (requireDefaultMode && unsafeMode(thoughtRes.configOptions)) throw new AcpExecutionError({ stage, code: "policy" });
+            if (requireMode && unsafeMode(thoughtRes.configOptions, expectedMode)) throw new AcpExecutionError({ stage, code: "policy" });
             latestOptions = thoughtRes.configOptions;
             nativeEffortApplied = true;
           }
@@ -386,8 +394,20 @@ export function createAcpExecutionEngine(
           }
         }
         const effortDirective = !nativeEffortApplied ? reasoningEffortPromptDirective(reasoningEffort) : "";
-        const steering = !restricted && engineId === "claude" && supportsOwnedClaudeSteering(hello.agentInfo?.version)
-          && (hello._meta?.steering as { supported?: boolean } | undefined)?.supported === true;
+        const steering = !isolated && (dialect.promptSteering || (dialect.supportsSteering
+          ? dialect.supportsSteering(hello.agentInfo?.version, hello._meta)
+          : (hello._meta?.steering as { supported?: boolean } | undefined)?.supported === true));
+        const acceptsNativeImages = hello.agentCapabilities?.promptCapabilities?.image === true;
+        let lastPrompt: Promise<PromptResponse> | undefined;
+        const prompt = (text: string, images?: EngineImage[]) => {
+          const request = peer.request<PromptResponse>("session/prompt", {
+            sessionId: activeId, prompt: acpPromptContent(text, images, acceptsNativeImages)
+          });
+          // A later AGY prompt can reject before its predecessor yields the turn.
+          void request.catch(() => {});
+          lastPrompt = request;
+          return request;
+        };
         signal.removeEventListener("abort", terminate);
         signal.throwIfAborted();
         if (forced) throw forced;
@@ -406,14 +426,17 @@ export function createAcpExecutionEngine(
               pendingNames: new Map<string, string>(), permissionTools: new Map<string, { operation: { name: string; text: string }; cancelled: AbortController }>(), requestedPermissions: new Set<string>() };
             output = turnOutput;
             turnPermissionSignal = turnSignal;
-            const acceptsNativeImages = hello.agentCapabilities?.promptCapabilities?.image === true;
             const staged = images?.length && !acceptsNativeImages ? stageUniversalImages(images) : null;
             const promptText = `${effortDirective ? `${effortDirective}\n\n` : ""}${text}${staged?.instruction ?? ""}`;
             try {
-              const result = await peer.request<PromptResponse>("session/prompt", {
-                sessionId: activeId,
-                prompt: acpPromptContent(promptText, acceptsNativeImages ? images : undefined, acceptsNativeImages)
-              });
+              let pending = prompt(promptText, acceptsNativeImages ? images : undefined);
+              let result = await pending;
+              // AGY hands execution to the next request and replies end_turn on
+              // the older one, while tool updates still belong to this session.
+              while (pending !== lastPrompt && lastPrompt && result.stopReason === "end_turn") {
+                pending = lastPrompt;
+                result = await pending;
+              }
               if (result.stopReason === "cancelled") return { status: "cancelled" };
               turnSignal.throwIfAborted();
               if (result.stopReason !== "end_turn") throw new Error("ACP turn did not finish normally");
@@ -425,6 +448,7 @@ export function createAcpExecutionEngine(
               turnSignal.throwIfAborted();
               throw forced ?? classifyAcpError(error, "prompt", stderr, child.exitCode);
             } finally {
+              lastPrompt = undefined;
               staged?.cleanup();
               turnPermissionSignal = null;
               turnSignal.removeEventListener("abort", cancel);
@@ -435,18 +459,40 @@ export function createAcpExecutionEngine(
           ...(steering ? {
             async steer(text: string, steerSignal: AbortSignal, images?: EngineImage[]) {
               steerSignal.throwIfAborted();
+              if (!lastPrompt || !output || turnPermissionSignal?.aborted) return "idle" as const;
+              // Some bridges stream replies without message ids. A correction
+              // supersedes that prefix only once the bridge accepts the input.
+              const current = output, previousText = current.text, previousMessage = current.messageId;
+              const accepted = () => {
+                if (current === output && previousText && current.messageId === previousMessage
+                  && current.text.startsWith(previousText) && (dialect.promptSteering || !previousMessage))
+                  current.text = current.text.slice(previousText.length);
+                return "injected" as const;
+              };
+              if (dialect.promptSteering) {
+                const previous = lastPrompt;
+                const next = prompt(text, images);
+                // The previous handoff is a receipt. A failed second RPC or a
+                // lost connection is ambiguous and must not trigger a replay.
+                const handoff = await Promise.race([previous, next.then(() => {
+                  throw new Error("ACP prompt finished without a steering handoff");
+                })]);
+                steerSignal.throwIfAborted();
+                if (handoff.stopReason !== "end_turn") throw new Error("ACP steering interrupted");
+                return accepted();
+              }
               const result = await peer.request<{ outcome?: string }>("_session/steering", {
                 sessionId: activeId, prompt: acpPromptContent(text, images, hello.agentCapabilities?.promptCapabilities?.image), _meta: { steering: { idleBehavior: "promptRequired" } }
               }, { cancellationSignal: steerSignal, stopWaitingOnCancel: true });
-              if (result.outcome === "injected") return "injected" as const;
+              if (result.outcome === "injected") return accepted();
               if (result.outcome === "promptRequired") return "idle" as const;
-              throw new Error("Claude ACP did not confirm same-turn delivery");
+              throw new Error("ACP did not confirm same-turn delivery");
             }
           } : {}),
           close() {
             turnPermissionSignal = null;
             if (closing) return closing;
-            if (engineId === "claude" || hello.agentCapabilities?.sessionCapabilities?.close == null || child.exitCode !== null || child.signalCode !== null) {
+            if (!dialect.closeBeforeExit || hello.agentCapabilities?.sessionCapabilities?.close == null || child.exitCode !== null || child.signalCode !== null) {
               terminate();
               return;
             }
@@ -473,16 +519,17 @@ export function createNativeAcpExecutionEngine(engineId: NativeAcpEngineId, opti
 
 export function configuredNativeAcpEngines(env: NodeJS.ProcessEnv, invalidLauncher: (engineId: string) => void): ExecutionEngine[] {
   const engines: ExecutionEngine[] = [];
-  for (const id of Object.keys(profiles) as NativeAcpEngineId[]) {
+  for (const id of Object.keys(builtinAcpDialects) as NativeAcpEngineId[]) {
     const prefix = `LARK_AGENT_${id.toUpperCase()}_ACP`;
-    const launcher = env[`${prefix}_NATIVE_LAUNCHER`];
+    const launcher = env[`${prefix}_NATIVE_LAUNCHER`] ?? (id === "codex" && findExecutable("codex-acp", env));
     if (!launcher) continue;
     const models = (env[`${prefix}_MODELS`] ?? "").split(",").map(model => model.trim()).filter(Boolean);
     const restrictedLauncher = env[`${prefix}_RESTRICTED_LAUNCHER`];
-    try { engines.push(createNativeAcpExecutionEngine(id, { launcher, models, restrictedLauncher })); }
+    const codexPath = id === "codex" ? localCodex(env) : undefined;
+    try { engines.push(createAcpExecutionEngine(builtinAcpDialects[id], { launcher, models, restrictedLauncher, codexPath })); }
     catch {
       invalidLauncher(id);
-      if (restrictedLauncher) {
+      if (restrictedLauncher && id !== "codex") {
         try { engines.push(createNativeAcpExecutionEngine(id, { launcher, models })); }
         catch { /* Neither configured path is usable. */ }
       }
@@ -518,4 +565,16 @@ export function configuredNativeAcpEngines(env: NodeJS.ProcessEnv, invalidLaunch
     } catch { /* Invalid custom engine JSON is ignored without breaking startup. */ }
   }
   return engines;
+}
+
+function localCodex(env: NodeJS.ProcessEnv): string | undefined {
+  return env.CODEX_PATH || env.CODEX_EXECUTABLE || findExecutable("codex", env);
+}
+
+export function createIsolatedCodexAcpEngine(env: NodeJS.ProcessEnv): ExecutionEngine {
+  const launcher = process.env.LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER || findExecutable("codex-acp", env);
+  if (!launcher) throw new Error("Codex ACP launcher unavailable");
+  return createAcpExecutionEngine(builtinAcpDialects.codex, {
+    launcher, models: [], codexPath: localCodex(process.env), privateEnvironment: env
+  });
 }

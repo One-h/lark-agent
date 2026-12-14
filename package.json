@@ -13,10 +13,7 @@
     "publication:check": "node scripts/check-publication.mjs main --require-policy",
     "sync:main": "node scripts/sync-main.mjs",
     "test": "LARK_AGENT_TEST_DATABASE=1 tsx --test --test-concurrency=4 \"**/*.test.ts\"",
-    "test:app-server": "tsx scripts/verify-app-server-dynamic-tools.ts",
     "test:sticker-tools": "tsx scripts/verify-sticker-tools.ts",
-    "test:sticker-mcp-resume": "tsx scripts/verify-sticker-mcp-resume.ts",
-    "test:rapid-session-reuse": "tsx scripts/verify-rapid-session-reuse.ts",
     "import:forge-history": "tsx scripts/import-forge-history.ts",
     "serve": "tsx apps/runtime/src/index.ts",
     "serve:engine-host": "tsx apps/runtime/src/engineHost.ts"

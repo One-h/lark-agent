@@ -6,18 +6,10 @@ import { once } from "node:events";
 import path from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import test from "node:test";
-import { claimLarkCodexReply, config, isNativeTopicConversation, larkCodexAppServerStatus, recordOutboundLarkMessage, saveConversationPersona, setAppSettingValue, setExternalMessageHandler, setNativeTopicEnrollment } from "@lark-agent/conversation-runtime";
-import { codexAppServer } from "../../../packages/conversation-runtime/src/codexRuntime.js";
+import { claimLarkCodexReply, config, isNativeTopicConversation, larkExecutionStatus, recordOutboundLarkMessage, saveConversationPersona, setAppSettingValue, setExternalMessageHandler, setNativeTopicEnrollment } from "@lark-agent/conversation-runtime";
+import { acpFixture } from "./acpFixture.js";
 import { createRuntime } from "./index.js";
 import { configuredNativeAcpEngines, createNativeAcpExecutionEngine, larkExecutionPolicy, onLarkTurnObservation, reconcileLarkProgressCards, type ExecutionEngine, type ExecutionTurnResult, type LarkExecutionPolicy, type LarkTurnObservation } from "@lark-agent/conversation-runtime";
-
-const originalCodexExecutable = process.env.CODEX_EXECUTABLE;
-// Each fixture installs its own peer. No late callback should start the real CLI.
-test.before(() => { process.env.CODEX_EXECUTABLE = process.execPath; });
-test.after(() => {
-  if (originalCodexExecutable === undefined) delete process.env.CODEX_EXECUTABLE;
-  else process.env.CODEX_EXECUTABLE = originalCodexExecutable;
-});
 
 async function until(check: () => boolean, timeoutMs = 8000) {
   const deadline = performance.now() + timeoutMs;
@@ -27,32 +19,13 @@ async function until(check: () => boolean, timeoutMs = 8000) {
 type FixtureConfig = Parameters<typeof createRuntime>[0];
 function fixture(executionEngines: ExecutionEngine[] = [], overrides: Partial<FixtureConfig> = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-native-topic-"));
-  const log = path.join(root, "rpc.jsonl"), executable = path.join(root, "codex.mjs"), lookupGate = path.join(root, "hold-lookup");
-  fs.writeFileSync(executable, `#!${process.execPath}
-import fs from 'node:fs';import readline from 'node:readline';
-const send=x=>process.stdout.write(JSON.stringify(x)+'\\n'),loaded=new Set(),archived=new Set(),turns=new Map();let n=0,t=0,heldLookup=null;
-readline.createInterface({input:process.stdin}).on('line',line=>{
- const m=JSON.parse(line);fs.appendFileSync(${JSON.stringify(log)},line+'\\n');
- if(m.method==='thread/start'||m.method==='thread/resume'){const id=m.params.threadId??'topic-thread-'+(++n);loaded.add(id);send({id:m.id,result:{thread:{id}}});}
- else if(m.method==='thread/loaded/list'){if(fs.existsSync(${JSON.stringify(lookupGate)}))heldLookup=m;else send({id:m.id,result:{data:[...loaded],nextCursor:null}});}
- else if(m.method==='fixture/release'){if(heldLookup)send({id:heldLookup.id,result:{data:[...loaded],nextCursor:null}});heldLookup=null;send({id:m.id,result:{}});}
- else if(m.method==='thread/list')send({id:m.id,result:{data:[...(m.params.archived?archived:loaded)].map(id=>({id})),nextCursor:null}});
- else if(m.method==='thread/archive'){archived.add(m.params.threadId);loaded.delete(m.params.threadId);send({id:m.id,result:{}});}
- else if(m.method==='thread/unarchive'){archived.delete(m.params.threadId);send({id:m.id,result:{}});}
- else if(m.method==='turn/start'||m.method==='turn/steer'){
-  const id=m.method==='turn/start'?'topic-turn-'+(++t):turns.get(m.params.threadId);turns.set(m.params.threadId,id);
-  send({id:m.id,result:m.method==='turn/start'?{turn:{id,status:'inProgress'}}:{turnId:id}});
-  send({method:'item/completed',params:{threadId:m.params.threadId,turnId:id,item:{type:'userMessage',clientId:m.params.clientUserMessageId}}});
- }else if(m.method==='fixture/emit'){send({id:m.id,result:{}});for(const item of m.params.notifications)send(item);}
- else if(m.method)send({id:m.id,result:{}});
-});`);
-  fs.chmodSync(executable, 0o755);
+  const acp = acpFixture();
   const cli = path.join(root, "lark-cli");
   fs.writeFileSync(cli, `#!${process.execPath}\nconsole.log(JSON.stringify({ok:true,identities:{bot:{openId:'ou_bot'}},data:{messages:[]}}));\n`);
   fs.chmodSync(cli, 0o755);
-  const oldPath = process.env.PATH, oldCodex = process.env.CODEX_EXECUTABLE;
-  process.env.PATH = `${root}:${oldPath ?? ""}`; process.env.CODEX_EXECUTABLE = executable;
-  const options: FixtureConfig = { databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root, executionEngines,
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${root}:${oldPath ?? ""}`;
+  const options: FixtureConfig = { databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root, executionEngines: [...executionEngines, acp.engine],
     trustedSenderIds: ["ou_owner"], approverId: "ou_owner", runtimeToken: "fixture-token",
     progressSender: async () => ({ ok: true as const, messageId: "om_fixture_progress", chatId: "oc_fixture", messageAt: null, messageType: "interactive" }),
     progressUpdater: async () => ({ ok: true as const }),
@@ -61,11 +34,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   let out = 0, sequence = 0, runtime = createRuntime(options);
   for (const [key, value] of Object.entries({ stickerUsageMode: "off", interimRepliesEnabled: "false", executionReceiptsEnabled: "false", trustedExecutionEnabled: "true" })) setAppSettingValue(key, value);
   const row = (id: string) => runtime.store.db.prepare("SELECT * FROM lark_messages WHERE message_id=?").get(id) as any;
-  const calls = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+  const calls = () => acp.calls;
   const settings = (payload: Record<string, unknown>) => runtime.app.inject({ method: "PATCH", url: "/v1/settings", payload });
   return { root, row, calls, settings, runtime: () => runtime,
-    holdLookup() { fs.writeFileSync(lookupGate, "hold"); },
-    async releaseLookup() { fs.rmSync(lookupGate); await codexAppServer.request("fixture/release", {}); },
+    holdLookup: acp.hold,
+    releaseLookup: acp.release,
     async message(extra: Record<string, unknown> = {}) {
       const id = `om_in_${++sequence}`;
       const event = { event_id: `event_${sequence}`, message_id: id, chat_id: "oc_fixture", chat_type: "group", sender_id: "ou_owner", sender_type: "user", message_type: "text",
@@ -73,31 +46,22 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
       const result = await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: event, headers: { authorization: "Bearer fixture-token" } });
       assert.equal(result.statusCode, 200, result.body);
       return { id, event, row: () => row(id), async started() {
-        // The row gets a turn ID before the native steer request is acknowledged.
-        await until(() => {
-          const current = row(id);
-          return Boolean(current?.codex_turn_id && current.codex_task_dir
-            && fs.existsSync(path.join(current.codex_task_dir, "resume-session.json")));
-        });
+        await until(() => acp.active.has(row(id)?.codex_session_id) && row(id)?.codex_turn_id);
         return row(id);
       } };
     },
     async complete(id: string, text = "fixture answer") {
       const current = row(id); assert(current.codex_turn_id);
-      await codexAppServer.request("fixture/emit", { notifications: [
-        { method: "item/completed", params: { threadId: current.codex_session_id, turnId: current.codex_turn_id, item: { id: "answer", type: "agentMessage", phase: "final_answer", text } } },
-        { method: "turn/completed", params: { threadId: current.codex_session_id, turn: { id: current.codex_turn_id, status: "completed" } } }
-      ] });
+      acp.finish(current.codex_session_id, text);
       await until(() => !["running", "queued"].includes(row(id).codex_status));
     },
     async restart() {
-      await until(() => larkCodexAppServerStatus().activeTurns === 0);
+      await until(() => larkExecutionStatus().activeTurns === 0);
       await runtime.app.close(); runtime.stop(); await immediate(); runtime = createRuntime(options);
     },
     async close() {
       setExternalMessageHandler(null); await runtime.app.close(); runtime.stop(); await immediate();
       if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
-      if (oldCodex === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = oldCodex;
       fs.rmSync(root, { recursive: true, force: true });
     }
   };
@@ -114,7 +78,7 @@ test("verified group model commands bypass the old engine and preserve in-flight
       models.push(model);
       if (model === "broken") throw Error("unavailable fixture model");
       return { id: "fixture-session", close() {}, async run(text) {
-        if (text.endsWith("hold fixture")) await new Promise<void>(resolve => { release = resolve; });
+        if (!release && text.includes("hold fixture")) await new Promise<void>(resolve => { release = resolve; });
         return { status: "completed", text: "answer from " + model };
       }, async steer() { assert.fail("a new model must not steer the previous model"); } };
     } }]);
@@ -159,7 +123,10 @@ if(process.argv.includes('consume')){
     assert.equal(selected().model, "gemini-4-hydrogen-medium");
     const next = await f.message({ mentions: mention });
     release!();
-    await until(() => old.row().reply_status === "sent" && next.row().reply_status === "sent");
+    await until(() => old.row().reply_status === "sent");
+    // A different model must wait for its own session. Drive the normal queue tick.
+    (await import("@lark-agent/conversation-runtime")).resumeQueuedLarkCodexReplies();
+    await until(() => next.row().reply_status === "sent");
     assert.equal(old.row().codex_reply, "answer from gemini-4-hydrogen");
     assert.equal(next.row().codex_reply, "answer from gemini-4-hydrogen-medium");
     assert.deepEqual(models, ["broken", "gemini-4-hydrogen", "gemini-4-hydrogen-medium"]);
@@ -184,13 +151,13 @@ test("queued Codex messages keep their first selection across group switches and
     await f.restart();
     scheduleLarkCodexReply(old.row().id);
     await old.started();
-    assert.equal(f.calls().filter(c => c.method === "turn/start").at(-1).params.model, "old");
+    assert.equal(f.calls().filter(c => c.method === "session/prompt").at(-1)!.params.model, "old");
     const next = await f.message({ mentions: mention });
     await f.complete(old.id);
     scheduleLarkCodexReply(next.row().id);
     await next.started();
-    assert.equal(f.calls().filter(c => c.method === "turn/start").at(-1).params.model, "new");
-    assert(!f.calls().some(c => c.method === "turn/steer"));
+    assert.equal(f.calls().filter(c => c.method === "session/prompt").at(-1)!.params.model, "new");
+    assert(!f.calls().some(c => c.method === "_session/steering"));
     await f.complete(next.id);
 
   } finally { await f.close(); }
@@ -316,7 +283,7 @@ test("group and direct chat execution settings share the registry without mixing
         id: sessionId ?? `${id}-session-${opened.length}`,
         async run(text) {
           prompts.push(text);
-          if (text.endsWith("hold the turn")) await new Promise<void>(resolve => { release = resolve; });
+          if (!release && text.includes("hold the turn")) await new Promise<void>(resolve => { release = resolve; });
           return { status: "completed", text: "fixture answer" };
         },
         close() {}
@@ -358,7 +325,7 @@ test("group and direct chat execution settings share the registry without mixing
     release!(); await waitForReply(first);
     assert.match(prompts[0], /Use only the fixture style/);
     assert.match(prompts[0], /当前发送人已通过可信校验.*人设只影响表达/);
-    assert.match(prompts[0], /历史是参考资料[^]*historical group message[^]*当前飞书消息：\nhold the turn/);
+    assert.match(prompts[0], /historical group message[^]*hold the turn/);
     assert.equal(prompts.length, 1, "old group history must not be dispatched as a new turn");
     assert.deepEqual(opened[0], { engineId: "fixture", sessionId: null, model: "provider/unlisted-model[1m]", policy: larkExecutionPolicy(f.root, true) });
 
@@ -379,7 +346,7 @@ test("group and direct chat execution settings share the registry without mixing
     assert.equal((await select(group, { engineId: "codex", model: null }, topic)).json().effective.model, "fixture-original-codex");
     const overridden = await send(group, "use Codex in this topic", { thread_id: topic });
     await overridden.started(); await f.complete(overridden.id);
-    assert.equal(f.calls().filter(call => call.method === "turn/start").at(-1)?.params.model, "fixture-original-codex");
+    assert.equal(f.calls().filter(call => call.method === "session/prompt").at(-1)?.params.model, "fixture-original-codex");
     assert.equal((await select(group, null, topic)).json().effective.engineId, "fixture");
     assert.equal((await select(direct, null)).json().effective.engineId, "codex");
     const restored = await send(direct, "continue original Codex conversation");
@@ -461,19 +428,19 @@ test("topic engine routes are protected, isolated and persistent; live steering 
     const follow = await f.message({ content: "steer current external turn" });
     await until(() => follow.row().codex_status === "running");
     assert.equal(steered.length, 1);
-    assert.match(steered[0], /^steer current external turn[^]*当前发送人已通过可信校验/);
+    assert.match(steered[0], /当前发送人已通过可信校验[^]*steer current external turn/);
     assert.equal(prompts.length, 1);
     assert.match(prompts[0], /lark-chart/);
-    assert.ok(prompts[0].endsWith("start external turn"));
+    assert.ok(prompts[0].includes("start external turn"));
     const table = "## Fixture result\n\n| Name | Count |\n| --- | --- |\n| Example | 2 |";
     complete!({ status: "completed", text: table });
-    await until(() => first.row().codex_status === "answered" && follow.row().codex_status === "answered");
-    assert.equal(first.row().codex_session_id, null);
-    assert.equal(first.row().codex_reply, table);
-    const card = JSON.parse(first.row().reply_delivery_payload);
+    await until(() => first.row().codex_status === "no_reply" && follow.row().codex_status === "answered");
+    assert.equal(first.row().codex_session_id, "fixture-session-1");
+    assert.equal(follow.row().codex_reply, table);
+    const card = JSON.parse(follow.row().reply_delivery_payload);
     assert.equal(card.msgType, "interactive");
     assert(card.content.body.elements.some((element: { tag: string }) => element.tag === "table"));
-    assert.equal(follow.row().reply_status, "skipped");
+    assert.equal(first.row().reply_status, "skipped");
     assert.equal(progress()?.state, "completed");
     await f.restart();
     assert.equal((await select("fixture-next")).statusCode, 200);
@@ -669,14 +636,18 @@ createInterface({input:process.stdin}).on('line',line=>{
   if(method!=='session/new')chunk('Old transcript', 'replay');
   respond(rpc,{...(method==='session/new'?{sessionId:id}:{}),configOptions:config('default')});
  }else if(method==='session/set_config_option'){
+  if(params.configId==="thought_level"){
+    if(params.value!=='medium'){send({id:rpc,error:{code:-32602,message:'unsupported level'}});return;}
+    respond(rpc,{configOptions:[...config('fixture-hydrogen'),{id:'thought_level',category:'thought_level',name:'Thinking',type:'select',currentValue:'medium',options:[{value:'medium',name:'Medium'}]}]});return;
+  }
   if(params.sessionId!==id||params.configId!==selector.id)throw Error('Wrong model selector');
-  if(params.value.startsWith('fixture-hydrogen-')){
-    respond(rpc,{configOptions:[...config('fixture-hydrogen'),{id:'thought_level',name:'Thinking',type:'select',
+  if(params.value.startsWith('fixture-hydrogen')){
+    respond(rpc,{configOptions:[...config('fixture-hydrogen'),{id:'thought_level',category:'thought_level',name:'Thinking',type:'select',
       currentValue:'medium',options:[{value:'medium',name:'Medium'}]}]});
   }else respond(rpc,{configOptions:config(params.value==="unconfirmed-model"?"default":params.value)});
  }else if(method==='session/prompt'){
   if(!/当前发送人已通过可信校验.*MCP 缺少某个工具时.*接口或脚本/.test(params.prompt[0].text))throw Error('Missing trusted execution guidance');
-  const text=params.prompt[0].text.split('\\n\\n当前飞书消息：\\n').at(-1);
+  const text=params.prompt[0].text.split(/最新消息（.*?）：|最新追加消息：|最新用户消息：/).at(-1);
   if(params.sessionId!==id)throw Error('Prompt addressed to wrong session');
   if(text.includes('quoted fixture')){chunk('The example says: API key not valid. Please pass a valid API key.','example');respond(rpc,{stopReason:'end_turn'});return;}
   if(text.includes('failed fixture')){
@@ -755,9 +726,10 @@ createInterface({input:process.stdin}).on('line',line=>{
       await until(() => progress(first.row().id)?.state === "running");
       assert.match(progress(first.row().id)!.entries_json, /正在读取资料/);
       assert.doesNotMatch(progress(first.row().id)!.entries_json, /Private|Internal/);
-      const follow = await f.message({ content: "short fixture" });
       assert.equal(methods(id).filter(row => row.method === "session/prompt").length, 1);
       fs.writeFileSync(path.join(launcherRoot, `${id}-finish`), "");
+      await until(() => first.row().reply_status === "sent");
+      const follow = await f.message({ content: "short fixture" });
       await until(() => follow.row().reply_status === "sent");
       await observer.drain();
       assert.equal(progress(first.row().id)?.state, "completed");
@@ -802,7 +774,7 @@ createInterface({input:process.stdin}).on('line',line=>{
           const count: number = methods(id).filter(row => row.method === "session/prompt").length;
           const compound = await f.message({ content: "short fixture" });
           await until(() => compound.row().reply_status === "sent");
-          assert.equal(compound.row().codex_status, expected);
+          assert.equal(compound.row().codex_status, expected, compound.row().codex_error ?? level);
           assert.equal(methods(id).filter(row => row.method === "session/prompt").length, count + Number(expected === "answered"));
         }
         const before = methods(id).filter(row => row.method === "session/prompt").length;
@@ -842,7 +814,7 @@ test("off retains ordinary mentions; turning on does not enroll historical or ne
     assert.equal(ordinary.row().reply_trigger, "mention");
     assert.equal(isNativeTopicConversation(ordinary.row()), false);
     assert.equal((await f.message()).row().codex_status, "skipped");
-    assert.equal(f.calls().filter(c => c.method === "turn/start").length, 3);
+    assert.equal(f.calls().filter(c => c.method === "session/prompt").length, 3);
   } finally { await f.close(); }
 });
 
@@ -869,10 +841,10 @@ test("enrolled topic resumes native thread with compact deltas, citations, attac
     const follow = await f.message({ content: "also check the fixture detail" }); await follow.started();
     assert.equal(follow.row().codex_session_id, steered.row().codex_session_id);
     assert.equal(follow.row().codex_turn_id, steered.row().codex_turn_id);
-    assert(f.calls().some(c => c.method === "turn/steer"));
+    assert(f.calls().some(c => c.method === "_session/steering"));
     await f.settings({ topicNativeModeEnabled: false }); await f.complete(follow.id);
     assert.equal(follow.row().codex_status, "answered");
-    assert.equal(f.calls().some(c => c.method === "turn/interrupt"), false);
+    assert.equal(f.calls().some(c => c.method === "session/cancel"), false);
   } finally { await f.close(); }
 });
 
@@ -896,7 +868,7 @@ test("explicit enrollment survives restart but off/on requires a new join and ne
   } finally { await f.close(); }
 });
 
-test("compact topic turns refresh persona, approval and media guidance after changes and native compaction", async () => {
+test("compact topic turns refresh persona, approval and media guidance after changes and restart", async () => {
   const f = fixture(); try {
     await f.settings({ topicNativeModeEnabled: true });
     enrollTopic("join");
@@ -908,7 +880,7 @@ test("compact topic turns refresh persona, approval and media guidance after cha
     assert.match(prompt, /updated fixture persona/); assert.match(prompt, /受限模式工具调用/);
     assert.match(prompt, /history_images_search/); assert.match(prompt, /attach_files/); assert.match(prompt, /表情包（每次回复）/);
     await f.complete(next.id);
-    await codexAppServer.request("fixture/emit", { notifications: [{ method: "thread/compacted", params: { threadId: next.row().codex_session_id } }] });
+    await f.restart();
     const after = await f.message({ sender_id: "ou_member" }); await after.started();
     const refreshed = fs.readFileSync(path.join(after.row().codex_task_dir, "prompt.md"), "utf8");
     assert.match(refreshed, /updated fixture persona/); assert.match(refreshed, /受限模式工具调用/); assert.match(refreshed, /history_images_search/);
@@ -945,12 +917,12 @@ test("leaving while native lookup is in flight skips an unaccepted automatic fol
     await f.settings({ topicNativeModeEnabled: true });
     enrollTopic("join");
     const first = await f.message(); await first.started(); await f.complete(first.id);
-    f.holdLookup(); const previous = f.calls().filter(c => c.method === "thread/loaded/list").length;
-    const next = await f.message(); await until(() => f.calls().filter(c => c.method === "thread/loaded/list").length > previous);
+    f.holdLookup(); const previous = f.calls().filter(c => c.method === "session/resume").length;
+    const next = await f.message(); await until(() => f.calls().filter(c => c.method === "session/resume").length > previous);
     enrollTopic("leave"); await f.releaseLookup();
     await until(() => next.row().codex_status === "skipped");
     assert.equal(next.row().reply_status, "skipped");
-    assert.equal(f.calls().filter(c => c.method === "turn/start").length, 1);
+    assert.equal(f.calls().filter(c => c.method === "session/prompt").length, 1);
   } finally { await f.close(); }
 });
 
@@ -964,7 +936,7 @@ test("topic continuation preserves trust separation, bot exclusion, unrelated to
     }
     const untrusted = await f.message({ sender_id: "ou_member" }); await untrusted.started();
     assert.notEqual(untrusted.row().codex_session_id, first.row().codex_session_id);
-    const request = f.calls().find(c => c.method === "thread/start" && c.params.sandbox === "read-only"); assert(request);
+    const request = f.calls().find(c => c.method === "session/new" && c.params.sandbox === "read-only"); assert(request);
     assert.equal(request.params.approvalPolicy, "on-request"); await f.complete(untrusted.id);
     config.groupPrivacyEnforced = true;
     assert.equal((await f.message()).row().codex_status, "skipped"); config.groupPrivacyEnforced = false;

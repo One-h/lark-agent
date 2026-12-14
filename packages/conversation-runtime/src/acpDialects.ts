@@ -11,6 +11,7 @@ export interface AcpDialect {
   readonly envPassthrough: readonly string[];
   readonly resumeStrategy: "resume-or-load" | "load-only";
   readonly closeBeforeExit: boolean;
+  readonly promptSteering?: boolean;
   readonly requireDefaultModeWhenRestricted?: boolean;
   readonly allowStreamedToolInputUpdate?: boolean;
   readonly capabilities?: Partial<AdapterCapabilities>;
@@ -33,6 +34,15 @@ function supportsOwnedClaudeSteering(version: string | undefined): boolean {
 const isOpenCodeChild = (meta?: Record<string, unknown> | null) => Boolean(meta?.["opencode/child-session"]);
 
 export const builtinAcpDialects = {
+  codex: {
+    id: "codex",
+    label: "Codex",
+    baseArgs: [],
+    envPassthrough: ["CODEX_HOME"],
+    resumeStrategy: "resume-or-load",
+    closeBeforeExit: true,
+    capabilities: { sameTurnSteer: true, reasoningEffort: true, sessionResume: true }
+  },
   claude: {
     id: "claude",
     label: "Claude Code",
@@ -62,7 +72,7 @@ export const builtinAcpDialects = {
     envPassthrough: ["DSH_HOME"],
     resumeStrategy: "resume-or-load",
     closeBeforeExit: true,
-    capabilities: { sameTurnSteer: false, reasoningEffort: false, sessionResume: true },
+    capabilities: { sameTurnSteer: true, reasoningEffort: false, sessionResume: true },
     restrictedEnv: (mode): Record<string, string> => mode !== "full-access" ? { DSH_PERMISSION_MODE: "read-only" } : {}
   },
   opencode: {
@@ -73,7 +83,7 @@ export const builtinAcpDialects = {
     resumeStrategy: "resume-or-load",
     closeBeforeExit: true,
     allowStreamedToolInputUpdate: true,
-    capabilities: { sameTurnSteer: false, reasoningEffort: false, sessionResume: true },
+    capabilities: { sameTurnSteer: true, reasoningEffort: false, sessionResume: true },
     extractToolName: (tool, knownName) => tool.name ?? knownName ?? tool.title,
     ignoreUpdate: isOpenCodeChild,
     ignorePermission: isOpenCodeChild
@@ -86,7 +96,8 @@ export const builtinAcpDialects = {
     resumeStrategy: "resume-or-load",
     closeBeforeExit: true,
     requireDefaultModeWhenRestricted: true,
-    capabilities: { sameTurnSteer: false, reasoningEffort: true, sessionResume: true },
+    capabilities: { sameTurnSteer: true, reasoningEffort: true, sessionResume: true },
+    promptSteering: true,
     restrictedArgs: mode => mode !== "full-access" ? ["--sandbox"] : [],
     confirmModel: (requested, actual, options) => {
       if (actual === requested) return true;

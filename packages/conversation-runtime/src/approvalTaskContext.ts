@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { unicodeSafePrefix } from "./unicode.js";
 
 export type ApprovalTaskContext = Array<{ messageId: number; request: string; result: string }>;
 

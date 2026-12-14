@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appSettingValue, config, configuredLarkCodexModel, conversationCodexModelSettings, db, setAppSettingValue, setConversationCodexModel, validLarkCodexModel, type LarkMessageRow } from "./context.js";
+import { appSettingValue, configuredLarkCodexModel, conversationCodexModelSettings, db, setAppSettingValue, setConversationCodexModel, validLarkCodexModel, type LarkMessageRow } from "./context.js";
 import { ExecutionEngineRegistry, adapterCapabilities, type EngineCatalogEntry, type ExecutionEngine, type ExecutionEngineRoute, type LarkExecutionPolicy } from "./executionEngines.js";
 
 export type StoredTopicExecutionRoute = ExecutionEngineRoute & { bindingId: string; afterMessageId: number };
@@ -72,7 +72,7 @@ function activeDefaultExternalExecution(): (ExecutionEngineRoute & { afterMessag
 export function getGlobalDefaultExecutionRoute(): ExecutionEngineRoute {
   const external = activeDefaultExternalExecution();
   if (external) return { engineId: external.engineId, model: external.model };
-  return { engineId: "codex", model: configuredLarkCodexModel() };
+  return { engineId: "codex", model: configuredLarkCodexModel() || null };
 }
 
 export function getApprovalReviewerExecutionRoute(): ExecutionEngineRoute {
@@ -101,7 +101,7 @@ export function getPersonEvolutionExecutionRoute(): ExecutionEngineRoute {
     const engine = registry.resolve(inherited);
     if (engine && adapterCapabilities(engine).structuredOutput) return inherited;
   }
-  return { engineId: "codex", model: configuredLarkCodexModel() };
+  return { engineId: "codex", model: configuredLarkCodexModel() || null };
 }
 
 export function getTaskWorkerExecutionRoute(): ExecutionEngineRoute {
@@ -229,7 +229,7 @@ function externalConversationRoute(chatId: string | null): StoredRoute | null {
 
 const selection = (route: ExecutionEngineRoute | null) =>
   route ? { engineId: route.engineId, model: route.model } : null;
-const available = (route: ExecutionEngineRoute) => route.engineId === "codex" || Boolean(registry.resolve(route));
+const available = (route: ExecutionEngineRoute) => Boolean(registry.resolve(route));
 
 export function getConversationExecutionSettings(chatId: string) {
   const external = selection(conversationExecutionRoute(chatId));
@@ -238,9 +238,9 @@ export function getConversationExecutionSettings(chatId: string) {
   const override = external ?? (codexModel.override || pinnedCodex ? { engineId: "codex", model: codexModel.override } : null);
   const defaultExternal = activeDefaultExternalExecution();
   const effective = override?.engineId === "codex"
-    ? { engineId: "codex", model: override.model ?? codexModel.globalModel }
+    ? { engineId: "codex", model: (override.model ?? codexModel.globalModel) || null }
     : override
-      ?? (defaultExternal ? { engineId: defaultExternal.engineId, model: defaultExternal.model } : { engineId: "codex", model: codexModel.effectiveModel });
+      ?? (defaultExternal ? { engineId: defaultExternal.engineId, model: defaultExternal.model } : { engineId: "codex", model: codexModel.effectiveModel || null });
   return { override, effective, available: available(effective), engines: registry.list(), codexModel };
 }
 
@@ -248,7 +248,7 @@ export function getTopicExecutionSettings(chatId: string, threadId: string) {
   const override = selection(topicExecutionRoute(chatId, threadId));
   const inherited = getConversationExecutionSettings(chatId).effective;
   const effective = override?.engineId === "codex"
-    ? { engineId: "codex", model: conversationCodexModelSettings(chatId).effectiveModel }
+    ? { engineId: "codex", model: conversationCodexModelSettings(chatId).effectiveModel || null }
     : override ?? inherited;
   return {
     override, effective, inherited,
@@ -339,16 +339,15 @@ export function hasExternalExecutionRoute(chatId: string | null, threadId: strin
   return Boolean(externalConversationRoute(chatId));
 }
 
-export function externalExecutionForMessage(message: LarkMessageRow): ExternalExecutionRoute | null {
-  if (message.sender_type !== "user") return null;
-  if (message.chat_type === "group") {
-    if (config.groupPrivacyEnforced || !["mention", "topic"].includes(message.reply_trigger)) return null;
-    const topic = topicExecutionRoute(message.chat_id, message.thread_id);
-    if (topic) return topic.engineId === "codex" ? null : topic;
-  } else if (message.chat_type !== "p2p" || message.reply_trigger !== "p2p") return null;
+export function externalExecutionForMessage(message: LarkMessageRow): ExternalExecutionRoute {
+  const topic = message.chat_type === "group" ? topicExecutionRoute(message.chat_id, message.thread_id) : null;
+  if (topic && topic.engineId !== "codex") return topic;
   const pinned = pinnedGroupSettings(message);
   const route = pinned ? pinned.route : externalConversationRoute(message.chat_id);
-  return route ? { ...route, conversation: true } : null;
+  if (!topic && route) return { ...route, conversation: true };
+  const model = (topic?.model ?? codexModelForMessage(message)) || null;
+  return { engineId: "codex", model, conversation: true, afterMessageId: 0,
+    bindingId: JSON.stringify(["conversation", message.chat_id, "codex", model, topic?.bindingId]) };
 }
 
 export function resolveTopicExecutionEngine(route: ExecutionEngineRoute): ExecutionEngine | undefined { return registry.resolve(route); }

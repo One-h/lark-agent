@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { unicodeSafePrefix } from "./unicode.js";
 import { sendLarkProgressCard, updateLarkProgressCard } from "@lark-agent/adapter-lark-cli";
 import { sendLarkTextReply, sendLarkMediaReply, sendLarkReaction, type LarkSendResult, type LarkReplyPresentation } from "@lark-agent/adapter-lark-cli";
 import { larkBuiltinPluginEnabled } from "./builtinPlugins.js";
@@ -41,7 +41,7 @@ export type LarkMessageRow = Record<string, unknown> & { id: number; event_id: s
 export type LarkCodexSessionRow = { session_key: string; chat_id: string; trust_scope: "trusted" | "untrusted"; codex_session_id: string; codex_model: string | null; created_at: string; updated_at: string };
 export type LarkExecutionApprovalRow = { id: number; token: string; lark_message_id: number; requester_id: string | null; approver_id: string; request_method: string; server_request_id: string; thread_id: string; turn_id: string; item_id: string; operation: string | null; cwd: string | null; reason: string | null; status: "pending" | "approved" | "rejected" | "expired" | "failed"; approval_scope: "once" | "turn"; card_message_id: string | null; card_error: string | null; created_at: string; expires_at: string; decided_at: string | null };
 
-export const config = { groupPrivacyEnforced: false, personEntityEnabled: false, runtimeMode: "shadow" as "shadow" | "active", workspaceRoot: "", larkStickerDirectory: "", repoRoot: "", taskOutputDir: "", larkAgentRuntimeUrl: "", larkAgentRuntimeToken: "", larkAgentMcpToken: "", larkGroupSpontaneousReplyCooldownMs: 600_000, larkGroupSpontaneousReplyRate: 0.08, larkCodexInterimReplyDelayMs: 30_000, larkCodexMaxInterimReplies: 1, larkCodexModel: "gpt-5.6-terra", larkCodexOrphanRecoveryMs: 120_000, larkCodexReasoningEffort: "low", larkCodexStartupStallMs: 60_000, larkCodexStreamReplyMinIntervalMs: 15_000, larkExecutionApproverId: "", larkRecentMessageContextMaxChars: 6000, larkRecentMessageFetchLimit: 50, trustedLarkCodexSenderIds: [] as string[] };
+export const config = { groupPrivacyEnforced: false, personEntityEnabled: false, runtimeMode: "shadow" as "shadow" | "active", workspaceRoot: "", larkStickerDirectory: "", repoRoot: "", taskOutputDir: "", larkAgentRuntimeUrl: "", larkAgentRuntimeToken: "", larkAgentMcpToken: "", larkGroupSpontaneousReplyCooldownMs: 600_000, larkGroupSpontaneousReplyRate: 0.08, larkCodexInterimReplyDelayMs: 30_000, larkCodexMaxInterimReplies: 1, larkCodexModel: "", larkCodexOrphanRecoveryMs: 120_000, larkCodexReasoningEffort: "low", larkCodexStartupStallMs: 60_000, larkCodexStreamReplyMinIntervalMs: 15_000, larkExecutionApproverId: "", larkRecentMessageContextMaxChars: 6000, larkRecentMessageFetchLimit: 50, trustedLarkCodexSenderIds: [] as string[] };
 export let db: Database.Database;
 export type LarkTextReplySender = (messageId: string, text: string, idempotencyKey: string, presentation?: LarkReplyPresentation) => LarkSendResult;
 export type LarkReactionSender = (messageId: string, emojiType: string) => { ok: true } | { ok: false; error: string };
@@ -66,7 +66,7 @@ export function configureConversationRuntime(input: { database: Database.Databas
   config.taskOutputDir = input.taskOutputDir ?? `${input.repoRoot}/.lark-agent/tasks`;
   config.larkExecutionApproverId = input.approverId ?? "";
   config.trustedLarkCodexSenderIds = input.trustedSenderIds ?? [];
-  config.larkCodexModel = input.model ?? config.larkCodexModel;
+  config.larkCodexModel = input.model ?? "";
   config.larkAgentRuntimeUrl = input.runtimeUrl ?? "";
   config.larkAgentRuntimeToken = input.runtimeToken ?? "";
   config.larkAgentMcpToken = input.mcpToken ?? "";

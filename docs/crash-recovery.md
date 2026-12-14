@@ -9,7 +9,7 @@ that never reached local storage.
 | Durable state | Startup decision |
 | --- | --- |
 | Input admitted, or preparation started without crossing the submission boundary | Resume the queue, after rechecking source, message, workspace, route, actor and current reply policy. |
-| About to submit or submitted to Codex/ACP; no committed finalization | Check the original engine turn and recover only from positive evidence. Block a manual replay while the outcome is uncertain. |
+| About to submit or submitted to ACP; no committed finalization | Check the original engine turn and recover only from positive evidence. Block a manual replay while the outcome is uncertain. |
 | Final state and delivery plan committed | Do not call the engine. Process only safe delivery intents. |
 | Historical queued/running row without a versioned dispatch record | Mark the outcome as needing review. Do not infer that it was safe to replay. |
 
@@ -21,20 +21,14 @@ approvals are invalidated, never recorded as human rejections.
 Owner-assistance input keeps its separate private-review policy and is not
 automatically requeued on restart.
 
-For interrupted Codex turns with a saved thread and turn ID, a bounded
-readback records the exact engine status and retrieves a complete item page
-before doing anything with a terminal result. A matching single-input turn
-with no tools, approvals, or staged media can deliver its confirmed final
-text without starting the engine again. A failed or interrupted turn that
-also has a recorded read-only policy can requeue the same input once, with
-fresh authorizations. Partial pages, newer work, or tool activity prevent
-automatic replay. Terminal engine status alone does not prove a business
-write. An active turn is polled, not attached: current stdio-owned Codex/ACP
-sessions and permission callbacks cannot be rebound after worker loss.
+The retained ACP host keeps the session and its callbacks alive. The
+runtime reconciles only the saved generation and input. In-process ACP
+sessions and legacy native submissions without a matching receipt require
+review after process loss. No model or tool call is automatically replayed.
 
 ## Delivery
 
-Codex and ACP commit final states and their existing text/media delivery
+All ACP engines commit final states and their existing text/media delivery
 plans before network sends. The existing IDs, privacy checks, snapshots,
 attachment integrity checks and in-process retries continue to apply.
 Recovery reuses committed pending delivery intents with no send attempt

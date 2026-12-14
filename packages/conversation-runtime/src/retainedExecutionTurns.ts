@@ -6,10 +6,10 @@ import type { ExecutionEngine, ExecutionEngineEvent, ExecutionWorkStage, Executi
 type OpenOptions = Omit<Parameters<ExecutionEngine["open"]>[0], "signal" | "authorizeNative">;
 type NativeOperation = Parameters<ExecutionNativeApproval>[0];
 type Event = { sequence: number; event: ExecutionEngineEvent };
-type Approval = { id: string; operation: NativeOperation };
+type Approval = { id: string; operation: NativeOperation; inputId?: string };
 type PendingApproval = { approval: Approval; answer: (allow: boolean) => boolean; stillCurrent: () => boolean };
 export type RetainedInputStatus = { id: string; state: "accepted" | "notAccepted" | "uncertain" | "pending" };
-type Input = { state: RetainedInputStatus["state"]; done?: Promise<void> };
+type Input = { stop?: AbortController; state: RetainedInputStatus["state"]; done?: Promise<void> };
 const inputsPerTurn = 32;
 type Status = { state: "starting" } | { state: "active"; sessionId: string }
   | { state: "finished"; sessionId: string; result: ExecutionTurnResult }
@@ -27,6 +27,7 @@ type Turn = {
   approvals: Map<string, PendingApproval>;
   inputs: Map<string, Input>;
   activeSession?: ExecutionEngineSession;
+  acceptedInputId?: string;
   done: Promise<void>;
 };
 
@@ -75,7 +76,7 @@ export class RetainedExecutionTurns {
     };
   }
 
-  steer(id: string, inputId: string, text: string): RetainedInputStatus {
+  steer(id: string, inputId: string, text: string, images?: EngineImage[]): RetainedInputStatus {
     const turn = this.turns.get(id);
     if (!turn) throw new Error("Unknown execution turn");
     const previous = turn.inputs.get(inputId);
@@ -86,16 +87,19 @@ export class RetainedExecutionTurns {
     const steer = session?.steer;
     const input: Input = { state: "notAccepted" };
     turn.inputs.set(inputId, input);
-    if (steer && !turn.controller.signal.aborted) {
+    // A permission request must be decided against the input that created it.
+    if (steer && !turn.controller.signal.aborted && ![...turn.approvals.values()].some(entry => entry.stillCurrent())) {
+      const stop = input.stop = new AbortController();
       input.state = "pending";
       input.done = (async () => {
         try {
-          const outcome = await steer.call(session, text, AbortSignal.any([turn.controller.signal, AbortSignal.timeout(12_000)]));
+          const outcome = await steer.call(session, text, AbortSignal.any([turn.controller.signal, stop.signal]), images);
+          if (outcome === "injected" && !inputId.startsWith("context-")) turn.acceptedInputId = inputId;
           input.state = outcome === "injected" ? "accepted" : outcome === "idle" ? "notAccepted" : "uncertain";
         } catch {
           input.state = "uncertain";
         }
-      })().finally(() => { delete input.done; });
+      })().finally(() => { delete input.stop; delete input.done; });
     }
     return { id: inputId, state: input.state };
   }
@@ -166,7 +170,7 @@ export class RetainedExecutionTurns {
           };
           const abort = () => done(false);
           turn.approvals.set(id, {
-            approval: { id, operation },
+            approval: { id, operation, inputId: turn.acceptedInputId },
             stillCurrent: active,
             answer: allow => {
               if (!active() || !turn.approvals.has(id)) return false;
@@ -222,6 +226,9 @@ export class RetainedExecutionTurns {
     }
     // Stop accepting new input before exposing the terminal result or releasing the session.
     turn.activeSession = undefined;
+    // A long tool can legitimately delay the next input-consumption boundary.
+    // End pending waits with the owning session, never retry on a fixed timer.
+    for (const input of turn.inputs.values()) input.stop?.abort();
     const pending = [...turn.inputs.values()].flatMap(input => input.done ? [input.done] : []);
     if (pending.length) await Promise.all(pending);
     turn.status = terminal;

@@ -364,6 +364,9 @@ export class SqliteAgentStore {
     this.ensureColumn("lark_messages", "reply_send_attempted_at", "TEXT");
     this.ensureColumn("lark_retained_turns", "input_accepted", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("lark_retained_turns", "media_state", "TEXT");
+    this.ensureColumn("lark_retained_turns", "pending_message_id", "INTEGER");
+    this.ensureColumn("lark_retained_turns", "steered", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("lark_retained_turns", "steer_closed", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("lark_messages", "reply_recovery_attempts", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("lark_messages", "reply_recovery_checked_at", "TEXT");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_lark_messages_recovery_queue ON lark_messages(id) WHERE codex_status='queued' AND codex_dispatch_phase='queued'");

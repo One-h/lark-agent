@@ -198,9 +198,9 @@ test("standalone runtime deduplicates inbound messages and isolates trust scopes
   try {
     runtime.store.setSetting("trustedExecutionEnabled", "true");
     const message = { event_id: "evt-1", chat_id: "oc_1", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "hi" };
-    assert.equal((await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: message })).json().duplicate, false);
-    assert.equal((await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: message })).json().duplicate, true);
-    await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { ...message, event_id: "evt-2", sender_id: "ou_other" } });
+    assert.equal((await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: message })).json().duplicate, false);
+    assert.equal((await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: message })).json().duplicate, true);
+    await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { ...message, event_id: "evt-2", sender_id: "ou_other" } });
     const rows = (await runtime.app.inject({ method: "GET", url: "/v1/messages" })).json() as Array<{ event_id: string; trust_scope: string }>;
     assert.equal(rows.find((row) => row.event_id === "evt-1")?.trust_scope, "trusted");
     assert.equal(rows.find((row) => row.event_id === "evt-2")?.trust_scope, "untrusted");
@@ -214,7 +214,7 @@ test("group message reactions are opt-in, configurable and idempotent", async ()
   const reactions: Array<{ messageId: string; emojiType: string }> = [];
   const runtime = createRuntime({
     databasePath: file,
-    mode: "active",
+    mode: "active", runtimeToken: "fixture-acp",
     trustedSenderIds: [],
     reactionSender: (messageId, emojiType) => {
       reactions.push({ messageId, emojiType });
@@ -224,20 +224,20 @@ test("group message reactions are opt-in, configurable and idempotent", async ()
   const message = { event_id: "evt-reaction-1", message_id: "om_reaction_1", chat_id: "oc_group", chat_type: "group", sender_id: "ou_user", sender_type: "user", message_type: "text", content: "hello" };
   try {
     assert.equal((await runtime.app.inject({ method: "GET", url: "/v1/settings" })).json().groupMessageReactionEnabled, false);
-    await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: message });
+    await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: message });
     assert.deepEqual(reactions, []);
 
     const enabled = await runtime.app.inject({ method: "PATCH", url: "/v1/settings", payload: { groupMessageReactionEnabled: true, groupMessageReactionEmoji: "LAUGH" } });
     assert.equal(enabled.statusCode, 200);
     assert.equal(enabled.json().groupMessageReactionEmoji, "LAUGH");
     const next = { ...message, event_id: "evt-reaction-2", message_id: "om_reaction_2" };
-    await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: next });
+    await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: next });
     assert.deepEqual(reactions, []);
     const allowlisted = await runtime.app.inject({ method: "PATCH", url: "/v1/settings", payload: { groupMessageReactionChatIds: [" oc_group ", "oc_group"] } });
     assert.deepEqual(allowlisted.json().groupMessageReactionChatIds, ["oc_group"]);
     const allowed = { ...message, event_id: "evt-reaction-3", message_id: "om_reaction_3" };
-    await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: allowed });
-    await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: allowed });
+    await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: allowed });
+    await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: allowed });
     assert.deepEqual(reactions, [{ messageId: "om_reaction_3", emojiType: "LAUGH" }]);
     assert.equal((await runtime.app.inject({ method: "PATCH", url: "/v1/settings", payload: { groupMessageReactionChatIds: ["*"] } })).statusCode, 400);
     assert.equal((await runtime.app.inject({ method: "PATCH", url: "/v1/settings", payload: { groupMessageReactionEmoji: "NOT_REAL" } })).statusCode, 400);
@@ -277,7 +277,7 @@ test("message schema defaults legacy inserts to inbound and preserves event time
     assert.deepEqual(senderColumns.map((column) => column.name), ["chat_type", "sender_id", "message_at", "id"]);
     assert.deepEqual(recipientColumns.map((column) => column.name), ["chat_type", "recipient_id", "message_at", "id"]);
 
-    const response = await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-time", chat_id: "oc_time", chat_type: "group", sender_id: "ou_time", sender_type: "user", message_type: "text", content: "timed", root_id: "om_topic_root", thread_id: "omt_topic", create_time: "1788400000000" } });
+    const response = await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-time", chat_id: "oc_time", chat_type: "group", sender_id: "ou_time", sender_type: "user", message_type: "text", content: "timed", root_id: "om_topic_root", thread_id: "omt_topic", create_time: "1788400000000" } });
     assert.equal(response.statusCode, 200);
     const row = runtime.store.db.prepare("SELECT direction, sender_type, message_at, root_message_id, thread_id FROM lark_messages WHERE event_id='evt-time'").get() as { direction: string; sender_type: string; message_at: string; root_message_id: string; thread_id: string };
     assert.deepEqual(row, { direction: "inbound", sender_type: "user", message_at: new Date(1788400000000).toISOString(), root_message_id: "om_topic_root", thread_id: "omt_topic" });
@@ -289,12 +289,12 @@ test("queued text replies create one idempotent outbound message row", async () 
   const sentAt = "2026-09-03T01:02:03.000Z";
   const runtime = createRuntime({
     databasePath: file,
-    mode: "active",
+    mode: "active", runtimeToken: "fixture-acp",
     trustedSenderIds: [],
     textReplySender: () => ({ ok: true, messageId: "om_reply_out", chatId: "oc_reply", messageAt: sentAt, messageType: "text" })
   });
   try {
-    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-reply", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "question" } })).json() as { id: number };
+    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-reply", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "question" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_reply_in', reply_status='pending', reply_delivery_key='reply-key', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", inbound.id);
     assert.equal(retryPendingLarkTextReplies(), 1);
     assert.equal(retryPendingLarkTextReplies(), 0);
@@ -308,7 +308,7 @@ test("reply delivery does not retry after a platform success when outbound recor
   let sends = 0;
   const runtime = createRuntime({
     databasePath: file,
-    mode: "active",
+    mode: "active", runtimeToken: "fixture-acp",
     trustedSenderIds: [],
     textReplySender: () => {
       sends += 1;
@@ -316,7 +316,7 @@ test("reply delivery does not retry after a platform success when outbound recor
     }
   });
   try {
-    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-record-failure", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "question" } })).json() as { id: number };
+    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-record-failure", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "question" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_record_failure_in', reply_status='pending', reply_delivery_key='reply-key', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", inbound.id);
     runtime.store.db.exec("CREATE TRIGGER reject_outbound_record BEFORE INSERT ON lark_messages WHEN NEW.direction='outbound' BEGIN SELECT RAISE(FAIL, 'simulated outbound record failure'); END");
 
@@ -333,20 +333,20 @@ test("reply delivery preserves success without a platform message id and retries
   let shouldFail = false;
   const runtime = createRuntime({
     databasePath: file,
-    mode: "active",
+    mode: "active", runtimeToken: "fixture-acp",
     trustedSenderIds: [],
     textReplySender: () => shouldFail
       ? { ok: false, error: "simulated send failure" }
       : { ok: true, messageId: null, chatId: null, messageAt: null, messageType: "text" }
   });
   try {
-    const first = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-no-id", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "first" } })).json() as { id: number };
+    const first = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-no-id", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "first" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_no_id_in', reply_status='pending', reply_delivery_key='reply-key-1', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", first.id);
     assert.equal(retryPendingLarkTextReplies(), 1);
     assert.equal((runtime.store.db.prepare("SELECT reply_status FROM lark_messages WHERE id=?").get(first.id) as { reply_status: string }).reply_status, "sent");
 
     shouldFail = true;
-    const second = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-send-failure", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "second" } })).json() as { id: number };
+    const second = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-send-failure", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "second" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_send_failure_in', reply_status='pending', reply_delivery_key='reply-key-2', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", second.id);
     assert.equal(retryPendingLarkTextReplies(), 1);
     const failed = runtime.store.db.prepare("SELECT reply_status, reply_error, reply_delivery_attempts FROM lark_messages WHERE id=?").get(second.id);
@@ -370,7 +370,7 @@ test("proactive sends are persisted once and exposed through message DTOs", asyn
     runtime.store.setSetting("trustedExecutionEnabled", "true");
     const now = new Date().toISOString();
     runtime.store.db.prepare("INSERT INTO contacts (open_id,name,aliases,email,department,p2p_chat_id,updated_at) VALUES (?,?,?,?,?,?,?)").run("ou_contact", "Alice", "[]", null, null, "oc_contact", now);
-    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-proactive", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "给 Alice 发消息：hello" } })).json() as { id: number };
+    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-proactive", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "给 Alice 发消息：hello" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET codex_status='running',codex_turn_id='turn-proactive' WHERE id=?").run(inbound.id);
     const pending = runtime.app.inject({ headers: { authorization: "Bearer test-token" }, method: "POST", url: "/v1/internal/capabilities/lark.message.send/execute", payload: { input: { recipient: "Alice", text: "hello" }, context: { larkMessageId: inbound.id, chatId: "oc_owner", trustScope: "trusted", turnId: "turn-proactive" } } });
     assert.equal((await pending).statusCode, 200);
@@ -413,7 +413,7 @@ test("proactive delivery remains successful when outbound recording fails", asyn
     runtime.store.setSetting("trustedExecutionEnabled", "true");
     const now = new Date().toISOString();
     runtime.store.db.prepare("INSERT INTO contacts (open_id,name,aliases,email,department,p2p_chat_id,updated_at) VALUES (?,?,?,?,?,?,?)").run("ou_contact", "Alice", "[]", null, null, "oc_contact", now);
-    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt-proactive-record-failure", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "给 Alice 发消息：hello" } })).json() as { id: number };
+    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-proactive-record-failure", chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner", sender_type: "user", message_type: "text", content: "给 Alice 发消息：hello" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET codex_status='running',codex_turn_id='turn-proactive-record-failure' WHERE id=?").run(inbound.id);
     runtime.store.db.exec("CREATE TRIGGER reject_outbound_record BEFORE INSERT ON lark_messages WHEN NEW.direction='outbound' BEGIN SELECT RAISE(FAIL, 'simulated outbound record failure'); END");
     const pending = runtime.app.inject({ headers: { authorization: "Bearer test-token" }, method: "POST", url: "/v1/internal/capabilities/lark.message.send/execute", payload: { input: { recipient: "Alice", text: "hello" }, context: { larkMessageId: inbound.id, chatId: "oc_owner", trustScope: "trusted", turnId: "turn-proactive-record-failure" } } });
@@ -487,7 +487,7 @@ test("authenticated legacy outbound route cannot bypass group privacy review", a
     const now = new Date().toISOString();
     runtime.store.db.prepare("INSERT INTO contacts (open_id,name,aliases,updated_at) VALUES (?,?,?,?)")
       .run("ou_requester", "请求人", "[]", now);
-    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", payload: { event_id: "evt_host_reply", message_id: "om_host_source", chat_id: "oc_group", chat_type: "group", sender_id: "ou_requester", sender_type: "user", message_type: "text", content: "创建待办" } })).json() as { id: number };
+    const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt_host_reply", message_id: "om_host_source", chat_id: "oc_group", chat_type: "group", sender_id: "ou_requester", sender_type: "user", message_type: "text", content: "创建待办" } })).json() as { id: number };
     const response = await runtime.app.inject({
       method: "POST",
       url: "/v1/internal/outbound",
@@ -753,4 +753,13 @@ test("group replies require an exact mention of this bot", () => {
   assert.equal(parseLarkEvent(event, "ou_bot")?.mentioned, false);
   event.message.mentions = [{ id: { open_id: "ou_bot" } }];
   assert.equal(parseLarkEvent(event, "ou_bot")?.mentioned, true);
+});
+
+test("active Codex ACP injection and retries require authenticated local callers", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),"lark-acp-inbound-"));
+  const runtime = createRuntime({ databasePath: path.join(dir,"app.sqlite"),mode:"active",trustedSenderIds:["ou_owner"],runtimeToken:"fixture-acp" });
+  t.after(async()=>{await runtime.app.close();runtime.stop();fs.rmSync(dir,{recursive:true,force:true});});
+  for (const url of ["/v1/messages","/v1/messages/1/retry"])
+    assert.equal((await runtime.app.inject({method:"POST",url,payload:{chat_id:"oc_group",sender_id:"ou_owner"}})).statusCode,401);
+  assert.equal(runtime.store.db.prepare("SELECT count(*) FROM lark_messages").pluck().get(),0);
 });

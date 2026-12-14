@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
-import { serializeCodexAppServerMessage } from "@lark-agent/adapter-codex-app-server";
+import { serializeRpcMessage } from "./unicode.js";
 import { createHistoryImageBudget, createHistoryImageState, historyImagesAllowed, openLarkHistoryImage, searchLarkHistoryImages } from "./historyImages.js";
 
 test("history image search and open stay within the current chat, topic and turn candidates", async () => {
@@ -33,7 +33,7 @@ test("history image search and open stay within the current chat, topic and turn
     const state = createHistoryImageState();
     const search = searchLarkHistoryImages(store.db, main, state, { limit: 10 });
     assert.equal(search.success, true);
-    assert.doesNotThrow(() => serializeCodexAppServerMessage(search));
+    assert.doesNotThrow(() => serializeRpcMessage(search));
     const listed = JSON.parse((search.contentItems[0] as { text: string }).text) as { images: Array<{ localId: number; imageCount: number; preview: string }> };
     assert.doesNotMatch(listed.images[0].preview, /[\uD800-\uDFFF]/u);
     assert.ok(listed.images[0].preview.length <= 120);

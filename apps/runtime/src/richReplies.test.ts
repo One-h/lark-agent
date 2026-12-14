@@ -17,27 +17,15 @@ async function until(check: () => boolean) {
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-rich-replies-"));
-  const executable = path.join(root, "codex.mjs"), answer = path.join(root, "answer.txt");
-  fs.writeFileSync(executable, `#!${process.execPath}
-import fs from "node:fs";import readline from "node:readline";
-const send=x=>process.stdout.write(JSON.stringify(x)+"\\n");let turn=0;
-readline.createInterface({input:process.stdin}).on("line",line=>{const m=JSON.parse(line);
- if(m.method==="thread/start"||m.method==="thread/resume")send({id:m.id,result:{thread:{id:"rich-thread"}}});
- else if(m.method==="thread/loaded/list")send({id:m.id,result:{data:["rich-thread"],nextCursor:null}});
- else if(m.method==="thread/list")send({id:m.id,result:{data:m.params.archived?[]:[{id:"rich-thread"}],nextCursor:null}});
- else if(m.method==="turn/start"){
-  const id="rich-turn-"+(++turn);send({id:m.id,result:{turn:{id,status:"inProgress"}}});
-  setTimeout(()=>{const item={id:"answer",type:"agentMessage",phase:"final_answer",text:fs.readFileSync(${JSON.stringify(answer)},"utf8")};
-   send({method:"item/completed",params:{threadId:"rich-thread",turnId:id,item}});
-   send({method:"turn/completed",params:{threadId:"rich-thread",turn:{id,status:"completed",items:[item]}}});},20);
- }else if(m.method)send({id:m.id,result:{}});
-});`);
-  fs.chmodSync(executable, 0o755);
-  const previousExecutable = process.env.CODEX_EXECUTABLE;
-  process.env.CODEX_EXECUTABLE = executable;
+  const answer = path.join(root,"answer.txt");
+  const engine: import("@lark-agent/conversation-runtime").ExecutionEngine = {
+    driverKind:"acp",descriptor:{id:"codex",label:"Codex",models:[]},supportsPolicy:()=>true,async open(){
+      return {id:"rich-session",async run(){return {status:"completed",text:fs.readFileSync(answer,"utf8")};},close(){}};
+    }
+  };
   const sent: Array<{ text: string; key: string; presentation?: LarkReplyPresentation }> = [], media: string[] = [], events: string[] = [];
   let failText = false, failMedia = false, missingReceipt = false, notSent = false;
-  const options = { databasePath: path.join(root, "test.sqlite"), mode: "active" as const, workspaceRoot: root, trustedSenderIds: [],
+  const options = {executionEngines:[engine], databasePath: path.join(root, "test.sqlite"), mode: "active" as const, workspaceRoot: root, trustedSenderIds: [],
     textReplySender: (_id: string, text: string, key: string, presentation?: LarkReplyPresentation) => {
       sent.push({ text, key, presentation: presentation ? JSON.parse(JSON.stringify(presentation)) : undefined });
       events.push(failText ? "text-failed" : "text-sent");
@@ -68,7 +56,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{const m=JSON.pa
       assert.equal(enqueueLarkCodexReply(1), true); await until(() => row()?.codex_status === "answered");
     },
     async reopen() { await runtime.app.close(); runtime.stop(); runtime = createRuntime(options); await installMedia(); },
-    async close() { await runtime.app.close(); runtime.stop(); if (previousExecutable === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = previousExecutable; fs.rmSync(root, { recursive: true, force: true }); }
+    async close() { await runtime.app.close(); runtime.stop(); fs.rmSync(root, { recursive: true, force: true }); }
   };
 }
 
@@ -82,7 +70,6 @@ test("native final replies deliver post/card snapshots and archive readable orig
       assert.equal(archived.message_type, expected); assert.ok(archived.content.endsWith(source));
       assert.doesNotMatch(archived.content, /\"schema\":\"2.0\"/);
       assert.doesNotMatch(f.row().reply_delivery_payload, /oai-mem-citation|MEMORY\.md/);
-      assert.ok(fs.readFileSync(path.join(f.row().codex_task_dir, "codex.stdout.jsonl"), "utf8").includes("<oai-mem-citation>"));
       assert.equal(f.row().codex_reply, source); assert.equal(f.row().reply_status, "sent");
       assert.equal(f.events.filter(item => item === "DONE").length, 1);
     } finally { await f.close(); }

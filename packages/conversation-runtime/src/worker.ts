@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { defaultLarkAcknowledgeReactionEmoji, isLarkReactionEmojiType, larkReactionEmojiTypes } from "@lark-agent/adapter-lark-cli";
 import { config, db, getAppSettings, larkReactionSender, nowIso, type LarkMessageRow } from "./context.js";
 import { ensureOwnerMentionAssist, observeOwnerAssistContext, ownerMentionAssistSettings, ownerAssistSourceAllowed } from "./ownerMentionAssist.js";
-import { appendOwnerAssistContext, claimLarkCodexReply, decideLarkExecutionApprovalFromCard, scheduleLarkCodexReply, stageTaskProgressReply, stageGroupModelCommandReply } from "./responder.js";
+import { appendOwnerAssistContext, claimLarkCodexReply, scheduleLarkCodexReply, stageTaskProgressReply, stageGroupModelCommandReply } from "./responder.js";
 import { parseGroupModelCommand, applyGroupModelCommand } from "./groupModelCommand.js";
 import { applyLarkRoute } from "./runtimeHooks.js";
 import { backfillLarkContactsFromMessageMentions, upsertLarkContactsFromMentions } from "./contacts.js";
@@ -526,27 +526,7 @@ function handleApprovalLine(line: string): void {
   }
   try {
     const event = JSON.parse(trimmed) as LarkEvent;
-    const action = parseLarkExecutionApprovalAction(event);
-    if (!action) {
-      if (additionalApprovalHandler?.(event)) return;
-      console.warn("Lark approval callback skipped: unsupported card action");
-      return;
-    }
-    const operatorId = stringValue(event.operator_id);
-    const messageId = stringValue(event.message_id);
-    if (!operatorId || !messageId) {
-      console.warn("Lark approval callback skipped: missing operator_id or message_id");
-      return;
-    }
-    const result = decideLarkExecutionApprovalFromCard({
-      token: action.token,
-      decision: action.decision,
-      operatorId,
-      messageId
-    });
-    if (!result.ok) {
-      console.warn(`Lark approval callback rejected: ${result.status}`);
-    }
+    if (!additionalApprovalHandler?.(event)) console.warn("Lark approval callback skipped: unsupported card action");
   } catch (error) {
     console.warn(`Lark approval callback skipped: ${error instanceof Error ? error.message : String(error)}`);
   }

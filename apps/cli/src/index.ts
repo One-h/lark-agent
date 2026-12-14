@@ -93,7 +93,14 @@ function applyConfig(file: string): void {
   }
   const engineSpecs = Object.entries(parsed.engines).flatMap(([id, entry]) => {
     const launcher = entry.launcher ? stripQuotes(entry.launcher) : "";
-    if (!launcher || id === "codex") return [];
+    if (!launcher) return [];
+    if (["codex","agy","dsh","opencode","claude"].includes(id)) {
+      const prefix = "LARK_AGENT_" + id.toUpperCase() + "_ACP_";
+      process.env[prefix + "NATIVE_LAUNCHER"] ??= launcher;
+      if (entry.restricted_launcher) process.env[prefix + "RESTRICTED_LAUNCHER"] ??= stripQuotes(entry.restricted_launcher);
+      if (entry.models) process.env[prefix + "MODELS"] ??= parseArrayValue(entry.models).join(",");
+      return [];
+    }
     return [{
       id,
       label: entry.label ? stripQuotes(entry.label) : undefined,
@@ -121,7 +128,7 @@ if (process.argv[1]?.endsWith("index.ts")) {
     const commandAvailable = (name: string) => spawnSync("/bin/zsh", ["-lc", `command -v ${name}`], { encoding: "utf8" }).status === 0;
     const database = process.env.LARK_AGENT_DATABASE ?? "./lark-agent.sqlite";
     const workspace = process.env.LARK_AGENT_WORKSPACE_ROOT ?? process.cwd();
-    console.log(JSON.stringify({ config: resolvedConfig, node: process.versions.node, codex: commandAvailable("codex"), larkCli: commandAvailable("lark-cli"), workspace: { path: workspace, exists: fs.existsSync(workspace) }, database: path.resolve(database), mode: process.env.LARK_AGENT_MODE ?? "shadow" }, null, 2));
+    console.log(JSON.stringify({ config: resolvedConfig, node: process.versions.node, codex: commandAvailable("codex"), codexAcp: process.env.LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER ? fs.existsSync(process.env.LARK_AGENT_CODEX_ACP_NATIVE_LAUNCHER) : commandAvailable("codex-acp"), larkCli: commandAvailable("lark-cli"), workspace: { path: workspace, exists: fs.existsSync(workspace) }, database: path.resolve(database), mode: process.env.LARK_AGENT_MODE ?? "shadow" }, null, 2));
     process.exit(0);
   }
   if (command === "serve") {

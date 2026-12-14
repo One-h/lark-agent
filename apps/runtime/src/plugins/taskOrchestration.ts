@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { configuredLarkCodexReasoningEffort, unicodeSafePrefix } from "@lark-agent/conversation-runtime";
 import { acpDiagnostic, formatAcpFailure, LarkApprovalError, sanitizeLarkReply, type ExecutionWorkSummary } from "@lark-agent/conversation-runtime";
 import type { LarkWorkerProgressState } from "@lark-agent/adapter-lark-cli";
 import { deliveredReport } from "./taskProgress.js";
@@ -55,7 +55,7 @@ type Snapshot = {
   nativeIdentity?: { sessionId: string; turnId: string | null };
   sessionProof?: string;
   status: { state: string; diagnostic?: unknown; sessionId?: string | null; result?: { status: string; text?: string } };
-  approvals: { id: string; operation?: { engineId: string; text: string; cwd: string } }[];
+  approvals: { id: string; inputId?: string; operation?: { engineId: string; text: string; cwd: string } }[];
   inputs?: { id: string; state: "accepted" | "notAccepted" | "uncertain" | "pending" }[];
 };
 export type TaskEngineHost = {
@@ -319,7 +319,7 @@ export class TaskOrchestration {
     const engines = workspace && workspace !== host.workspace ? host.taskWorkspaces?.find(entry => entry.cwd === workspace)?.engines : host.engines;
     return host.workspace === this.options.workspace()
       && (engines ?? []).some(engine => engine.id === route.engine
-      && (trusted ? engine.trusted : engine.restricted) && (engine.id !== "codex" || !route.model || engine.models.length === 0 || engine.models.includes(route.model)));
+      && (trusted ? engine.trusted : engine.restricted));
   }
 
   private spec(task: Task): Contract { return JSON.parse(task.spec) as Contract; }
@@ -842,7 +842,7 @@ export class TaskOrchestration {
           grant = record.turnGrant;
       }
     }
-    return { sourceId, grant, workspace: job.workspace ?? this.options.workspace(), revision: task.contract_revision };
+    return { sourceId, inputId: input.id === job.id ? undefined : input.id, grant, workspace: job.workspace ?? this.options.workspace(), revision: task.contract_revision };
   }
 
   async confirmActiveWorkerJob(jobId: string, generation: string, signal?: AbortSignal): Promise<boolean> {
@@ -904,7 +904,11 @@ export class TaskOrchestration {
               ? "engine_receipt_unavailable" : "engine_snapshot_mismatch");
             continue;
           }
+          // An input receipt and its first permission can arrive together.
+          // Bind the input before any permission is considered.
+          const handoff = job.kind === "worker" && this.reconcileFollowUp(job, snapshot);
           for (const pending of snapshot.approvals) {
+            if (handoff && snapshot.inputs?.some(input => input.state === "pending")) continue;
             if (this.pendingApprovals.has(pending.id)) continue;
             const stillSubmitted = () => Boolean(this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'")
               .get(job.id, ref.generation));
@@ -915,7 +919,8 @@ export class TaskOrchestration {
               if (!signal.aborted && response?.accepted && job.kind === "worker" && stillSubmitted())
                 this.workerIssue(job, allow ? null : approvalIssue(pending.operation?.text ?? "", error));
             };
-            if (!this.options.authorizeOperation || !pending.operation || pending.operation.engineId !== snapshot.engineId) {
+            if (!this.options.authorizeOperation || !pending.operation || pending.operation.engineId !== snapshot.engineId
+              || (job.kind === "worker" && this.workerTurn(job.id)?.inputId !== pending.inputId)) {
               await answer(false);
               if (signal.aborted) return;
               continue;
@@ -928,7 +933,7 @@ export class TaskOrchestration {
               if (!stillCurrent()) return false;
               const active = await this.options.host.call<Snapshot | null>({ method: "attach", ...ref, afterSequence: 0 }, signal);
               return stillCurrent() && active?.status.state === "active" && active.engineId === snapshot.engineId
-                && active.approvals.some(request => request.id === pending.id);
+                && active.approvals.some(request => request.id === pending.id && request.inputId === pending.inputId);
             } : undefined;
             void this.options.authorizeOperation(origin, job.id, { id: pending.id, ...pending.operation },
               signal, stillCurrent, confirmWorkerRequest)
@@ -942,13 +947,13 @@ export class TaskOrchestration {
             this.db.prepare("UPDATE lark_orchestration_jobs SET native_session_id=?,native_turn_id=COALESCE(?,native_turn_id) WHERE id=?")
               .run(snapshot.nativeIdentity?.sessionId ?? status.sessionId, snapshot.nativeIdentity?.turnId ?? null, job.id);
           if (["finished", "failed"].includes(status.state)) {
-            this.reconcileFollowUp(job, snapshot);
             const completed = status.state === "finished" && status.result?.status === "completed";
             this.finish(job, completed ? "completed" : "failed", snapshot);
             await this.acknowledge(job, signal);
           } else {
             this.reportHandoff(job.task_id, snapshot.work && { ...snapshot.work, waitingApproval: snapshot.approvals.length > 0 });
-            if (status.state === "active" && this.options.allows(taskOrigin(task), "execute")) await this.offerFollowUp(job, snapshot, signal);
+            if (status.state === "active" && !handoff && !snapshot.approvals.length && this.options.allows(taskOrigin(task), "execute"))
+              await this.offerFollowUp(job, signal);
           }
         } catch (error) {
           if (signal.aborted) return;
@@ -1022,7 +1027,7 @@ export class TaskOrchestration {
         const proof = job.kind === "worker" ? task.worker_proof : job.resume_proof;
         try {
           await this.options.host.call({ method: "start", generation: host.generation, id: job.id, engineId: route.engine,
-            lane: "task", taskId: task.id, ...(job.kind === "worker" ? { workerTools: true } : {}),
+            lane: "task", taskId: task.id, reasoningEffort: configuredLarkCodexReasoningEffort(), ...(job.kind === "worker" ? { workerTools: true } : {}),
             ...(proof ? { resumeProof: proof } : {}),
             text: prompt, sessionId: job.kind === "worker" ? task.worker_session : job.resume_session, model: route.model ?? null,
             ...(workspace !== host.workspace ? { cwd: workspace } : {}),
@@ -1056,9 +1061,8 @@ export class TaskOrchestration {
     if (!signal.aborted && result?.acknowledged) this.db.prepare("UPDATE lark_orchestration_jobs SET needs_ack=0 WHERE id=?").run(job.id);
   }
 
-  private async offerFollowUp(job: Job, snapshot: Snapshot, signal: AbortSignal) {
+  private async offerFollowUp(job: Job, signal: AbortSignal) {
     if (job.kind !== "worker") return;
-    if (this.reconcileFollowUp(job, snapshot)) return;
     const next = this.db.prepare(`SELECT * FROM lark_orchestration_jobs WHERE task_id=? AND kind='worker'
       AND state='queued' AND parent_id IS NULL ORDER BY rowid LIMIT 1`).get(job.task_id) as Job | undefined;
     if (!next) return;

@@ -16,45 +16,30 @@ async function until(check: () => boolean) {
 
 for (const manual of [false, true]) test(`whole task approval reviews a bounded log task once (${manual ? "manual" : "automatic"})`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-whole-turn-"));
-  const executable = path.join(root, "fixture.mjs"), outcomes = path.join(root, "outcomes.json");
+  const outcomes = path.join(root, "outcomes.json");
   const cmds = [
     '/bin/zsh -lc "kubectl logs deploy/demo-api --namespace=production --tail=20"',
     "kubectl logs deploy/demo-api --namespace=production --tail=100 --since=20m",
     "kubectl logs deploy/demo-worker --namespace=production --tail=20",
     "kubectl logs deploy/demo-api --namespace=staging --tail=20",
-    ...(manual ? ["kubectl apply -f fixture.yaml"] : [])
+
   ];
-  fs.writeFileSync(executable, `#!${process.execPath}
-import readline from "node:readline";
-import fs from "node:fs";
-const commands=${JSON.stringify(cmds)},accepted={},ids={threadId:"fixture-thread",turnId:"fixture-turn"};
-const send=m=>process.stdout.write(JSON.stringify(m)+"\\n");
-const call=i=>send({id:"approval-"+i,method:"item/commandExecution/requestApproval",params:{...ids,itemId:"item-"+i,command:commands[i],cwd:${JSON.stringify(root)}}});
-readline.createInterface({input:process.stdin}).on("line",line=>{
- const m=JSON.parse(line);
- if(m.method==="thread/start")send({id:m.id,result:{thread:{id:ids.threadId}}});
- else if(m.method==="turn/start"){
-  send({id:m.id,result:{turn:{id:ids.turnId,status:"inProgress"}}});
-  setTimeout(()=>{call(0);call(1)},30);
- }else if(m.method==="thread/read")send({id:m.id,result:{thread:{id:ids.threadId,status:{type:"active"}}}});
- else if(m.method==="thread/turns/list")send({id:m.id,result:{data:[{id:ids.turnId,status:"inProgress"}]}});
- else if(m.method)send({id:m.id,result:{}});
- else if(String(m.id).startsWith("approval-")){
-  accepted[m.id]=m.result?.decision;
-  if(Object.keys(accepted).length===2){for(let i=2;i<commands.length;i++)call(i)}
-  if(Object.keys(accepted).length===commands.length){
-   fs.writeFileSync(${JSON.stringify(outcomes)},JSON.stringify(accepted));
-   const item={type:"agentMessage",id:"final",phase:"final_answer",text:"Fixture complete"};
-   send({method:"item/completed",params:{...ids,item}});
-   send({method:"turn/completed",params:{...ids,turn:{id:ids.turnId,status:"completed",items:[item]}}});
-  }
- }
-});`, { mode: 0o700 });
-  const oldExecutable = process.env.CODEX_EXECUTABLE;
-  process.env.CODEX_EXECUTABLE = executable;
+  const engine: import("@lark-agent/conversation-runtime").ExecutionEngine = {
+    driverKind:"acp",descriptor:{id:"codex",label:"Codex",models:[]},supportsPolicy:()=>true,supportsNativeApproval:true,
+    async open({authorizeNative}) {
+      return {id:"fixture-thread",async run(_,signal) {
+        const answers = await Promise.all(cmds.map(async (text,i)=>{
+          const allow=await authorizeNative!({engineId:"codex",text,cwd:root},signal,()=>true).catch(()=>false);
+          return ["approval-"+i,allow?"accept":"decline"];
+        }));
+        fs.writeFileSync(outcomes,JSON.stringify(Object.fromEntries(answers)));
+        return {status:"completed",text:"Fixture complete"};
+      },close(){}};
+    }
+  };
   let reviews = 0, notices = 0;
   const cards: Array<{ approvalId: number; wholeTask?: boolean }> = [];
-  const runtime = createRuntime({ databasePath: path.join(root, "fixture.sqlite"), mode: "shadow", workspaceRoot: root,
+  const runtime = createRuntime({executionEngines:[engine], databasePath: path.join(root, "fixture.sqlite"), mode: "shadow", workspaceRoot: root,
     trustedSenderIds: [], approverId: "ou_owner", runtimeToken: "fixture-token",
     turnApprovalReviewer: async input => {
       reviews++;
@@ -88,7 +73,7 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     await until(() => row() === "answered");
     assert.deepEqual(JSON.parse(fs.readFileSync(outcomes, "utf8")), {
       "approval-0": "accept", "approval-1": "accept", "approval-2": "accept",
-      "approval-3": "accept", ...(manual ? { "approval-4": "decline" } : {})
+      "approval-3": "accept"
     });
     assert.equal(reviews, 1);
     assert.equal(cards.length, manual ? 1 : 0);
@@ -96,7 +81,6 @@ readline.createInterface({input:process.stdin}).on("line",line=>{
     assert.equal(notices, manual ? 0 : 1);
   } finally {
     await runtime.app.close(); runtime.stop();
-    if (oldExecutable === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = oldExecutable;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -5,9 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-import { claimLarkCodexReply, deliverLarkOutboxRow, inspectInterruptedLarkReplies, inspectInterruptedLarkTurns,
+import { claimLarkCodexReply, deliverLarkOutboxRow, inspectInterruptedLarkReplies,
   onLarkTurnObservation, resumeQueuedLarkCodexReplies, retryPendingLarkTextReplies, type ExecutionEngine, type LarkTurnObservation } from "@lark-agent/conversation-runtime";
-import { reconcileInterruptedNativeTurns } from "../../../packages/conversation-runtime/src/crashRecovery.js";
 import { createRuntime } from "./index.js";
 
 async function waitFor(predicate: () => boolean) {
@@ -18,12 +17,21 @@ async function waitFor(predicate: () => boolean) {
   }
 }
 
+// The synthetic inbound message IDs must stay local, including readback.
+function mockLarkCli(root: string) {
+  const before = process.env.PATH;
+  fs.writeFileSync(path.join(root, "lark-cli"), '#!/bin/sh\necho "{}"\n', { mode: 0o700 });
+  process.env.PATH = root + path.delimiter + before;
+  return () => { process.env.PATH = before; };
+}
+
 const headers = { authorization: "Bearer fixture-recovery" };
 const options = (root: string) => ({ databasePath: path.join(root, "test.sqlite"), workspaceRoot: root, mode: "active" as const,
   trustedSenderIds: [], runtimeToken: "fixture-recovery", approverId: "ou_owner" });
 
 test("crash recovery preserves queued input, invalidates approvals and supplements only unattempted delivery", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-crash-recovery-"));
+  const restoreCli = mockLarkCli(root);
   const dispatched: string[] = [], sent: string[] = [];
   const engine: ExecutionEngine = { descriptor: { id: "fixture", label: "Fixture", models: [] },
     supportsPolicy: () => true, open: async () => ({ id: "fixture-session", run: async text => {
@@ -84,15 +92,6 @@ test("crash recovery preserves queued input, invalidates approvals and supplemen
     assert.equal(db().prepare("SELECT status FROM lark_capability_invocations WHERE lark_message_id=4").pluck().get(),"failed");
     const retries = await runtime.app.inject({ method: "POST", url: "/v1/messages/4/retry", headers });
     assert.equal(retries.statusCode,409); assert.equal(retries.json().code,"LARK_EXECUTION_NEEDS_REVIEW");
-    const methods: string[] = [];
-    await reconcileInterruptedNativeTurns(db(), async (method,params) => {
-      methods.push(method);
-      assert.equal(params.threadId,"old-thread");
-      return method === "thread/read" ? { thread: { id: "old-thread", status: { type: "idle" } } } :
-        { data: [{ id: "old-turn", status: "completed", items: [{ type: "agentMessage", text: "not a committed reply" }] }] };
-    });
-    assert.deepEqual(methods,["thread/read","thread/turns/list"]);
-    assert.equal(row(4).codex_recovery_engine_status,"completed");
     assert.equal(row(4).codex_status,"failed");
     assert.equal(row(4).reply_delivery_key,null);
     assert.equal(retryPendingLarkTextReplies(),1);
@@ -107,7 +106,10 @@ test("crash recovery preserves queued input, invalidates approvals and supplemen
     assert.equal(row(11).reply_status,"failed");
     resumeQueuedLarkCodexReplies(); resumeQueuedLarkCodexReplies();
     await waitFor(() => row(2).reply_status === "sent" && row(3).reply_status === "sent" && row(9).codex_status === "skipped");
-    assert.deepEqual(dispatched.map(prompt => prompt.split("\n").at(-1)),["safe queue","safe preparation"]);
+    assert.equal(dispatched.length, 2);
+    assert.match(dispatched[0], /safe queue/);
+    assert.match(dispatched[1], /safe preparation/);
+    assert(dispatched.every(prompt => !prompt.includes("do not replay")));
     assert.deepEqual(sent,["staged reply","fresh answer","fresh answer"]);
 
     db().exec("CREATE TRIGGER fixture_admission_crash BEFORE UPDATE OF codex_dispatch_phase ON lark_messages WHEN NEW.message_id='om_atomic' BEGIN SELECT RAISE(ABORT,'fixture admission interrupted'); END");
@@ -121,7 +123,7 @@ test("crash recovery preserves queued input, invalidates approvals and supplemen
     assert.equal((await request()).json().duplicate,true);
     await waitFor(() => db().prepare("SELECT reply_status FROM lark_messages WHERE message_id='om_atomic'").pluck().get()==="sent");
     assert.equal(dispatched.length,3);
-  } finally { await runtime.app.close(); runtime.stop(); fs.rmSync(root,{recursive:true,force:true}); }
+  } finally { restoreCli(); await runtime.app.close(); runtime.stop(); fs.rmSync(root,{recursive:true,force:true}); }
 });
 
 test("crash recovery survives process loss before engine result and before local delivery receipt", async () => {
@@ -146,6 +148,7 @@ test("crash recovery survives process loss before engine result and before local
   `;
   for (const phase of ["engine","receipt"]) {
     const root=fs.mkdtempSync(path.join(os.tmpdir(),"lark-hard-crash-"));
+    const restoreCli = mockLarkCli(root);
     try {
       const child=spawnSync(process.execPath,["--import","tsx","--input-type=module","-e",script,root,phase],{encoding:"utf8",timeout:12_000});
       assert.equal(child.status,73,child.stderr || child.stdout);
@@ -185,79 +188,6 @@ test("crash recovery survives process loss before engine result and before local
         assert.equal(attempts,0);
         assert.equal(fs.readFileSync(path.join(root,"trace"),"utf8"),phase==="engine"?"engine\n":"engine\ntransport\n");
       } finally { subscription.close(); await runtime.app.close();runtime.stop(); }
-    } finally { fs.rmSync(root,{recursive:true,force:true}); }
-  }
-});
-
-test("automatic recovery delivers a confirmed Codex result and reruns only a proven no-tool interrupted turn", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(),"lark-auto-recovery-"));
-  const executable = path.join(root,"codex.mjs"), trace = path.join(root,"trace"), completion = path.join(root,"old-completed");
-  const prior = process.env.CODEX_EXECUTABLE;
-  fs.writeFileSync(executable,`#!${process.execPath}
-import fs from "node:fs"; import readline from "node:readline";
-const log=method=>fs.appendFileSync(${JSON.stringify(trace)},method+"\\n");
-const send=x=>process.stdout.write(JSON.stringify(x)+"\\n");
-readline.createInterface({input:process.stdin}).on("line",line=>{
-  const req=JSON.parse(line), p=req.params??{}, thread=p.threadId??"new-thread";
-  log(req.method??"response");
-  const ret=result=>send({id:req.id,result});
-  const input="om_"+thread.replace(/^old-/,"");
-  const live=thread==="old-live"&&!fs.existsSync(${JSON.stringify(completion)});
-  if(req.method==="thread/read")ret({thread:{id:thread,status:{type:live?"active":"idle"}}});
-  else if(req.method==="thread/turns/list")ret({data:[{id:"old-turn",status:live?"inProgress":["old-done","old-live"].includes(thread)?"completed":"interrupted"}]});
-  else if(req.method==="thread/items/list"){
-    const typed=[{type:"userMessage",clientId:input}];
-    if(["old-done","old-live"].includes(thread))typed.push({type:"agentMessage",phase:"final_answer",text:"restored result"});
-    if(thread==="old-tool")typed.push({type:"commandExecution",status:"completed"});
-    ret({nextCursor:thread==="old-partial"?"more":null,data:typed.map(item=>({turnId:"old-turn",item}))});
-  }
-  else if(req.method==="thread/start")ret({thread:{id:"new-thread"}});
-  else if(req.method==="turn/start"){
-    ret({turn:{id:"new-turn",status:"inProgress"}});
-    setTimeout(()=>{
-      const params={threadId:"new-thread",turnId:"new-turn"};
-      const item={type:"agentMessage",id:"result",phase:"final_answer",text:"retry result"};
-      send({method:"item/completed",params:{...params,item}});
-      send({method:"turn/completed",params:{...params,turn:{id:"new-turn",status:"completed",items:[item]}}});
-    },20);
-  }else if(req.method)ret({});
-});`,{mode:0o700});
-  process.env.CODEX_EXECUTABLE = executable;
-  const sent: Array<{ anchor: string; text: string }> = [];
-  const setup=()=>createRuntime({...options(root),reactionSender:()=>({ok:true}),textReplySender:(anchor,text)=>{
-    sent.push({anchor,text});return {ok:true,messageId:`om_answer${sent.length}`,chatId:null,messageAt:null,messageType:"text"};
-  }});
-  let runtime=setup();
-  try {
-    for(const [id,key] of [[1,"done"],[2,"retry"],[3,"tool"],[4,"partial"],[5,"budget"],[6,"live"]] as const) {
-      runtime.store.db.prepare(`INSERT INTO lark_messages(id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,
-        mentioned,reply_trigger,reply_status,codex_status,content,raw_json,received_at,created_at)
-        VALUES(?, ?, ?, 'p2p','ou_requester','user','text',1,'p2p','pending','skipped',?,'{}','2026-11-23','2026-11-23')`).run(id,"om_"+key,"oc_"+key,key);
-      assert(claimLarkCodexReply(id));
-      runtime.store.db.prepare(`UPDATE lark_messages SET codex_status='running',codex_dispatch_phase='submitted',
-        codex_recovery_readonly=1,codex_recovery_replays=?,codex_session_id=?,codex_turn_id='old-turn' WHERE id=?`).run(key==="budget"?1:0,"old-"+key,id);
-    }
-    await runtime.app.close();runtime.stop();runtime=setup();
-    await inspectInterruptedLarkTurns();
-    const row=(id:number)=>runtime.store.db.prepare("SELECT * FROM lark_messages WHERE id=?").get(id) as Record<string,unknown>;
-    assert.equal(row(1).codex_status,"answered");assert.equal(row(1).reply_status,"pending");
-    assert.equal(row(2).codex_status,"queued");assert.equal(row(2).codex_recovery_replays,1);
-    assert.equal(row(3).codex_dispatch_phase,"needs_review");
-    assert.equal(row(4).codex_dispatch_phase,"needs_review");
-    assert.equal(row(5).codex_dispatch_phase,"needs_review");
-    assert.equal(row(6).codex_recovery_engine_status,"active");
-    assert.equal(row(6).codex_dispatch_phase,"needs_review");
-    fs.writeFileSync(completion,"yes");
-    runtime.store.db.prepare("UPDATE lark_messages SET codex_recovery_checked_at='1970-01-01' WHERE id=6").run();
-    await inspectInterruptedLarkTurns();
-    assert.equal(row(6).codex_status,"answered");
-    assert.equal(retryPendingLarkTextReplies(),2);
-    resumeQueuedLarkCodexReplies();resumeQueuedLarkCodexReplies();
-    await waitFor(()=>row(2).reply_status==="sent");
-    assert.deepEqual(sent,[{anchor:"om_done",text:"restored result"},{anchor:"om_live",text:"restored result"},{anchor:"om_retry",text:"retry result"}]);
-    assert.equal(fs.readFileSync(trace,"utf8").split("\n").filter(rpc=>rpc==="turn/start").length,1);
-  } finally {
-    await runtime.app.close();runtime.stop();fs.rmSync(root,{recursive:true,force:true});
-    if(prior===undefined)delete process.env.CODEX_EXECUTABLE;else process.env.CODEX_EXECUTABLE=prior;
+    } finally { restoreCli(); fs.rmSync(root,{recursive:true,force:true}); }
   }
 });

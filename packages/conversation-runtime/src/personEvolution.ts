@@ -1,26 +1,23 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { CodexAppServerClient } from "@lark-agent/adapter-codex-app-server";
-import { configuredLarkCodexModel, db, nowIso } from "./context.js";
+import { isolatedAcpJson } from "./isolatedAcp.js";
+import { db, nowIso } from "./context.js";
 import { adapterCapabilities } from "./executionEngines.js";
 import { getPersonEvolutionExecutionRoute, resolveRegisteredExecutionEngine } from "./topicExecution.js";
 import { runStructuredOutputWithEngine } from "./universalCapabilities.js";
 import {
-  applyPersonEvolutionPatch,
-  decayStalePersonFacetsAndMemories,
-  ensurePersonEntity,
-  listPersonFacets,
-  listPersonMemories,
-  personFacetDimensions,
-  personMemoryCategories,
-  sanitizePersonText,
-  validPersonOpenId,
-  type PersonEntity,
-  type PersonEvolutionChange,
-  type PersonEvolutionPatch,
-  type PersonFacet,
-  type PersonMemory
+applyPersonEvolutionPatch,
+decayStalePersonFacetsAndMemories,
+ensurePersonEntity,
+listPersonFacets,
+listPersonMemories,
+personFacetDimensions,
+personMemoryCategories,
+sanitizePersonText,
+validPersonOpenId,
+type PersonEntity,
+type PersonEvolutionChange,
+type PersonEvolutionPatch,
+type PersonFacet,
+type PersonMemory
 } from "./personEntity.js";
 
 export type EvolutionConversationTurn = {
@@ -90,26 +87,6 @@ function recordEvolutionFailure(openId: string, nowMs = Date.now()): void {
   const failures = (prev?.failures ?? 0) + 1;
   const delay = failureBackoffStepsMs[Math.min(failures - 1, failureBackoffStepsMs.length - 1)];
   failureBackoffByOpenId.set(openId, { failures, nextRetryAtMs: nowMs + delay });
-}
-
-function safeRemoveTempDir(dir: string): void {
-  try {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 });
-  } catch {
-    // Best-effort cleanup when child process is still flushing files on SIGTERM.
-  }
-}
-
-function readUserCodexDefaultModel(): string | null {
-  try {
-    const cfgPath = path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "config.toml");
-    if (!fs.existsSync(cfgPath)) return null;
-    const text = fs.readFileSync(cfgPath, "utf8");
-    const match = text.match(/^\s*model\s*=\s*"([^"]+)"/m);
-    return match?.[1]?.trim() || null;
-  } catch {
-    return null;
-  }
 }
 
 const evolutionOutputSchema: Record<string, unknown> = {
@@ -252,140 +229,6 @@ function normalizeExtractorOutput(raw: unknown): PersonEvolutionPatch {
   return { profilePatch, facetOps, memoryOps };
 }
 
-async function isolatedCodexStructuredExtraction<T>(options: {
-  systemInstructions: string;
-  inputJson: string;
-  schema: Record<string, unknown>;
-  parse: (raw: unknown) => T;
-  explicitModel: string | null;
-  timeoutMs: number;
-}): Promise<T> {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-person-evolve-"));
-  const control = path.join(root, "control");
-  const work = path.join(root, "work");
-  fs.mkdirSync(control, { mode: 0o700 });
-  fs.mkdirSync(work, { mode: 0o700 });
-  const auth = path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "auth.json");
-  if (fs.existsSync(auth)) {
-    fs.copyFileSync(auth, path.join(control, "auth.json"));
-    fs.chmodSync(path.join(control, "auth.json"), 0o600);
-  }
-  const proxy = process.env.LARK_CODEX_HTTPS_PROXY?.trim();
-  const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
-    HOME: control,
-    CODEX_HOME: control,
-    TMPDIR: os.tmpdir(),
-    LANG: process.env.LANG ?? "en_US.UTF-8",
-    LC_ALL: process.env.LC_ALL,
-    SYSTEMROOT: process.env.SYSTEMROOT,
-    CODEX_EXECUTABLE: process.env.CODEX_EXECUTABLE,
-    LARK_CODEX_HTTPS_PROXY: process.env.LARK_CODEX_HTTPS_PROXY,
-    HTTPS_PROXY: process.env.HTTPS_PROXY ?? proxy,
-    https_proxy: process.env.https_proxy ?? proxy,
-    HTTP_PROXY: process.env.HTTP_PROXY ?? proxy,
-    http_proxy: process.env.http_proxy ?? proxy,
-    ALL_PROXY: process.env.ALL_PROXY,
-    all_proxy: process.env.all_proxy,
-    NO_PROXY: process.env.NO_PROXY,
-    no_proxy: process.env.no_proxy
-  };
-  const client = new CodexAppServerClient(() => work, {
-    env: () => env,
-    config: () => [
-      'default_permissions="lark-person-evolve"',
-      `permissions.lark-person-evolve.filesystem={":root"="deny",":minimal"="read",${JSON.stringify(work)}="read"}`,
-      "permissions.lark-person-evolve.network.enabled=false",
-      "features.apps=false",
-      "features.plugins=false",
-      "features.shell_tool=false",
-      "features.memories=false",
-      "features.skill_search=false",
-      "features.code_mode_host=false",
-      "project_doc_max_bytes=0",
-      'web_search="disabled"'
-    ]
-  });
-
-  let threadId = "";
-  let answer = "";
-  let lastTurnError = "";
-  let resolveDone!: (value: T) => void;
-  let rejectDone!: (error: Error) => void;
-  const completed = new Promise<T>((resolve, reject) => {
-    resolveDone = resolve;
-    rejectDone = reject;
-  });
-  void completed.catch(() => undefined);
-
-  const timer = setTimeout(() => {
-    rejectDone(new Error("人物认知异步提炼超时"));
-    client.stop();
-  }, options.timeoutMs);
-
-  client.onExit(() => rejectDone(new Error("人物认知提炼服务提前退出")));
-  client.onRequest((request) => {
-    client.rejectRequest(request.id, -32601, "No tools allowed in person evolution worker");
-    rejectDone(new Error("人物认知提炼尝试调用未授权工具"));
-    client.stop();
-    return true;
-  });
-  client.onNotification((notification) => {
-    const params = notification.params as Record<string, unknown> | undefined;
-    if (notification.method === "error") {
-      const msg = typeof params?.message === "string"
-        ? params.message
-        : (typeof (params?.error as { message?: unknown } | undefined)?.message === "string"
-          ? String((params?.error as { message: string }).message)
-          : "");
-      if (msg) lastTurnError = msg;
-    }
-    if (!threadId || params?.threadId !== threadId) return;
-    const item = params.item as { type?: string; text?: string } | undefined;
-    if (notification.method === "item/completed" && item?.type === "agentMessage") {
-      answer = item.text ?? "";
-    }
-    if (notification.method === "turn/completed") {
-      const turn = params.turn as { status?: string; error?: { message?: string } } | undefined;
-      if (turn?.status !== "completed") {
-        const detail = turn?.error?.message || lastTurnError;
-        rejectDone(new Error(detail ? `人物认知提炼未完成: ${detail}` : "人物认知提炼未完成"));
-        return;
-      }
-      try {
-        resolveDone(options.parse(JSON.parse(answer)));
-      } catch {
-        rejectDone(new Error("人物认知提炼输出 JSON 无效"));
-      }
-    }
-  });
-
-  try {
-    const model = options.explicitModel || configuredLarkCodexModel() || readUserCodexDefaultModel() || "gpt-6.1-sol";
-    const started = await client.request<{ thread: { id: string } }>("thread/start", {
-      model,
-      cwd: work,
-      ephemeral: true,
-      approvalPolicy: "never",
-      permissions: "lark-person-evolve",
-      baseInstructions: options.systemInstructions,
-      dynamicTools: [],
-      config: { model_reasoning_effort: "low" }
-    });
-    threadId = started.thread.id;
-    await client.request("turn/start", {
-      threadId,
-      input: [{ type: "text", text: options.inputJson }],
-      outputSchema: options.schema
-    });
-    return await completed;
-  } finally {
-    clearTimeout(timer);
-    client.stop();
-    safeRemoveTempDir(root);
-  }
-}
-
 export async function runPersonStructuredExtraction<T>(options: {
   systemInstructions: string;
   inputJson: string;
@@ -396,11 +239,8 @@ export async function runPersonStructuredExtraction<T>(options: {
   const timeoutMs = options.timeoutMs ?? 90_000;
   const route = getPersonEvolutionExecutionRoute();
   if (route.engineId === "codex") {
-    return isolatedCodexStructuredExtraction({
-      ...options,
-      explicitModel: route.model,
-      timeoutMs
-    });
+    return isolatedAcpJson({ prompt: options.systemInstructions + "\n\n输入 JSON：\n" + options.inputJson,
+      model: route.model, timeoutMs, schema: options.schema, parse: text => options.parse(JSON.parse(text)) });
   }
   const engine = resolveRegisteredExecutionEngine(route);
   if (!engine) {

@@ -97,12 +97,12 @@ async function handle({id, method, params}) {
     assert.match(prompt, /Fixture Member = ou_member/);
     assert.match(prompt, /<at user_id=/);
     assert.doesNotMatch(prompt, /Other topic private fixture|Other chat private fixture/);
-    const output = prompt.match(/attach_files 登记 (.+) 内的交付文件/)?.[1];
+    const output = prompt.match(/附件：将要交付的图片或文档生成到 (.+)，再调用 lark_stickers MCP 的 attach_files/)?.[1];
     assert(output);
     fs.writeFileSync(output + "/proof.txt", "fixture attachment");
     fs.writeFileSync(output + "/proof.png", Buffer.from(${JSON.stringify(png)}, "base64"));
     const mediaCall = (name,input,context_token=context) => media.callTool({name,arguments:{context_token,...input}});
-    assert.deepEqual((await media.listTools()).tools.map(x=>x.name).sort(),["attach_files","history_images_open","history_images_search","search","select"]);
+    assert.deepEqual((await media.listTools()).tools.map(x=>x.name).sort(),["attach_files","history_images_open","history_images_search","owner_assist_decision","search","select"]);
     assert.equal((await mediaCall("attach_files",{files:[{path:"proof.txt"}]},"X".repeat(32))).isError,true);
     assert.equal((await mediaCall("attach_files",{files:[{path:"../secret"}]})).isError,true);
     const staged = await mediaCall("attach_files",{files:[{path:"proof.txt"},{path:"proof.png"}]});
@@ -322,8 +322,8 @@ if(args.includes("+messages-resources-download")){
     } finally { conversationConfig.groupPrivacyEnforced = false; }
     fs.writeFileSync(marker("finish"), "finish");
     const deliveries = () => runtime.store.db.prepare("SELECT kind,status FROM lark_delivery_outbox WHERE lark_message_id=10 ORDER BY id").all() as {kind:string;status:string}[];
-    await until(() => deliveries().filter(item => item.status === "sent").length === 3, "three original deliveries");
-    assert.deepEqual(deliveries(), [{kind:"image-post",status:"sent"},{kind:"media",status:"sent"},{kind:"media",status:"sent"}]);
+    await until(() => deliveries().filter(item => item.status === "sent").length === 4, "media deliveries and completion reaction");
+    assert.deepEqual(deliveries(), [{kind:"image-post",status:"sent"},{kind:"media",status:"sent"},{kind:"media",status:"sent"},{kind:"completion-reaction",status:"sent"}]);
     assert.match(sent[0]!, /ou_member.*Fixture answer/);
     assert.equal(sent.length, 1);
     assert.equal((await invoke(mcpBearer)).statusCode, 409);

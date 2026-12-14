@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
+import { unicodeSafePrefix } from "@lark-agent/conversation-runtime";
 import { taskDiagnostics } from "./taskOrchestration.js";
 import { z } from "zod";
 import { maxTaskArtifactBytes, validTaskArtifactFileName } from "./taskArtifacts.js";

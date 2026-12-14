@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SqliteAgentStore } from "@lark-agent/adapter-sqlite";
-import { serializeCodexAppServerMessage } from "@lark-agent/adapter-codex-app-server";
+import { serializeRpcMessage } from "./unicode.js";
 import { configureConversationRuntime, larkSenderReplyProfile, setAppSettingValue } from "./context.js";
 import { buildLarkCodexDeltaPrompt, buildLarkCodexPrompt, buildLarkCodexUserInput, formatRecentLarkMessages } from "./responder.js";
 
@@ -18,7 +18,7 @@ test("quoted emoji at the incident boundary produces valid full, delta and nativ
     const quote = "x".repeat(118) + "\u{1f4dd}" + " reference tail";
     const broken = quote.slice(0, 119) + "...";
     assert.match(broken, /[\uD800-\uDFFF]/u);
-    assert.throws(() => serializeCodexAppServerMessage({ input: broken }), /invalid Unicode/);
+    assert.throws(() => serializeRpcMessage({ input: broken }), /invalid Unicode/);
     const message = { id: 2, message_id: "om_current", content: "Clarify the referenced reply", chat_id: "oc_fixture", chat_type: "group", sender_id: "ou_fixture",
       reply_to_message_id: "om_parent", reply_to_message_type: "post", reply_to_content: quote };
     const attachments = { referencedFiles: [{ name: "notes.md", path: path.join(root, "notes.md"), mimeType: "text/markdown", size: 20_006, text: "a".repeat(19_999) + "\u{1f4dd}" + " tail" }] };
@@ -26,7 +26,7 @@ test("quoted emoji at the incident boundary produces valid full, delta and nativ
       buildLarkCodexDeltaPrompt(message, { ...attachments, nativeTopicMode: true, includeStableInstructions: false })]) {
       assert.doesNotMatch(prompt, /[\uD800-\uDFFF]/u);
       assert.match(prompt, /x{118}…/);
-      const wire = serializeCodexAppServerMessage({ id: 1, method: "turn/start", params: { threadId: "fixture", input: buildLarkCodexUserInput(prompt) } });
+      const wire = serializeRpcMessage({ id: 1, method: "turn/start", params: { threadId: "fixture", input: buildLarkCodexUserInput(prompt) } });
       assert.equal(JSON.parse(wire).params.input[0].text, prompt);
     }
     for (let budget = 1; budget < 200; budget++) {
