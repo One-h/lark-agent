@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { buildLarkExecutionApprovalCard, buildLarkExecutionApprovalResultCard } from "./reply.js";
 
 export type CapabilityApprovalCardInput = { approvalId: number; operation: string; originalMessage: string;
@@ -76,14 +77,15 @@ export function buildCapabilityApprovalResultCard(input: CapabilityApprovalResul
   return buildLarkExecutionApprovalResultCard(capabilityApprovalCardDetails(input));
 }
 
-export function sendApprovalCard(approverId: string, input: CapabilityApprovalCardInput): { ok: true; messageId: string | null } | { ok: false; error: string } {
+const run = promisify(execFile);
+export async function sendApprovalCard(approverId: string, input: CapabilityApprovalCardInput): Promise<{ ok: true; messageId: string | null } | { ok: false; error: string }> {
   const content = buildCapabilityApprovalCard(input);
-  const result = spawnSync("lark-cli", ["im", "+messages-send", "--as", "bot", "--user-id", approverId, "--msg-type", "interactive", "--content", JSON.stringify(content), "--idempotency-key", `lag-approval-${input.approvalId}`], { encoding: "utf8", timeout: 30_000 });
-  if (result.status !== 0) return { ok: false, error: (result.stderr || result.stdout || "card send failed").trim() };
+  const result = await run("lark-cli", ["im", "+messages-send", "--as", "bot", "--user-id", approverId, "--msg-type", "interactive", "--content", JSON.stringify(content), "--idempotency-key", `lag-approval-${input.approvalId}`], { encoding: "utf8", timeout: 30_000 }).catch(() => null);
+  if (!result) return { ok: false, error: "card send failed" };
   try { const parsed = JSON.parse(result.stdout) as { data?: { message_id?: unknown } }; return { ok: true, messageId: typeof parsed.data?.message_id === "string" ? parsed.data.message_id : null }; } catch { return { ok: true, messageId: null }; }
 }
 
-export function updateApprovalCard(messageId: string, input: CapabilityApprovalResultInput): void {
+export async function updateApprovalCard(messageId: string, input: CapabilityApprovalResultInput): Promise<void> {
   const content = buildCapabilityApprovalResultCard(input);
-  spawnSync("lark-cli", ["im", "messages", "patch", "--as", "bot", "--message-id", messageId, "--data", JSON.stringify({ content: JSON.stringify(content) })], { encoding: "utf8", timeout: 30_000 });
+  await run("lark-cli", ["im", "messages", "patch", "--as", "bot", "--message-id", messageId, "--data", JSON.stringify({ content: JSON.stringify(content) })], { encoding: "utf8", timeout: 30_000 });
 }

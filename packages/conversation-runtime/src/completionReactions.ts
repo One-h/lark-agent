@@ -1,3 +1,4 @@
+import { deliveryRunning, runDelivery } from "./deliveryTasks.js";
 import { larkReplyIdempotencyKey } from "@lark-agent/adapter-lark-cli";
 import { larkBuiltinPluginEnabled } from "./builtinPlugins.js";
 import { config, db, larkReactionSender, nowIso } from "./context.js";
@@ -11,9 +12,10 @@ type CompletionPayload = {
 };
 type CompletionRow = { id: number; lark_message_id: number; payload: string; attempts: number };
 
-function deliverCompletion(row: CompletionRow): void {
+async function deliverCompletion(row: CompletionRow): Promise<void> {
+  const database = db;
   const stop = (reason: string) => db.prepare("UPDATE lark_delivery_outbox SET status='failed',last_error=? WHERE id=?").run(reason, row.id);
-  const wait = () => db.prepare("UPDATE lark_delivery_outbox SET next_attempt_at=? WHERE id=?").run(new Date(Date.now() + 2_000).toISOString(), row.id);
+  const wait = () => deliveryRunning("reply:" + row.lark_message_id) || db.prepare("UPDATE lark_delivery_outbox SET next_attempt_at=? WHERE id=?").run(new Date(Date.now() + 2_000).toISOString(), row.id);
   let payload: CompletionPayload;
   try { payload = JSON.parse(row.payload) as CompletionPayload; }
   catch { stop("Invalid completion reaction payload"); return; }
@@ -41,8 +43,9 @@ function deliverCompletion(row: CompletionRow): void {
     if (media.status !== "sent") { wait(); return; }
   }
   let sent;
-  try { sent = larkReactionSender(payload.messageId, "DONE"); }
+  try { sent = await larkReactionSender(payload.messageId, "DONE"); }
   catch (error) { sent = { ok: false as const, error: error instanceof Error ? error.message : String(error) }; }
+  if (db !== database || !database.open) return;
   if (sent.ok) {
     db.prepare("UPDATE lark_delivery_outbox SET status='sent',sent_at=?,last_error=NULL WHERE id=?").run(nowIso(), row.id);
   } else {
@@ -71,12 +74,18 @@ export function queueLarkCompletionReactions(
       insert.run(id, JSON.stringify(payload), larkReplyIdempotencyKey("codexdone", `${turnId}:${messageId}`), createdAt, createdAt);
     }
   })();
-  if (!defer) retryPendingLarkCompletionReactions();
+  if (!defer) void retryPendingLarkCompletionReactions().catch(() => console.warn("completion_reaction_sweep_failed"));
 }
 
-export function retryPendingLarkCompletionReactions(limit = 10): number {
-  if (config.runtimeMode !== "active" || !larkBuiltinPluginEnabled(db, "completion-reactions")) return 0;
-  const rows = db.prepare("SELECT id,lark_message_id,payload,attempts FROM lark_delivery_outbox WHERE kind='completion-reaction' AND status='pending' AND next_attempt_at<=? ORDER BY next_attempt_at,id LIMIT ?").all(nowIso(), limit) as CompletionRow[];
-  for (const row of rows) deliverCompletion(row);
-  return rows.length;
+export function retryPendingLarkCompletionReactions(limit = 10): Promise<number> {
+  return runDelivery("completion-sweep", 0, async () => {
+    const database = db;
+    if (config.runtimeMode !== "active" || !larkBuiltinPluginEnabled(db, "completion-reactions")) return 0;
+    const rows = db.prepare("SELECT id,lark_message_id,payload,attempts FROM lark_delivery_outbox WHERE kind='completion-reaction' AND status='pending' AND next_attempt_at<=? ORDER BY next_attempt_at,id LIMIT ?").all(nowIso(), limit) as CompletionRow[];
+    for (const row of rows) {
+      if (database !== db || !database.open) break;
+      await deliverCompletion(row);
+    }
+    return rows.length;
+  });
 }

@@ -75,8 +75,8 @@ test("stopping built-in plugins hides their routes and tools, preserves settings
       messageId:"om_ordinary",taskDir:root,paths:["sticker.png"],stickerIds:["stk_fixture"]
     }));
     const queued=store.db.prepare("SELECT * FROM lark_delivery_outbox WHERE idempotency_key='paused-sticker'").get() as Parameters<typeof deliverLarkOutboxRow>[0];
-    deliverLarkOutboxRow(queued,()=>assert.fail("disabled sticker transport ran"));
-    assert.equal(retryPendingLarkMediaReplies(),0);
+    await deliverLarkOutboxRow(queued,()=>assert.fail("disabled sticker transport ran"));
+    assert.equal(await retryPendingLarkMediaReplies(),0);
     assert.equal(store.db.prepare("SELECT status FROM lark_delivery_outbox WHERE id=?").pluck().get(queued.id),"pending");
   } finally { await runtime.app.close(); runtime.stop(); rmSync(root,{recursive:true,force:true}); }
 });
@@ -100,8 +100,8 @@ test("shadow retry workers do not send persisted text or media", async () => {
       VALUES(1,'om_fixture','oc_fixture','p2p','{}','2026-11-23','2026-11-23','pending','fixture','text','2026-11-23','queued')`).run();
     db.prepare(`INSERT INTO lark_delivery_outbox(lark_message_id,kind,payload,idempotency_key,next_attempt_at,created_at)
       VALUES(1,'media','{}','fixture-media','2026-11-23','2026-11-23')`).run();
-    assert.equal(retryPendingLarkTextReplies(),0);
-    assert.equal(retryPendingLarkMediaReplies(),0);
+    assert.equal(await retryPendingLarkTextReplies(),0);
+    assert.equal(await retryPendingLarkMediaReplies(),0);
     assert.equal(db.prepare("SELECT reply_status FROM lark_messages WHERE id=1").pluck().get(),"pending");
     assert.equal(db.prepare("SELECT status FROM lark_delivery_outbox").pluck().get(),"pending");
   } finally { await runtime.app.close(); runtime.stop(); rmSync(root,{recursive:true,force:true}); }

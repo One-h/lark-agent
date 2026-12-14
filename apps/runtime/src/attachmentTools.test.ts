@@ -1,3 +1,4 @@
+import { drainLarkDeliveries } from "@lark-agent/conversation-runtime";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -69,6 +70,7 @@ console.log(JSON.stringify({ok:true,data:{message_id:"om_cli_fixture",chat_id:"o
     async complete(text: string | null, status = "completed", id = 1) {
       acp.finish(row(id).codex_session_id,text ?? "",status==="completed");
       await until(() => !["running", "queued"].includes(row(id).codex_status));
+      await drainLarkDeliveries();
     },
     async close() {
       await client.close(); await runtime.app.close(); runtime.stop(); await immediate();
@@ -103,15 +105,15 @@ test("MCP stages documents and image groups without sending, then waits for fina
     assert.equal(f.mediaCalls().length, 0); assert.deepEqual(f.reactions, []);
     const media = () => f.runtime.store.db.prepare("SELECT * FROM lark_delivery_outbox WHERE kind IN ('media','image-post') ORDER BY id").all() as Array<{ kind: string; payload: string; status: string; attempts: number }>;
     assert.deepEqual(media().map(r => r.kind), ["image-post", "media"]);
-    f.due(); retryPendingLarkMediaReplies(); assert.equal(f.mediaCalls().length, 0); assert(media().every(row => row.attempts === 0));
-    f.failText(false); retryPendingLarkTextReplies(); f.due(); retryPendingLarkMediaReplies(); f.due(); retryPendingLarkCompletionReactions();
+    f.due(); await retryPendingLarkMediaReplies(); assert.equal(f.mediaCalls().length, 0); assert(media().every(row => row.attempts === 0));
+    f.failText(false); await retryPendingLarkTextReplies(); f.due(); await retryPendingLarkMediaReplies(); f.due(); await retryPendingLarkCompletionReactions();
     assert.equal(f.mediaCalls().length, 2); assert(media().every(row => row.status === "sent"));
     const file = JSON.parse(media().find(row => row.kind === "media")!.payload);
     assert.equal(path.basename(file.paths[0]), "视频链接.csv");
     assert.equal(fs.readFileSync(path.join(file.taskDir, file.paths[0]), "utf8"), "id,value\n1,original\n");
     assert.equal(f.calls().filter(a => a[1] === "images" && a[2] === "create").length, 2);
     assert.deepEqual(f.reactions, ["om_1:DONE"]);
-    f.due(); retryPendingLarkMediaReplies(); retryPendingLarkCompletionReactions(); assert.equal(f.mediaCalls().length, 2);
+    f.due(); await retryPendingLarkMediaReplies(); await retryPendingLarkCompletionReactions(); assert.equal(f.mediaCalls().length, 2);
   } finally { await f.close(); }
 });
 
@@ -173,12 +175,12 @@ test("terminal media failures emit one durable failure notice and never a comple
     const current = await f.start(); fs.writeFileSync(path.join(current.taskDir, "output", "report.csv"), "fixture");
     await f.client.callTool({ name: "attach_files", arguments: { context_token: current.token, files: [{ path: "report.csv" }] } });
     f.failMedia(); await f.complete("文件已准备。");
-    for (let i = 1; i < 8; i++) { f.due(); retryPendingLarkMediaReplies(); }
+    for (let i = 1; i < 8; i++) { f.due(); await retryPendingLarkMediaReplies(); }
     const row = f.runtime.store.db.prepare("SELECT status,attempts FROM lark_delivery_outbox WHERE kind='media'").get() as { status: string; attempts: number };
     assert.deepEqual(row, { status: "failed", attempts: 8 });
-    f.failText(true); retryPendingLarkTextReplies();
+    f.failText(true); await retryPendingLarkTextReplies();
     assert.equal((f.runtime.store.db.prepare("SELECT status FROM lark_delivery_outbox WHERE kind='media-notice'").get() as { status: string }).status, "pending");
-    f.failText(false); f.due(); retryPendingLarkTextReplies(); retryPendingLarkTextReplies(); retryPendingLarkCompletionReactions();
+    f.failText(false); f.due(); await retryPendingLarkTextReplies(); await retryPendingLarkTextReplies(); await retryPendingLarkCompletionReactions();
     assert.equal(f.texts.filter(message => message.text.includes("未能送达")).length, 1);
     assert.equal(f.texts.filter(message => message.text.includes("未能送达"))[0].id, "om_1");
     assert.deepEqual(f.reactions, []);

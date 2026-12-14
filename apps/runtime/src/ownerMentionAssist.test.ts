@@ -6,7 +6,7 @@ import { setImmediate as immediate } from "node:timers/promises";
 import test from "node:test";
 import { createRuntime, type RuntimeConfig } from "./index.js";
 import { acpFixture } from "./acpFixture.js";
-import { ingestLarkEvent, enqueueLarkCodexReply, isOwnerMentionAssistMessage, ownerAssistMayExecute, ownerAssistPublicAllowed, ownerAssistRow, retryOwnerAssistNotifications,
+import { drainLarkDeliveries, ingestLarkEvent, enqueueLarkCodexReply, isOwnerMentionAssistMessage, ownerAssistMayExecute, ownerAssistPublicAllowed, ownerAssistRow, retryOwnerAssistNotifications,
   retryPendingLarkTextReplies, retryPendingLarkExecutionReceipts, setAppSettingValue, reconcileOwnerMentionAssists,
   activeOwnerAssistRequests, declareApprovalPlan, drainOwnerAssistNotifications, retryPendingAutoApprovalNotifications } from "@lark-agent/conversation-runtime";
 
@@ -40,9 +40,10 @@ function fixture(trustedMember = false, overrides: Partial<RuntimeConfig> = {}) 
   const complete = async (messageId: string, answer = "fixture final") => {
     acp.finish(row(messageId).codex_session_id,answer);
     await until(()=>["answered","no_reply"].includes(row(messageId).codex_status));
+    await drainLarkDeliveries();
   };
   const start = async (messageId = "om_question", extra: Record<string,unknown> = {}) => {
-    ingestLarkEvent(event(messageId,extra)); await until(()=>Boolean(row(messageId)?.codex_turn_id)); return row(messageId);
+    await ingestLarkEvent(event(messageId,extra)); await until(()=>Boolean(row(messageId)?.codex_turn_id)); return row(messageId);
   };
   const contextAcks = new Map<string,number>();
   const decision = async (messageId: string, action: string, extra: Record<string,unknown> = {}) => {
@@ -65,11 +66,11 @@ function fixture(trustedMember = false, overrides: Partial<RuntimeConfig> = {}) 
 test("owner assistance global/group settings validate, inherit and do not affect ordinary mentions", async()=>{
   const f=fixture();try{
     setAppSettingValue("ownerMentionAssistEnabled","false");
-    assert.equal(isOwnerMentionAssistMessage(f.event("om_a")),false);
+    assert.equal(await isOwnerMentionAssistMessage(f.event("om_a")),false);
     const url="/v1/chats/oc_group/settings";
     assert.equal((await f.runtime.app.inject({method:"PATCH",url,headers:f.headers,payload:{ownerMentionAssistMode:"on"}})).json().ownerMentionAssist.effectiveEnabled,true);
-    assert.equal(isOwnerMentionAssistMessage(f.event("om_a")),true);
-    for(const extra of [{mentions:[]},{mentions:[{id:{open_id:"all"}}]},{sender_id:"ou_owner"},{sender_type:"bot"},{chat_type:"p2p"}])assert.equal(isOwnerMentionAssistMessage(f.event("om_a",extra)),false);
+    assert.equal(await isOwnerMentionAssistMessage(f.event("om_a")),true);
+    for(const extra of [{mentions:[]},{mentions:[{id:{open_id:"all"}}]},{sender_id:"ou_owner"},{sender_type:"bot"},{chat_type:"p2p"}])assert.equal(await isOwnerMentionAssistMessage(f.event("om_a",extra)),false);
     const invalid=await f.runtime.app.inject({method:"PATCH",url,headers:f.headers,payload:{stickerUsageMode:"always",ownerMentionAssistMode:"bad"}});
     assert.equal(invalid.statusCode,400);
     assert.equal((await f.runtime.app.inject({url,headers:f.headers})).json().stickerUsage.mode,"global");
@@ -93,24 +94,24 @@ test("bot owner mentions require an authenticated allowlist, real mentions and e
     }
     assert.equal((await f.runtime.app.inject({url})).json().ownerMentionAssistEnabled,true);
     const bot=(id:string,extra:Record<string,unknown>={})=>f.event(id,{sender_type:"bot",sender_id:"ou_alert",message_type:"interactive",content:"告警，负责人 @本人",...extra});
-    const old=ingestLarkEvent(bot("om_old_alert"));
+    const old=await ingestLarkEvent(bot("om_old_alert"));
     assert.equal(old.responded,false);
     assert.equal((await patch({ownerMentionAssistBotIds:[" ou_alert ","ou_alert","ou_bot"]})).statusCode,200);
     assert.deepEqual((await f.runtime.app.inject({url})).json().ownerMentionAssistBotIds,["ou_alert","ou_bot"]);
-    assert.equal(ingestLarkEvent(bot("om_old_alert")).responded,false);
-    assert.equal(isOwnerMentionAssistMessage(bot("om_allowed")),true);
+    assert.equal((await ingestLarkEvent(bot("om_old_alert"))).responded,false);
+    assert.equal(await isOwnerMentionAssistMessage(bot("om_allowed")),true);
     for(const extra of [{mentions:[]},{mentions:[{id:{open_id:"all"}}]},{mentions:[{id:{open_id:"ou_bot"}}]},
       {mentions:[{id:{open_id:"ou_owner"}},{id:{open_id:"ou_bot"}}]},{sender_id:"ou_other"},{sender_id:"ou_bot"},{chat_type:"p2p"}]) {
-      assert.equal(isOwnerMentionAssistMessage(bot("om_rejected",extra)),false);
+      assert.equal(await isOwnerMentionAssistMessage(bot("om_rejected",extra)),false);
     }
-    assert.equal(ingestLarkEvent(bot("om_other_owner_only",{sender_id:"ou_other"})).responded,false);
+    assert.equal((await ingestLarkEvent(bot("om_other_owner_only",{sender_id:"ou_other"}))).responded,false);
     assert.equal(enqueueLarkCodexReply(f.row("om_other_owner_only").id),false);
     const source=await f.start("om_allowed_alert",{sender_type:"bot",sender_id:"ou_alert",message_type:"interactive",content:"告警，需核查"});
     assert.equal(source.reply_trigger,"owner_mention");
     const params=f.records().find(r=>r.method==="session/new").params;
     assert.equal(params.sandbox,"read-only");
     assert.equal(params.approvalPolicy,"on-request");
-    assert.equal(ingestLarkEvent(bot("om_allowed_alert")).duplicate,true);
+    assert.equal((await ingestLarkEvent(bot("om_allowed_alert"))).duplicate,true);
     await f.decision("om_allowed_alert","handle");
     assert.equal(ownerAssistMayExecute(source.id),true);
     assert.equal((await f.decision("om_allowed_alert","handle",{reply:"已核实告警状态。"})).state,"ready");
@@ -121,14 +122,14 @@ test("bot owner mentions require an authenticated allowlist, real mentions and e
     assert.equal(ownerAssistMayExecute(pending.id),true);
     await patch({ownerMentionAssistBotIds:[]});
     assert.equal(ownerAssistMayExecute(pending.id),false);
-    assert.equal(isOwnerMentionAssistMessage(bot("om_removed")),false);
-    assert.equal(isOwnerMentionAssistMessage(f.event("om_human")),true);
+    assert.equal(await isOwnerMentionAssistMessage(bot("om_removed")),false);
+    assert.equal(await isOwnerMentionAssistMessage(f.event("om_human")),true);
     assert.deepEqual(f.sent,["已核实告警状态。"]);
     await patch({ownerMentionAssistBotIds:["ou_alert"]});
     assert.equal(ownerAssistMayExecute(pending.id),false);
     await f.runtime.app.inject({method:"PATCH",url:"/v1/chats/oc_group/settings",headers:f.headers,payload:{ownerMentionAssistMode:"off"}});
     await patch({ownerMentionAssistBotIds:["ou_alert"]});
-    assert.equal(isOwnerMentionAssistMessage(bot("om_disabled")),false);
+    assert.equal(await isOwnerMentionAssistMessage(bot("om_disabled")),false);
     setAppSettingValue("ownerMentionAssistBotIds","malformed");
     assert.deepEqual((await f.runtime.app.inject({url})).json().ownerMentionAssistBotIds,[]);
   }finally{await f.close();}
@@ -242,7 +243,7 @@ test("external bots directly mentioning the agent bypass only owner-assist polic
     assert.equal(source.reply_trigger,"mention");assert.equal(source.mentioned,1);
     assert.equal(source.sender_id,"ou_external");assert.equal(ownerAssistRow(source.id),undefined);
     assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
-    assert.equal(ingestLarkEvent(f.event("om_bot_direct",extra)).duplicate,true);
+    assert.equal((await ingestLarkEvent(f.event("om_bot_direct",extra))).duplicate,true);
     const thread=f.records().find(r=>r.method==="session/new").params;
     assert.equal(thread.sandbox,"read-only");assert.equal(thread.approvalPolicy,"on-request");
     f.acp.request(source.codex_session_id,"bot-direct-command","echo check");
@@ -295,12 +296,12 @@ test("self bot, plain text, quoted mentions and unrelated mentions do not trigge
     ];
     for(const [i,extra] of cases.entries()){
       const id=`om_bot_ignored_${i}`;
-      assert.equal(ingestLarkEvent(f.event(id,{sender_type:"bot",sender_id:"ou_external",...extra})).responded,false);
+      assert.equal((await ingestLarkEvent(f.event(id,{sender_type:"bot",sender_id:"ou_external",...extra}))).responded,false);
       assert.equal(f.row(id).mentioned,0);assert.equal(f.row(id).codex_status,"skipped");
       assert.equal(enqueueLarkCodexReply(f.row(id).id),false);
     }
     setAppSettingValue("repliesEnabled","false");
-    ingestLarkEvent(f.event("om_bot_replies_off",{sender_type:"bot",sender_id:"ou_external",mentions:[{id:"ou_bot"}]}));
+    await ingestLarkEvent(f.event("om_bot_replies_off",{sender_type:"bot",sender_id:"ou_external",mentions:[{id:"ou_bot"}]}));
     assert.equal(f.row("om_bot_replies_off").mentioned,1);
     assert.equal(enqueueLarkCodexReply(f.row("om_bot_replies_off").id),false);
     assert(!f.records().some(r=>r.method==="session/prompt"));assert.deepEqual(f.sent,[]);
@@ -316,11 +317,11 @@ test("bot-only policy limits a single group and immediately fences existing huma
     assert.equal((await f.runtime.app.inject({method:"PATCH",url:group,headers:f.headers,payload:{ownerMentionAssistBotOnly:"yes"}})).statusCode,400);
     assert.equal((await f.runtime.app.inject({method:"PATCH",url:group,headers:f.headers,payload:{ownerMentionAssistBotOnly:true}})).json().ownerMentionAssist.botOnly,true);
     assert.equal(ownerAssistMayExecute(pending.id),false);
-    assert.equal(isOwnerMentionAssistMessage(f.event("om_human_after_policy")),false);
-    assert.equal(isOwnerMentionAssistMessage(f.event("om_human_other_group",{chat_id:"oc_other"})),true);
+    assert.equal(await isOwnerMentionAssistMessage(f.event("om_human_after_policy")),false);
+    assert.equal(await isOwnerMentionAssistMessage(f.event("om_human_other_group",{chat_id:"oc_other"})),true);
     await f.runtime.app.inject({method:"PATCH",url:"/v1/settings",headers:f.headers,payload:{ownerMentionAssistBotIds:["ou_alert"]}});
-    assert.equal(isOwnerMentionAssistMessage(f.event("om_alert_after_policy",{sender_type:"bot",sender_id:"ou_alert"})),true);
-    assert.equal(isOwnerMentionAssistMessage(f.event("om_other_bot",{sender_type:"bot",sender_id:"ou_other"})),false);
+    assert.equal(await isOwnerMentionAssistMessage(f.event("om_alert_after_policy",{sender_type:"bot",sender_id:"ou_alert"})),true);
+    assert.equal(await isOwnerMentionAssistMessage(f.event("om_other_bot",{sender_type:"bot",sender_id:"ou_other"})),false);
   }finally{await f.close();}
 });
 
@@ -333,7 +334,7 @@ test("owner and bot mentions dispatch once; accepted work retains the actual sen
     assert.equal((await f.decision("om_question","handle")).state,"handle");assert.equal(ownerAssistMayExecute(source.id),true);
     assert.equal((await f.decision("om_question","handle",{reply:"已核实，补充两个事实。"})).state,"ready");
     await f.complete("om_question");assert.equal(f.sent.length,1);assert.match(f.sent[0],/已核实，补充两个事实/);
-    assert.equal(ingestLarkEvent(f.event("om_question")).duplicate,true);
+    assert.equal((await ingestLarkEvent(f.event("om_question"))).duplicate,true);
     assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
     assert.equal(ownerAssistRow(source.id)?.status,"sent");
   }finally{await f.close();}
@@ -361,7 +362,7 @@ test("revoking a bot suppresses pending private notifications and public receipt
     f.failNotice(false);
     f.runtime.store.db.prepare("UPDATE lark_owner_mention_assists SET notify_after=? WHERE lark_message_id=?").run(now,source.id);
     await retryOwnerAssistNotifications();
-    retryPendingLarkExecutionReceipts();
+    await retryPendingLarkExecutionReceipts();
     assert.equal(f.notices.length,1);
     assert.equal(ownerAssistRow(source.id)?.notify_attempts,5);
     const receipt=f.runtime.store.db.prepare("SELECT delivery_status,delivery_attempts,card_message_id FROM lark_execution_receipts WHERE lark_message_id=?").get(publicSource.id) as any;
@@ -374,7 +375,7 @@ test("revoking a bot suppresses pending private notifications and public receipt
 test("owner replies are appended to the running turn and returned for supplementation instead of cancelling the draft",async()=>{
   const f=fixture();try{
     const source=await f.start();await f.decision("om_question","handle");
-    ingestLarkEvent(f.event("om_ownerreply",{sender_id:"ou_owner",mentions:[],content:"我查到原因 A 了，你补充其他原因。",reply_to:"om_question"}));
+    await ingestLarkEvent(f.event("om_ownerreply",{sender_id:"ou_owner",mentions:[],content:"我查到原因 A 了，你补充其他原因。",reply_to:"om_question"}));
     await until(()=>f.records().some(r=>r.method==="_session/steering"));
     assert.equal(f.row("om_ownerreply").codex_status,"skipped");
     const first=await f.decision("om_question","handle",{reply:"已经准备的 A 和 B 两点说明。"});
@@ -391,11 +392,11 @@ test("owner context stays within the original group/topic and is incremental",as
   const f=fixture();try{
     await f.start("om_question",{thread_id:"omt_topic"});await f.decision("om_question","handle");
     for(const [id,extra] of [["om_private",{chat_type:"p2p"}],["om_othergroup",{chat_id:"oc_other"}],["om_othertopic",{thread_id:"omt_other"}]] as const)
-      ingestLarkEvent(f.event(id,{sender_id:"ou_owner",mentions:[],content:"unrelated",...extra}));
+      await ingestLarkEvent(f.event(id,{sender_id:"ou_owner",mentions:[],content:"unrelated",...extra}));
     assert.equal((await f.decision("om_question","handle",{reply:"topic result"})).state,"ready");
-    ingestLarkEvent(f.event("om_update1",{sender_id:"ou_owner",mentions:[],thread_id:"omt_topic",content:"第一点已经说明"}));
+    await ingestLarkEvent(f.event("om_update1",{sender_id:"ou_owner",mentions:[],thread_id:"omt_topic",content:"第一点已经说明"}));
     assert.equal((await f.decision("om_question","handle",{reply:"draft"})).ownerResponses.length,1);
-    ingestLarkEvent(f.event("om_update2",{sender_id:"ou_owner",mentions:[],thread_id:"omt_topic",content:"又补充了一点"}));
+    await ingestLarkEvent(f.event("om_update2",{sender_id:"ou_owner",mentions:[],thread_id:"omt_topic",content:"又补充了一点"}));
     const latest=await f.decision("om_question","handle",{reply:"draft"});assert.equal(latest.ownerResponses.length,1);assert.equal(latest.ownerResponses[0].message_id,"om_update2");
     await f.decision("om_question","ignore");await f.complete("om_question","<lark-no-reply/>");assert.deepEqual(f.sent,[]);
   }finally{await f.close();}
@@ -436,7 +437,7 @@ test("unknown membership, policy changes and late owner updates preserve drafts 
       const result=await f.decision("om_question","handle",{reply:"保留这份草稿"});
       assert.equal(result.state,scenario==="membership"?"owner_required":"ready");
       if(scenario==="disabled")setAppSettingValue("ownerMentionAssistEnabled","false");
-      if(scenario==="late-context")ingestLarkEvent(f.event("om_late",{sender_id:"ou_owner",mentions:[],content:"我又补充了新情况"}));
+      if(scenario==="late-context")await ingestLarkEvent(f.event("om_late",{sender_id:"ou_owner",mentions:[],content:"我又补充了新情况"}));
       await f.complete("om_question");assert.deepEqual(f.sent,[]);assert.match(ownerAssistRow(source.id)!.draft,/保留这份草稿/);
     }finally{await f.close();}
   }
@@ -446,9 +447,9 @@ test("text retry is idempotent, but a new owner reply moves undelivered text to 
   const f=fixture();try{
     const source=await f.start();await f.decision("om_question","handle",{reply:"queued result"});f.failText(true);await f.complete("om_question");
     assert.equal(f.row("om_question").reply_status,"pending");
-    ingestLarkEvent(f.event("om_afterfailure",{sender_id:"ou_owner",mentions:[],content:"已有新的结论"}));
+    await ingestLarkEvent(f.event("om_afterfailure",{sender_id:"ou_owner",mentions:[],content:"已有新的结论"}));
     f.failText(false);f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='1970-01-01' WHERE id=?").run(source.id);
-    retryPendingLarkTextReplies();assert.deepEqual(f.sent,[]);assert.equal(ownerAssistRow(source.id)?.status,"needs_owner");
+    await retryPendingLarkTextReplies();assert.deepEqual(f.sent,[]);assert.equal(ownerAssistRow(source.id)?.status,"needs_owner");
   }finally{await f.close();}
 });
 
@@ -494,7 +495,7 @@ test("owner context freezes pending host calls before they can execute after app
     const invoked=f.runtime.app.inject({method:"POST",url:"/v1/capabilities/lark.message.send/invoke",headers:f.headers,
       payload:{input:{recipient:"ou_other",text:"must not send"},context:{larkMessageId:source.id,chatId:source.chat_id,trustScope:"untrusted",turnId:source.codex_turn_id}}});
     await until(()=>Boolean(f.runtime.store.db.prepare("SELECT 1 FROM lark_capability_approvals WHERE status='pending'").get()));
-    ingestLarkEvent(f.event("om_handoff",{sender_id:"ou_owner",mentions:[],content:"先不要执行这个操作"}));
+    await ingestLarkEvent(f.event("om_handoff",{sender_id:"ou_owner",mentions:[],content:"先不要执行这个操作"}));
     assert.equal((await invoked).statusCode,409);
     assert.equal(f.notices.filter(n=>n.recipient==="ou_other").length,0);
     assert.equal((f.runtime.store.db.prepare("SELECT count(*) n FROM lark_capability_approvals WHERE status='approved'").get() as any).n,0);
@@ -505,7 +506,7 @@ test("owner context freezes pending host calls before they can execute after app
 test("a lost context-update response cannot approve the old draft without acknowledging the owner revision",async()=>{
   const f=fixture();try{
     await f.start();await f.decision("om_question","handle");
-    ingestLarkEvent(f.event("om_revision",{sender_id:"ou_owner",mentions:[],content:"补充新的事实"}));
+    await ingestLarkEvent(f.event("om_revision",{sender_id:"ou_owner",mentions:[],content:"补充新的事实"}));
     assert.equal((await f.decision("om_question","handle",{reply:"old draft"})).state,"owner_context_updated");
     assert.equal((await f.decision("om_question","handle",{reply:"old draft",owner_context_cursor:undefined})).state,"owner_context_updated");
     assert.equal((await f.decision("om_question","handle",{reply:"updated draft"})).state,"ready");
@@ -516,7 +517,7 @@ test("a lost context-update response cannot approve the old draft without acknow
 test("exhausted delivery and restart retain reviewable drafts and restart private notification without replaying work",async()=>{
   const f=fixture();try{
     const source=await f.start();await f.decision("om_question","handle",{reply:"durable draft"});f.failText(true);await f.complete("om_question");
-    for(let i=0;i<9;i++){f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='1970-01-01' WHERE id=?").run(source.id);retryPendingLarkTextReplies();}
+    for(let i=0;i<9;i++){f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='1970-01-01' WHERE id=?").run(source.id);await retryPendingLarkTextReplies();}
     assert.equal(ownerAssistRow(source.id)?.status,"needs_owner");
     let item=ownerAssistRow(source.id)!;
     const reviewed=await f.runtime.app.inject({method:"POST",url:`/v1/owner-mention-assists/${source.id}/decision`,headers:f.headers,payload:{action:"send",version:item.version,text:"reviewed draft"}});
@@ -583,8 +584,25 @@ test("off then on cannot silently resume undelivered automatic or human-confirme
       assert.equal(ownerAssistRow(source.id)?.status,"ready");
       for(const enabled of [false,true])assert.equal((await f.runtime.app.inject({method:"PATCH",url:"/v1/settings",headers:f.headers,payload:{ownerMentionAssistEnabled:enabled}})).statusCode,200);
       assert.equal(ownerAssistRow(source.id)?.status,"needs_owner");assert.equal(ownerAssistRow(source.id)?.manual_approved,0);
-      f.failText(false);f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='1970-01-01' WHERE id=?").run(source.id);retryPendingLarkTextReplies();
+      f.failText(false);f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='1970-01-01' WHERE id=?").run(source.id);await retryPendingLarkTextReplies();
       assert.deepEqual(f.sent,[]);assert.equal(f.records().filter(r=>r.method==="session/prompt").length,1);
     }finally{await f.close();}
   }
+});
+
+test("owner context blocks stale execution during intake only for the same chat and topic", async () => {
+  const f = fixture();
+  try {
+    const source = await f.start();
+    await f.decision("om_question","handle");
+    assert.equal(ownerAssistMayExecute(source.id), true);
+    const owner = { sender_id:"ou_owner", mentions:[], content:"补充说明" };
+    const other = ingestLarkEvent(f.event("om_other", { ...owner, thread_id:"omt_other" }));
+    assert.equal(ownerAssistMayExecute(source.id), true);
+    const same = ingestLarkEvent(f.event("om_same", owner));
+    assert.equal(ownerAssistMayExecute(source.id), false);
+    await Promise.all([other, same]);
+    assert.equal(ownerAssistMayExecute(source.id), false);
+    assert.equal((await f.decision("om_question","handle")).state, "owner_context_updated");
+  } finally { await f.close(); }
 });

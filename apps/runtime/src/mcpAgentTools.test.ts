@@ -1,3 +1,4 @@
+import { drainLarkDeliveries } from "@lark-agent/conversation-runtime";
 import { acpFixture } from "./acpFixture.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -331,7 +332,7 @@ test("delegation MCP uses the source identity and does not start before the orig
     const afterCommit = db.transaction(() => stageTaskProgressReply(query()))();
     assert.ok(afterCommit);
     assert.equal(query().reply_status, "pending");
-    afterCommit();
+    await afterCommit();
     assert.equal(query().reply_status, "sent");
     assert.match(String(query().codex_reply), /等待授权/);
     assert.equal(runtime.store.approval(approval)?.status, "pending");
@@ -420,16 +421,17 @@ if(process.argv.includes("--image"))fs.appendFileSync(${JSON.stringify(mediaLog)
     assert.deepEqual(sent(), []);
     finish!({ status: "completed", text: "**Final**" });
     await waitFor(() => row(2).codex_status === "answered");
+    await drainLarkDeliveries();
     assert.equal(row(2).codex_reply, "**Final**");
     assert.deepEqual(sent(), []);
     assert.equal(app.store.db.prepare("SELECT status FROM lark_delivery_outbox WHERE lark_message_id=2 AND kind='media'").pluck().get(), "pending");
     assert.equal((await search(first)).isError, true);
     failText = false;
     app.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='1970-01-01' WHERE id=2").run();
-    retryPendingLarkTextReplies();
+    await retryPendingLarkTextReplies();
     app.store.db.prepare("UPDATE lark_delivery_outbox SET next_attempt_at='1970-01-01' WHERE lark_message_id=2").run();
-    retryPendingLarkMediaReplies();
-    retryPendingLarkMediaReplies();
+    await retryPendingLarkMediaReplies();
+    await retryPendingLarkMediaReplies();
     assert.deepEqual(sent(), [2]);
     assert.equal(fs.readFileSync(mediaLog, "utf8"), "om_source2\n");
 
@@ -444,6 +446,7 @@ if(process.argv.includes("--image"))fs.appendFileSync(${JSON.stringify(mediaLog)
     assert.equal((await select(tokenIn(steered))).isError, true);
     finish!({ status: "completed", text: `Follow-up ${directive}` });
     await waitFor(() => row(20).codex_status === "answered");
+    await drainLarkDeliveries();
     assert.equal(row(10).codex_status, "no_reply");
     assert.equal(row(20).codex_reply, "Follow-up");
 
@@ -456,6 +459,7 @@ if(process.argv.includes("--image"))fs.appendFileSync(${JSON.stringify(mediaLog)
       assert.notEqual((await select(token)).isError, true);
       finish!(result);
       await waitFor(() => row(id).codex_status === expected);
+      await drainLarkDeliveries();
     }
     const disabled = await start(50);
     assert.notEqual((await search(disabled)).isError, true);
@@ -464,6 +468,7 @@ if(process.argv.includes("--image"))fs.appendFileSync(${JSON.stringify(mediaLog)
     assert.equal((await search(disabled)).isError, true);
     finish!({ status: "completed", text: `Off ${directive}` });
     await waitFor(() => row(50).codex_status === "answered");
+    await drainLarkDeliveries();
     assert.equal(row(50).codex_reply, "Off");
     assert.deepEqual(sent(), [2]);
   } finally {

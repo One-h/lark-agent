@@ -125,19 +125,19 @@ test("paused DONE leaves the outbox intact and resumes only after final text and
     const saved = f.doneRows();
     f.disable("completion-reactions");
     queue(2);
-    assert.equal(f.completion.tick(), 0);
+    assert.equal(await f.completion.tick(), 0);
     assert.deepEqual(f.doneRows(), saved);
     assert.deepEqual(f.reactions, []);
 
     f.disable();
-    assert.equal(f.completion.tick(), 1);
+    assert.equal(await f.completion.tick(), 1);
     assert.deepEqual(f.reactions, []);
     f.database.prepare("UPDATE lark_messages SET reply_status='sent' WHERE id=1").run();
-    due(); assert.equal(f.completion.tick(), 1);
+    due(); assert.equal(await f.completion.tick(), 1);
     assert.deepEqual(f.reactions, []);
     f.database.prepare("UPDATE lark_delivery_outbox SET status='sent' WHERE id=?").run(mediaId);
-    due(); assert.equal(f.completion.tick(), 1);
+    due(); assert.equal(await f.completion.tick(), 1);
     assert.deepEqual(f.reactions, [["om_1", "DONE"]]);
-    assert.equal(f.completion.tick(), 0);
+    assert.equal(await f.completion.tick(), 0);
   } finally { await f.close(); }
 });

@@ -43,10 +43,12 @@ export type LarkExecutionApprovalRow = { id: number; token: string; lark_message
 
 export const config = { groupPrivacyEnforced: false, personEntityEnabled: false, runtimeMode: "shadow" as "shadow" | "active", workspaceRoot: "", larkStickerDirectory: "", repoRoot: "", taskOutputDir: "", larkAgentRuntimeUrl: "", larkAgentRuntimeToken: "", larkAgentMcpToken: "", larkGroupSpontaneousReplyCooldownMs: 600_000, larkGroupSpontaneousReplyRate: 0.08, larkCodexInterimReplyDelayMs: 30_000, larkCodexMaxInterimReplies: 1, larkCodexModel: "", larkCodexOrphanRecoveryMs: 120_000, larkCodexReasoningEffort: "low", larkCodexStartupStallMs: 60_000, larkCodexStreamReplyMinIntervalMs: 15_000, larkExecutionApproverId: "", larkRecentMessageContextMaxChars: 6000, larkRecentMessageFetchLimit: 50, trustedLarkCodexSenderIds: [] as string[] };
 export let db: Database.Database;
-export type LarkTextReplySender = (messageId: string, text: string, idempotencyKey: string, presentation?: LarkReplyPresentation) => LarkSendResult;
-export type LarkReactionSender = (messageId: string, emojiType: string) => { ok: true } | { ok: false; error: string };
+export type LarkTextReplySender = (messageId: string, text: string, idempotencyKey: string, presentation?: LarkReplyPresentation) => LarkSendResult | Promise<LarkSendResult>;
+export type LarkReactionSender = (messageId: string, emojiType: string) => ReturnType<typeof sendLarkReaction> | Awaited<ReturnType<typeof sendLarkReaction>>;
+export type LarkMediaReplySender = (...args: Parameters<typeof sendLarkMediaReply>) =>
+  ReturnType<typeof sendLarkMediaReply> | Awaited<ReturnType<typeof sendLarkMediaReply>>;
 export let larkTextReplySender: LarkTextReplySender = sendLarkTextReply;
-export let larkMediaReplySender: typeof sendLarkMediaReply = sendLarkMediaReply;
+export let larkMediaReplySender: LarkMediaReplySender = sendLarkMediaReply;
 export let larkReactionSender: LarkReactionSender = sendLarkReaction;
 export type LarkProgressSender = typeof sendLarkProgressCard;
 export type LarkProgressUpdater = typeof updateLarkProgressCard;
@@ -55,7 +57,7 @@ export let larkProgressUpdater: LarkProgressUpdater = updateLarkProgressCard;
 export let larkTaskProgress: (message: LarkMessageRow, phase: "inbound" | "final") => string | undefined = () => undefined;
 export let larkWorkerOwnsReply = (_messageId: number, _turnId: string): boolean => false;
 
-export function configureConversationRuntime(input: { database: Database.Database; mode?: "shadow" | "active"; larkStickerDirectory: string; repoRoot: string; workspaceRoot?: string; taskOutputDir?: string; approverId?: string; trustedSenderIds?: string[]; model?: string; runtimeUrl?: string; runtimeToken?: string; mcpToken?: string; textReplySender?: LarkTextReplySender; mediaReplySender?: typeof sendLarkMediaReply; reactionSender?: LarkReactionSender; groupPrivacyEnforced?: boolean; personEntityEnabled?: boolean; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; taskProgress?: typeof larkTaskProgress; workerOwnsReply?: typeof larkWorkerOwnsReply }): void {
+export function configureConversationRuntime(input: { database: Database.Database; mode?: "shadow" | "active"; larkStickerDirectory: string; repoRoot: string; workspaceRoot?: string; taskOutputDir?: string; approverId?: string; trustedSenderIds?: string[]; model?: string; runtimeUrl?: string; runtimeToken?: string; mcpToken?: string; textReplySender?: LarkTextReplySender; mediaReplySender?: LarkMediaReplySender; reactionSender?: LarkReactionSender; groupPrivacyEnforced?: boolean; personEntityEnabled?: boolean; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; taskProgress?: typeof larkTaskProgress; workerOwnsReply?: typeof larkWorkerOwnsReply }): void {
   db = input.database;
   config.groupPrivacyEnforced = input.groupPrivacyEnforced ?? false;
   config.personEntityEnabled = input.personEntityEnabled === true;

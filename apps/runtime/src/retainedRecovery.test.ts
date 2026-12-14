@@ -56,7 +56,7 @@ for (const id of ["codex", "claude", "dsh", "opencode", "agy"] as const) {
         cards.push(card.approvalId);
         return { ok: true, messageId: "om_card_" + card.approvalId, chatId: "oc_fixture", messageAt: null, messageType: "interactive" };
       },
-      approvalCardUpdater: () => ({ ok: true }),
+      approvalCardUpdater: () => {},
       progressSender: async () => ({ ok: true, messageId: "om_progress", chatId: "oc_fixture", messageAt: null, messageType: "interactive" }),
       progressUpdater: async () => ({ ok: true }),
       textReplySender: (_messageId, text) => {
@@ -118,7 +118,7 @@ for (const id of ["codex", "claude", "dsh", "opencode", "agy"] as const) {
         ["turn.dispatched", "turn.inputAccepted", "turn.finished", "reply.delivered", "delivery.confirmed"]);
       await closeRuntime();
       runtime = setup();
-      assert.equal(retryPendingLarkTextReplies(),0);
+      assert.equal(await retryPendingLarkTextReplies(),0);
       assert.equal((await click(original)).ok,false);
       assert.equal(runs,1);
 

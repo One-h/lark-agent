@@ -29,6 +29,12 @@ forcing a process to exit can still lose in-memory turns.
   than infer missing text. A permission response must match a currently
   pending opaque request ID in that turn. A terminal receipt can be acknowledged
   repeatedly without reopening the turn.
+- Upgrade both the runtime and host to enable immediate permission requests.
+  Foreground and task subscribers listen on the private authenticated socket.
+  An accepted input can use the inline request after local policy checks.
+  Protected operations still require their own approval. Reconnection hints
+  and large operations trigger a fresh attach. Periodic reconciliation remains
+  available for missed requests and older hosts. Keep stream contents private.
 - These records live in the independent ACP host process. A new host generation
   is not evidence that a previous turn never ran. Do not automatically replay
   against a replacement host, including when the start response was lost.

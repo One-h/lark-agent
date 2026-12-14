@@ -116,7 +116,7 @@ test("wide and multibyte data preserve the full result when platform preview lim
   assert.ok(large.overflowMarkdown?.includes("内容".repeat(20_000)));
 });
 
-test("CLI sender uses exact persisted post/card JSON and legacy calls keep the text transport", () => {
+test("CLI sender uses exact persisted post/card JSON and legacy calls keep the text transport", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-rich-cli-"));
   const log = path.join(root, "args.json"), previous = process.env.PATH;
   fs.writeFileSync(path.join(root, "lark-cli"), `#!${process.execPath}\nimport fs from 'node:fs';fs.writeFileSync(${JSON.stringify(log)},JSON.stringify(process.argv.slice(2)));console.log(JSON.stringify({ok:true,data:{message_id:'om_sent',msg_type:process.argv[process.argv.indexOf('--msg-type')+1]}}));\n`, { mode: 0o755 });
@@ -124,14 +124,14 @@ test("CLI sender uses exact persisted post/card JSON and legacy calls keep the t
   try {
     for (const source of ["**Ready**", "| A | B |\n| --- | --- |\n| 1 | 2 |", chartFence(line)] ) {
       const presentation = renderLarkReply(source);
-      assert.equal(sendLarkTextReply("om_source", source, "fixed-key", presentation).ok, true);
+      assert.equal((await sendLarkTextReply("om_source", source, "fixed-key", presentation)).ok, true);
       const args = JSON.parse(fs.readFileSync(log, "utf8")) as string[];
       assert.equal(args[args.indexOf("--msg-type") + 1], presentation.msgType);
       assert.deepEqual(JSON.parse(args[args.indexOf("--content") + 1]), presentation.content);
       assert.equal(args.includes("--text"), false);
       assert.equal(args[args.indexOf("--idempotency-key") + 1], "fixed-key");
     }
-    assert.equal(sendLarkTextReply("om_source", "literal **text**", "legacy-key").ok, true);
+    assert.equal((await sendLarkTextReply("om_source", "literal **text**", "legacy-key")).ok, true);
     assert.ok(JSON.parse(fs.readFileSync(log, "utf8")).includes("--text"));
   } finally { process.env.PATH = previous; fs.rmSync(root, { recursive: true, force: true }); }
 });

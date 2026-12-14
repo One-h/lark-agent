@@ -118,6 +118,8 @@ test("retained foreground reconciles a live correction across runtime restart: "
   const settings = { socketPath: path.join(socketDir, "h.sock"), token: randomBytes(32).toString("hex"), engineIds: ["fixture"] };
   const store = new SqliteAgentStore(path.join(root, "test.sqlite"));
   const db = store.db;
+  let finishReview!: () => void;
+  const review = new Promise<void>(resolve => { finishReview = resolve; });
   const observed = new Set<number>(), permissions: number[] = [], delivered: number[] = [];
   const prompts: string[] = [];
   const tokens: string[] = [];
@@ -159,8 +161,11 @@ test("retained foreground reconciles a live correction across runtime restart: "
       "SELECT 1 FROM lark_messages WHERE id=? AND codex_turn_id=? AND codex_status='running' AND (? IS NULL OR codex_session_id=?)")
       .get(message_id, turn_id, session ?? null, session ?? null)),
     acceptSession: ({ message_id }, id) => { db.prepare("UPDATE lark_messages SET codex_session_id=? WHERE id=?").run(id, message_id); },
-    acceptInput: ({ message_id }) => { observed.add(message_id); },
-    authorize: async binding => { permissions.push(binding.message_id); return true; },
+    acceptInput: ({ message_id }) => {
+      db.prepare("UPDATE lark_retained_turns SET input_accepted=1 WHERE message_id=?").run(message_id);
+      observed.add(message_id);
+    },
+    authorize: async binding => { permissions.push(binding.message_id); await review; return true; },
     observe: () => true,
     finish: ({ message_id }, output) => {
       db.prepare("UPDATE lark_messages SET codex_status=? WHERE id=?").run(output ? "answered" : "failed", message_id);
@@ -170,6 +175,7 @@ test("retained foreground reconciles a live correction across runtime restart: "
   });
   let runtime = open();
   t.after(async () => {
+    finishReview();
     settle("idle");
     finish({ status: "cancelled" });
     runtime.stop();
@@ -219,8 +225,26 @@ test("retained foreground reconciles a live correction across runtime restart: "
     assert.equal(await runtime.resolveForegroundMcpBinding(tokens[0]), undefined);
     assert.equal((await runtime.resolveForegroundMcpBinding(tokens[1]))?.message_id, 3);
     assert.equal(phase(1), "finalized");
-    const allowed = await authorize({ engineId: "fixture", text: "fixture", cwd: root }, new AbortController().signal, () => true);
-    assert.equal(allowed, true);
+    // The accepted input must receive its request even when polling cannot attach.
+    const original = RetainedExecutionClient.prototype.call;
+    const mock = t.mock.method(RetainedExecutionClient.prototype, "call", function(this: RetainedExecutionClient, input: Record<string, unknown>, signal?: AbortSignal) {
+      if (input.method === "attach") return Promise.reject(new Error("poll unavailable"));
+      return original.call(this, input, signal);
+    });
+    const allowed = authorize({ engineId: "fixture", text: "fixture", cwd: root }, new AbortController().signal, () => true);
+    await until(() => permissions.length > 0);
+    // A reconnect receives a scoped hint, never a replay of the operation.
+    const stop = new AbortController();
+    t.after(() => stop.abort());
+    const hints: unknown[] = [];
+    new RetainedExecutionClient(settings).watchApprovals("foreground", stop.signal, notice => hints.push(notice));
+    await until(() => hints.length > 0);
+    stop.abort();
+    const binding = db.prepare("SELECT generation,turn_id AS id,engine_id AS engineId FROM lark_retained_turns WHERE message_id=3").get();
+    assert.deepEqual(hints, [binding]);
+    finishReview();
+    assert.equal(await allowed, true);
+    mock.mock.restore();
     assert.deepEqual(permissions, [3]);
     // Staged files still belong to message 3. A correction cannot discard
     // or claim them under a different output directory.

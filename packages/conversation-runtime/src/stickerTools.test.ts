@@ -39,7 +39,7 @@ test("sticker tools bind selection to message and turn and never send during sel
   } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("sticker outbox waits for its exact final text receipt, survives reopen and sends once", () => {
+test("sticker outbox waits for its exact final text receipt, survives reopen and sends once", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sticker-order-"));
   const file = path.join(root, "test.sqlite");
   let store = new SqliteAgentStore(file);
@@ -52,18 +52,18 @@ test("sticker outbox waits for its exact final text receipt, survives reopen and
   try {
     store.db.prepare("INSERT INTO lark_messages (id,message_id,chat_id,mentioned,reply_status,reply_delivery_key,raw_json,received_at,created_at) VALUES (1,'om_one','oc_one',1,'pending','final-one','{}',?,?)").run(now, now);
     store.db.prepare("INSERT INTO lark_delivery_outbox (id,lark_message_id,kind,payload,idempotency_key,next_attempt_at,created_at) VALUES (1,1,'media',?,'sticker-1',?,?)").run(row.payload, now, now);
-    assert.equal(deliverLarkOutboxRow(row, send).sentCount, 0);
+    assert.equal((await deliverLarkOutboxRow(row, send)).sentCount, 0);
     assert.equal(sends, 0);
     store.close(); store = new SqliteAgentStore(file); configure();
-    assert.equal(deliverLarkOutboxRow(row, send).sentCount, 0);
+    assert.equal((await deliverLarkOutboxRow(row, send)).sentCount, 0);
     store.db.prepare("UPDATE lark_messages SET reply_status='sent',reply_sent_at=? WHERE id=1").run(now);
-    assert.equal(deliverLarkOutboxRow(row, send).sentCount, 1);
-    assert.equal(deliverLarkOutboxRow(row, send).sentCount, 0);
+    assert.equal((await deliverLarkOutboxRow(row, send)).sentCount, 1);
+    assert.equal((await deliverLarkOutboxRow(row, send)).sentCount, 0);
     assert.equal(sends, 1);
     for (const [status, key] of [["failed", "final-one"], ["sent", "different-turn"]]) {
       store.db.prepare("UPDATE lark_delivery_outbox SET status='pending' WHERE id=1").run();
       store.db.prepare("UPDATE lark_messages SET reply_status=?,reply_delivery_key=?,reply_sent_at=NULL WHERE id=1").run(status, key);
-      assert.equal(deliverLarkOutboxRow(row, send).ok, false);
+      assert.equal((await deliverLarkOutboxRow(row, send)).ok, false);
       assert.equal(sends, 1);
     }
   } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }

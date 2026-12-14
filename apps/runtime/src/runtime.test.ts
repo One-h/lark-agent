@@ -177,7 +177,7 @@ test("execution receipt switch suppresses pending and future cards without delet
     assert.equal((runtime.store.db.prepare("SELECT delivery_status FROM lark_execution_receipts WHERE lark_message_id=1").get() as { delivery_status: string }).delivery_status, "suppressed");
     addReceipt(2, "turn_two");
     assert.equal((runtime.store.db.prepare("SELECT delivery_status FROM lark_execution_receipts WHERE lark_message_id=2").get() as { delivery_status: string }).delivery_status, "suppressed");
-    assert.equal(retryPendingLarkExecutionReceipts(), 0);
+    assert.equal(await retryPendingLarkExecutionReceipts(), 0);
     assert.equal((await runtime.app.inject({ method: "PATCH", url: "/v1/settings", payload: { executionReceiptsEnabled: "false" } })).statusCode, 400);
     await runtime.app.close(); runtime.stop();
     runtime = createRuntime(options);
@@ -296,8 +296,8 @@ test("queued text replies create one idempotent outbound message row", async () 
   try {
     const inbound = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-reply", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "question" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_reply_in', reply_status='pending', reply_delivery_key='reply-key', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", inbound.id);
-    assert.equal(retryPendingLarkTextReplies(), 1);
-    assert.equal(retryPendingLarkTextReplies(), 0);
+    assert.equal(await retryPendingLarkTextReplies(), 1);
+    assert.equal(await retryPendingLarkTextReplies(), 0);
     const rows = runtime.store.db.prepare("SELECT message_id, chat_id, direction, sender_type, sender_id, recipient_id, content, reply_to_message_id, message_at, outbound_source, reply_status, codex_status FROM lark_messages WHERE message_id='om_reply_out'").all();
     assert.deepEqual(rows, [{ message_id: "om_reply_out", chat_id: "oc_reply", direction: "outbound", sender_type: "bot", sender_id: null, recipient_id: "ou_reply", content: "answer", reply_to_message_id: "om_reply_in", message_at: sentAt, outbound_source: "reply", reply_status: "skipped", codex_status: "skipped" }]);
   } finally { await runtime.app.close(); runtime.stop(); }
@@ -320,8 +320,8 @@ test("reply delivery does not retry after a platform success when outbound recor
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_record_failure_in', reply_status='pending', reply_delivery_key='reply-key', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", inbound.id);
     runtime.store.db.exec("CREATE TRIGGER reject_outbound_record BEFORE INSERT ON lark_messages WHEN NEW.direction='outbound' BEGIN SELECT RAISE(FAIL, 'simulated outbound record failure'); END");
 
-    assert.equal(retryPendingLarkTextReplies(), 1);
-    assert.equal(retryPendingLarkTextReplies(), 0);
+    assert.equal(await retryPendingLarkTextReplies(), 1);
+    assert.equal(await retryPendingLarkTextReplies(), 0);
     assert.equal(sends, 1);
     const state = runtime.store.db.prepare("SELECT reply_status, reply_error, reply_delivery_attempts FROM lark_messages WHERE id=?").get(inbound.id);
     assert.deepEqual(state, { reply_status: "sent", reply_error: null, reply_delivery_attempts: 0 });
@@ -342,13 +342,13 @@ test("reply delivery preserves success without a platform message id and retries
   try {
     const first = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-no-id", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "first" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_no_id_in', reply_status='pending', reply_delivery_key='reply-key-1', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", first.id);
-    assert.equal(retryPendingLarkTextReplies(), 1);
+    assert.equal(await retryPendingLarkTextReplies(), 1);
     assert.equal((runtime.store.db.prepare("SELECT reply_status FROM lark_messages WHERE id=?").get(first.id) as { reply_status: string }).reply_status, "sent");
 
     shouldFail = true;
     const second = (await runtime.app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: "Bearer fixture-acp" }, payload: { event_id: "evt-send-failure", chat_id: "oc_reply", chat_type: "p2p", sender_id: "ou_reply", sender_type: "user", message_type: "text", content: "second" } })).json() as { id: number };
     runtime.store.db.prepare("UPDATE lark_messages SET message_id='om_send_failure_in', reply_status='pending', reply_delivery_key='reply-key-2', reply_delivery_text='answer', reply_next_attempt_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", second.id);
-    assert.equal(retryPendingLarkTextReplies(), 1);
+    assert.equal(await retryPendingLarkTextReplies(), 1);
     const failed = runtime.store.db.prepare("SELECT reply_status, reply_error, reply_delivery_attempts FROM lark_messages WHERE id=?").get(second.id);
     assert.deepEqual(failed, { reply_status: "pending", reply_error: "simulated send failure", reply_delivery_attempts: 1 });
   } finally { await runtime.app.close(); runtime.stop(); }

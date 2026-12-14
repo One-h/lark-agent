@@ -37,7 +37,14 @@ export class RetainedExecutionTurns {
   private readonly boundSessions = new Set<string>();
   private stopping = false;
 
-  constructor(private readonly limits = { turns: 64, eventsPerTurn: 512, rememberedIds: 16_384 }) {}
+  constructor(private readonly limits = { turns: 64, eventsPerTurn: 512, rememberedIds: 16_384 },
+    private readonly onApproval?: (turnId: string, engineId: string, approval: Approval) => void) {}
+
+  *pendingApprovalTurns() {
+    for (const turn of this.turns.values()) {
+      if (turn.status.state === "active" && turn.approvals.size) yield { id: turn.id, engineId: turn.engineId };
+    }
+  }
 
   get unacknowledgedCount() {
     return [...this.turns.values()].filter(turn => turn.status.state !== "acknowledged").length;
@@ -169,8 +176,9 @@ export class RetainedExecutionTurns {
             resolve(result);
           };
           const abort = () => done(false);
+          const approval = { id, operation, inputId: turn.acceptedInputId };
           turn.approvals.set(id, {
-            approval: { id, operation, inputId: turn.acceptedInputId },
+            approval,
             stillCurrent: active,
             answer: allow => {
               if (!active() || !turn.approvals.has(id)) return false;
@@ -180,6 +188,7 @@ export class RetainedExecutionTurns {
           });
           signal.addEventListener("abort", abort, { once: true });
           turn.controller.signal.addEventListener("abort", abort, { once: true });
+          this.onApproval?.(turn.id, turn.engineId, approval);
         });
       };
       session = await engine.open({ ...options, signal: turn.controller.signal, authorizeNative });

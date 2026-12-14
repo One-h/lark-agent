@@ -94,13 +94,13 @@ test("crash recovery preserves queued input, invalidates approvals and supplemen
     assert.equal(retries.statusCode,409); assert.equal(retries.json().code,"LARK_EXECUTION_NEEDS_REVIEW");
     assert.equal(row(4).codex_status,"failed");
     assert.equal(row(4).reply_delivery_key,null);
-    assert.equal(retryPendingLarkTextReplies(),1);
-    assert.equal(retryPendingLarkTextReplies(),0);
+    assert.equal(await retryPendingLarkTextReplies(),1);
+    assert.equal(await retryPendingLarkTextReplies(),0);
     assert.deepEqual(sent,["staged reply"]);
     const media = (id: number) => db().prepare("SELECT * FROM lark_delivery_outbox WHERE lark_message_id=?").get(id) as Parameters<typeof deliverLarkOutboxRow>[0];
     let mediaAttempts = 0;
     const mediaSender: Parameters<typeof deliverLarkOutboxRow>[1] = () => { mediaAttempts++; return { ok: true }; };
-    deliverLarkOutboxRow(media(10),mediaSender); deliverLarkOutboxRow(media(10),mediaSender); deliverLarkOutboxRow(media(11),mediaSender);
+    await deliverLarkOutboxRow(media(10),mediaSender); await deliverLarkOutboxRow(media(10),mediaSender); await deliverLarkOutboxRow(media(11),mediaSender);
     assert.equal(mediaAttempts,1);
     assert.equal(row(10).reply_status,"sent");
     assert.equal(row(11).reply_status,"failed");
@@ -184,7 +184,7 @@ test("crash recovery survives process loss before engine result and before local
           assert(observed[0]?.kind === "reply.delivered" && observed[0].confirmation === "readback");
         }
         resumeQueuedLarkCodexReplies();
-        assert.equal(retryPendingLarkTextReplies(),0);
+        assert.equal(await retryPendingLarkTextReplies(),0);
         assert.equal(attempts,0);
         assert.equal(fs.readFileSync(path.join(root,"trace"),"utf8"),phase==="engine"?"engine\n":"engine\ntransport\n");
       } finally { subscription.close(); await runtime.app.close();runtime.stop(); }

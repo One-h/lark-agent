@@ -6,11 +6,11 @@ import type Database from "better-sqlite3";
 import { quarantineLarkExecution } from "./crashRecovery.js";
 import { unavailableEngineImages, type EngineImage, type ExecutionReasoningEffort, type ExecutionNativeApproval, type ExecutionTurnResult, type ExecutionWorkStage } from "./executionEngines.js";
 import type { RetainedInputStatus } from "./retainedExecutionTurns.js";
-import { RetainedExecutionClient, RetainedHostError, type RetainedHostConfig, type RetainedHostStatus, type RetainedTurnSnapshot } from "./retainedExecutionClient.js";
+import { RetainedExecutionClient, RetainedHostError, type ApprovalNotice, type RetainedHostConfig, type RetainedHostStatus, type RetainedTurnSnapshot } from "./retainedExecutionClient.js";
 
 type Binding = { message_id: number; turn_id: string; generation: string; session_key: string;
   engine_id: string; trusted: number; deadline: string; finalized: number;
-  steered?: number; steer_closed?: number; pending_message_id?: number | null; media_state?: string | null };
+  input_accepted?: number; steered?: number; steer_closed?: number; pending_message_id?: number | null; media_state?: string | null };
 type Local = { controller: AbortController; requests: Set<string>; pending: Set<string>; sequence: number;
   stage?: ExecutionWorkStage; observed?: string };
 type Source = { messageId: number; engineId: string; sessionKey: string; trusted: boolean };
@@ -36,6 +36,7 @@ type Hooks = {
 export class RetainedLarkExecution {
   private readonly client: RetainedExecutionClient;
   private readonly lifetime = new AbortController();
+  private readonly snapshots = new Map<string, symbol>();
   private readonly active = new Map<string, Local>();
   private readonly mcpSessions = new Map<string, string>();
   private readonly offering = new Set<string>();
@@ -266,7 +267,25 @@ export class RetainedLarkExecution {
       throw new Error("Owner context update was not confirmed on the original turn");
   }
 
+  private onApproval({ generation, id, engineId, approval }: ApprovalNotice) {
+    if (this.lifetime.signal.aborted || !this.db.open) return;
+    const binding = this.db.prepare("SELECT * FROM lark_retained_turns WHERE generation=? AND turn_id=? AND finalized=0")
+      .get(generation, id) as Binding | undefined;
+    if (!binding || binding.engine_id !== engineId) return;
+    const local = this.active.get(id);
+    if (!local || !approval || !binding.input_accepted || !this.foregroundCurrent(binding)) {
+      void this.refresh(binding).catch(() => {});
+      return;
+    }
+    // An existing binding can use the scoped request directly. Invalidate
+    // snapshots already in flight so they cannot discard this request.
+    this.snapshots.delete(id);
+    local.pending.add(approval.id);
+    this.processApproval(binding, local, approval);
+  }
+
   resume(): void {
+    if (!this.timer) this.client.watchApprovals("foreground", this.lifetime.signal, notice => this.onApproval(notice));
     this.timer ??= setInterval(() => { void this.poll(); }, 400).unref();
     void this.poll();
   }
@@ -342,14 +361,23 @@ export class RetainedLarkExecution {
     }
     if (this.offering.has(binding.turn_id)) return;
     let local = this.active.get(binding.turn_id);
+    // A notification can arrive before the initial attach creates Local.
+    // Only the latest read can replace the pending request set.
+    const ticket = Symbol();
+    this.snapshots.set(binding.turn_id, ticket);
     let snapshot: RetainedTurnSnapshot | null;
-    try { snapshot = await this.call(binding, { method: "attach", afterSequence: local?.sequence ?? 0 }); }
-    catch (error) {
+    try {
+      snapshot = await this.call(binding, { method: "attach", afterSequence: local?.sequence ?? 0 });
+      if (this.snapshots.get(binding.turn_id) !== ticket) return;
+    } catch (error) {
+      if (this.snapshots.get(binding.turn_id) !== ticket) return;
       if (!this.lifetime.signal.aborted && (error instanceof RetainedHostError && error.status === 409
         || this.isExpired(binding.deadline))) this.finish(binding, null);
       return;
+    } finally {
+      if (this.snapshots.get(binding.turn_id) === ticket) this.snapshots.delete(binding.turn_id);
     }
-    if (this.lifetime.signal.aborted) return;
+    if (this.lifetime.signal.aborted || this.active.get(binding.turn_id) !== local) return;
     const live = this.get(binding.message_id);
     if (!live || live.turn_id !== binding.turn_id || live.pending_message_id !== binding.pending_message_id
       || !this.hooks.current(binding) || this.offering.has(binding.turn_id)) return;
@@ -408,22 +436,27 @@ export class RetainedLarkExecution {
     if (owned.observed !== progressKey && this.hooks.observe(binding, snapshot.status.sessionId, owned.stage)) {
       owned.observed = progressKey;
     }
-    for (const request of snapshot.approvals) {
-      if (owned.requests.has(request.id) || request.operation.engineId !== binding.engine_id) continue;
-      if (request.inputId !== (binding.steered ? String(binding.message_id) : undefined)) {
-        // Never replay a permission under a later sender instruction.
-        await this.call(binding, { method: "answerApproval", requestId: request.id, allow: false });
-        continue;
-      }
-      owned.requests.add(request.id);
-      const current = () => !this.lifetime.signal.aborted && this.owns(binding.message_id, binding.turn_id, request.id);
-      void this.hooks.authorize(binding, request.id, request.operation, owned.controller.signal, current)
-        .catch(() => false)
-        .then(async allow => {
-          if (current()) await this.call(binding, { method: "answerApproval", requestId: request.id, allow });
-        })
-        .catch(() => { owned.requests.delete(request.id); });
+    for (const request of snapshot.approvals) this.processApproval(binding, owned, request);
+  }
+
+  private processApproval(binding: Binding, owned: Local, request: RetainedTurnSnapshot["approvals"][number]) {
+    if (owned.requests.has(request.id) || request.operation.engineId !== binding.engine_id) return;
+    if (request.inputId !== (binding.steered ? String(binding.message_id) : undefined)) {
+      // Never replay a permission under a later sender instruction.
+      void this.call(binding, { method: "answerApproval", requestId: request.id, allow: false }).catch(() => {});
+      return;
     }
+    owned.requests.add(request.id);
+    const current = () => !this.lifetime.signal.aborted && this.owns(binding.message_id, binding.turn_id, request.id);
+    void this.hooks.authorize(binding, request.id, request.operation, owned.controller.signal, current)
+      .catch(() => false)
+      .then(async allow => {
+        if (current()) {
+          await this.call(binding, { method: "answerApproval", requestId: request.id, allow });
+          owned.pending.delete(request.id);
+        }
+      })
+      .catch(() => { owned.requests.delete(request.id); });
   }
 
   private finish(binding: Binding, result: ExecutionTurnResult | null, diagnostic?: AcpFailure): void {

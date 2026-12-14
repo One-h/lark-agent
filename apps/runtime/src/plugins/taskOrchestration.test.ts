@@ -923,3 +923,25 @@ test("a lost steer receipt and simultaneous Worker approval use the accepted sou
   assert.equal(f.answers.find(a => a.requestId === "new")?.allow,true);
   assert.equal(f.answers.find(a => a.requestId === "stale")?.allow,false);
 });
+
+test("trusted workers require an unambiguous input both before and after approval", async t => {
+  let calls = 0;
+  const f = fixture(t, { approve: async () => {
+    calls++;
+    f.db.prepare("UPDATE lark_orchestration_jobs SET state='uncertain',parent_id=? WHERE state='queued'").run(f.starts[0].id);
+    return true;
+  } });
+  const task = await f.service.command(origin, dispatch, approved);
+  await tick(f);
+  const job = String(f.starts[0].id);
+  await f.service.command({ ...origin, messageId: 2 }, { action:"follow_up", taskId:taskId(task),
+    expectedRevision:f.revision(taskId(task)), text:"clarify the original goal", expandsScope:false }, approved);
+  const snapshot = f.native.get(job)!;
+  for (const id of ["changed-during-check", "already-uncertain"]) {
+    snapshot.approvals.push({ id, operation:{ engineId:snapshot.engineId, cwd:f.dir, text:"read" } });
+    await tick(f);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(calls, 1);
+  assert.deepEqual(f.answers.map(answer => answer.allow), [false, false]);
+});

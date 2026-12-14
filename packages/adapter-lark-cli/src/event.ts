@@ -1,20 +1,37 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type { InboundMessage } from "@lark-agent/core";
 
-let cachedBotOpenId: string | null = null;
-let botOpenIdRetryAt = 0;
+const execute = promisify(execFile);
+type Identity = { openId?: string; retryAt?: number; pending?: Promise<string | null> };
+const identities = new WeakMap<object, Identity>();
 
-function currentBotOpenId(): string | null {
-  if (cachedBotOpenId) return cachedBotOpenId;
-  if (Date.now() < botOpenIdRetryAt) return null;
-  const result = spawnSync("lark-cli", ["auth", "status", "--json", "--verify"], { encoding: "utf8" });
+export function larkBotOpenIdFromAuthStatus(stdout: string): string | null {
   try {
-    const status = JSON.parse(result.stdout) as { identities?: { bot?: { openId?: unknown; open_id?: unknown } } };
-    const openId = status.identities?.bot?.openId ?? status.identities?.bot?.open_id;
-    if (typeof openId === "string" && openId) { cachedBotOpenId = openId; return openId; }
-  } catch { /* Group messages fail closed until the bot identity is available. */ }
-  botOpenIdRetryAt = Date.now() + 5_000;
+    const status = JSON.parse(stdout) as { identities?: { bot?: { openId?: unknown; open_id?: unknown } } };
+    const bot = status.identities?.bot;
+    for (const value of [bot?.openId, bot?.open_id]) if (typeof value === "string" && value) return value;
+  } catch { /* Missing bot identity must not enable mentions. */ }
   return null;
+}
+
+// The runtime passes its database as the identity scope. A replacement
+// runtime never inherits the previous listener's successful or failed probe.
+export async function resolveLarkBotOpenId(scope: object = process): Promise<string | null> {
+  let entry = identities.get(scope);
+  if (!entry) { entry = {}; identities.set(scope, entry); }
+  if (entry.openId) return entry.openId;
+  if (entry.pending) return entry.pending;
+  if ((entry.retryAt ?? 0) > Date.now()) return null;
+  entry.pending = execute("lark-cli", ["auth", "status", "--json", "--verify"], {
+    encoding: "utf8", timeout: 8_000,
+    env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1" }
+  }).then(({ stdout }) => larkBotOpenIdFromAuthStatus(stdout), () => null);
+  const openId = await entry.pending;
+  entry.pending = undefined;
+  if (openId) entry.openId = openId;
+  else entry.retryAt = Date.now() + 5_000;
+  return openId;
 }
 
 function mentionOpenId(value: unknown): string | null {
@@ -25,7 +42,10 @@ function mentionOpenId(value: unknown): string | null {
   return null;
 }
 
-export function parseLarkEvent(value: unknown, botOpenId = currentBotOpenId()): InboundMessage | null {
+export function parseLarkEvent(value: unknown, botOpenId: string | null): InboundMessage | null;
+export function parseLarkEvent(value: unknown): Promise<InboundMessage | null>;
+export function parseLarkEvent(value: unknown, botOpenId?: string | null): InboundMessage | null | Promise<InboundMessage | null> {
+  if (botOpenId === undefined) return resolveLarkBotOpenId().then(id => parseLarkEvent(value, id));
   if (!value || typeof value !== "object") return null;
   const outer = value as Record<string, unknown>;
   const event = outer.event && typeof outer.event === "object" ? outer.event as Record<string, unknown> : outer;

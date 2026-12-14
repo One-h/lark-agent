@@ -1,3 +1,4 @@
+import { drainLarkDeliveries } from "@lark-agent/conversation-runtime";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -54,6 +55,7 @@ function fixture() {
       runtime.store.db.prepare(`INSERT INTO lark_messages(id,message_id,chat_id,chat_type,sender_id,sender_type,message_type,content,mentioned,reply_trigger,reply_status,codex_status,raw_json,received_at,created_at)
         VALUES(1,'om_source','oc_fixture','group','ou_sender','user','text','fixture request',1,'mention','skipped','failed','{}',?,?)`).run(now, now);
       assert.equal(enqueueLarkCodexReply(1), true); await until(() => row()?.codex_status === "answered");
+      await drainLarkDeliveries();
     },
     async reopen() { await runtime.app.close(); runtime.stop(); runtime = createRuntime(options); await installMedia(); },
     async close() { await runtime.app.close(); runtime.stop(); fs.rmSync(root, { recursive: true, force: true }); }
@@ -84,7 +86,7 @@ test("rich replies confirmed not sent survive restart with the exact snapshot an
     assert.deepEqual(JSON.parse(snapshot).content.body.elements.find((item: { tag: string }) => item.tag === "chart").chart_spec, chart);
     assert.equal(f.row().reply_status, "pending"); assert.equal(f.events.includes("DONE"), false);
     f.runtime.store.db.prepare("UPDATE lark_messages SET reply_next_attempt_at='2999-01-01',codex_reply='later diagnostics are not a delivery template' WHERE id=1").run();
-    await f.reopen(); f.failText(false); f.due(); retryPendingLarkTextReplies(); retryPendingLarkCompletionReactions();
+    await f.reopen(); f.failText(false); f.due(); await retryPendingLarkTextReplies(); await retryPendingLarkCompletionReactions();
     assert.equal(f.row().reply_delivery_payload, snapshot); assert.equal(f.sent[1].key, key);
     assert.deepEqual(f.sent[0].presentation, f.sent[1].presentation);
     assert.equal(f.row().reply_status, "sent"); assert.equal(f.events.filter(item => item === "DONE").length, 1);
@@ -94,10 +96,10 @@ test("rich replies confirmed not sent survive restart with the exact snapshot an
 test("an ambiguous rich reply is not resent after restart even if a later retry was confirmed not sent", async () => {
   const f = fixture(); try {
     f.failText(true); await f.start("**Ready**");
-    f.failText(true, true); f.due(); retryPendingLarkTextReplies();
+    f.failText(true, true); f.due(); await retryPendingLarkTextReplies();
     assert.equal(f.row().reply_send_stage, "attempted");
     await f.reopen(); f.failText(false); f.due();
-    assert.equal(retryPendingLarkTextReplies(), 0);
+    assert.equal(await retryPendingLarkTextReplies(), 0);
     assert.equal(f.sent.length, 2);
     assert.equal(f.row().reply_status, "failed");
     assert.match(f.row().reply_error, /未能确认飞书投递结果/);
@@ -110,14 +112,14 @@ test("large results keep the complete attachment, wait for text receipt and wait
     f.failText(true); f.failMedia(true); await f.start(`${source}\n\n${citationFooter}`);
     assert.equal(f.media.length, 0); assert.equal(f.events.includes("media-failed"), false); assert.equal(f.events.includes("DONE"), false);
     assert.match(f.row().reply_delivery_payload, /共 30 行/);
-    f.failText(false); f.due(); retryPendingLarkTextReplies(); retryPendingLarkMediaReplies(); retryPendingLarkCompletionReactions();
+    f.failText(false); f.due(); await retryPendingLarkTextReplies(); await retryPendingLarkMediaReplies(); await retryPendingLarkCompletionReactions();
     assert.equal(f.events.includes("media-failed"), true); assert.equal(f.events.includes("DONE"), false);
-    f.failMedia(false); f.due(); retryPendingLarkMediaReplies(); retryPendingLarkCompletionReactions();
+    f.failMedia(false); f.due(); await retryPendingLarkMediaReplies(); await retryPendingLarkCompletionReactions();
     assert.equal(f.media.length, 1); assert.equal(f.media[0], source); assert.match(f.media[0], /^\| Name \| Count \|/);
     assert.doesNotMatch(f.media[0], /<at user_id/); assert.match(f.media[0], /item 29/);
     assert.ok(f.events.indexOf("text-sent") < f.events.indexOf("media-sent"));
     assert.ok(f.events.indexOf("media-sent") < f.events.indexOf("DONE"));
-    retryPendingLarkMediaReplies(); retryPendingLarkCompletionReactions(); assert.equal(f.media.length, 1);
+    await retryPendingLarkMediaReplies(); await retryPendingLarkCompletionReactions(); assert.equal(f.media.length, 1);
   } finally { await f.close(); }
 });
 
@@ -127,7 +129,7 @@ test("missing rich delivery receipts and corrupt snapshots never mark delivery c
     assert.equal(f.row().reply_status, "pending"); assert.equal(f.events.includes("DONE"), false);
     const attempts = f.sent.length;
     f.runtime.store.db.prepare("UPDATE lark_messages SET reply_delivery_payload='{}' WHERE id=1").run();
-    f.due(); retryPendingLarkTextReplies(); retryPendingLarkCompletionReactions();
+    f.due(); await retryPendingLarkTextReplies(); await retryPendingLarkCompletionReactions();
     assert.equal(f.sent.length, attempts); assert.equal(f.row().reply_status, "failed"); assert.equal(f.events.includes("DONE"), false);
   } finally { await f.close(); }
 });
@@ -137,7 +139,7 @@ test("legacy pending replies have no snapshot and retain their original literal 
     const now = new Date().toISOString();
     f.runtime.store.db.prepare(`INSERT INTO lark_messages(id,message_id,chat_id,chat_type,sender_id,content,reply_status,codex_status,reply_delivery_text,reply_delivery_key,reply_next_attempt_at,raw_json,received_at,created_at)
       VALUES(1,'om_legacy','oc_fixture','p2p','ou_sender','legacy','pending','answered','literal **stars**','legacy-key','1970-01-01','{}',?,?)`).run(now, now);
-    retryPendingLarkTextReplies();
+    await retryPendingLarkTextReplies();
     assert.equal(f.sent[0].presentation, undefined); assert.equal(f.sent[0].text, "literal **stars**"); assert.equal(f.sent[0].key, "legacy-key");
     assert.equal(f.row().reply_status, "sent");
   } finally { await f.close(); }

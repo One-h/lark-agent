@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { larkShutdownBlockingTurnCount, stopLarkMessageWorker } from "@lark-agent/conversation-runtime";
+import { drainLarkIngress, larkShutdownBlockingTurnCount, stopLarkMessageWorker } from "@lark-agent/conversation-runtime";
 
 export function registerLarkSignalShutdown(
   runtime: { app: { close(): Promise<void> }; stop(): void },
@@ -11,6 +11,7 @@ export function registerLarkSignalShutdown(
     shuttingDown = true;
     stopRecovery();
     stopLarkMessageWorker();
+    await drainLarkIngress();
     // Independently owned, journaled turns are detached by preClose.
     // Local turns and in-flight submissions still have to drain.
     while (larkShutdownBlockingTurnCount() > 0) await delay(250);

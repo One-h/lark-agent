@@ -8,6 +8,10 @@ export { retainedForegroundMcpBearer, retainedForegroundMcpPrompt } from "./reta
 
 export type RetainedHostConfig = { socketPath: string; token: string; engineIds: readonly string[] };
 export type RetainedTurnSnapshot = NonNullable<ReturnType<RetainedExecutionTurns["attach"]>> & { foregroundLarkToolsActive?: boolean };
+export type ApprovalNotice = {
+  generation: string; id: string; engineId: string;
+  approval?: RetainedTurnSnapshot["approvals"][number];
+};
 export type RetainedHostStatus = { generation: string; workspace: string; plainForegroundGuidance?: boolean; engines?: readonly { id: string; foregroundLarkTools?: boolean;
   foregroundMediaTools?: boolean; imageInput?: boolean }[] };
 
@@ -38,13 +42,62 @@ export class RetainedExecutionClient {
     }
   }
 
+  private verifySocket() {
+    const dir = lstatSync(path.dirname(this.config.socketPath));
+    const socket = lstatSync(this.config.socketPath);
+    const uid = process.getuid?.();
+    if (uid === undefined || !dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077) !== 0
+      || !socket.isSocket() || socket.uid !== uid) throw new Error("Engine host socket is not private");
+  }
+
+  watchApprovals(lane: "foreground" | "task", signal: AbortSignal, notify: (notice: ApprovalNotice) => void): void {
+    let backoff = 500;
+    const connect = () => {
+      if (signal.aborted) return;
+      const retry = () => {
+        if (signal.aborted) return;
+        setTimeout(connect, backoff).unref();
+        backoff = Math.min(15_000, backoff * 2);
+      };
+      try {
+        this.verifySocket();
+        const request = http.request({
+          socketPath: this.config.socketPath, method: "POST", path: "/turns", signal, agent: false,
+          headers: { authorization: `Bearer ${this.config.token}`, "content-type": "application/json" }
+        }, response => {
+          if (response.statusCode !== 200 || response.headers["content-type"] !== "application/x-ndjson") {
+            response.resume();
+            return;
+          }
+          backoff = 500;
+          let buffer = "";
+          response.setEncoding("utf8");
+          response.on("error", () => {});
+          response.on("data", (chunk: string) => {
+            if (signal.aborted) return;
+            buffer += chunk;
+            try {
+              let end: number;
+              while ((end = buffer.indexOf("\n")) >= 0) {
+                const notice: ApprovalNotice = JSON.parse(buffer.slice(0, end));
+                buffer = buffer.slice(end + 1);
+                if (!signal.aborted && this.supports(notice.engineId)) notify(notice);
+              }
+              if (buffer.length > 256_000) response.destroy();
+            } catch { response.destroy(); }
+          });
+        });
+        request.once("error", () => {});
+        request.once("close", retry);
+        request.end(JSON.stringify({ method: "watchApprovals", lane }));
+      } catch { retry(); }
+    };
+    connect();
+  }
+
   private request<T>(input: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      const dir = lstatSync(path.dirname(this.config.socketPath));
-      const socket = lstatSync(this.config.socketPath);
-      const uid = process.getuid?.();
-      if (uid === undefined || !dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077) !== 0
-        || !socket.isSocket() || socket.uid !== uid) throw new Error("Engine host socket is not private");
+      this.verifySocket();
       const payload = JSON.stringify(input);
       const request = http.request({ socketPath: this.config.socketPath, method: "POST", path: "/turns", signal,
         ...(input.method === "status" || input.method === "start" ? { agent: false as const } : {}),

@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import { configuredLarkCodexReasoningEffort, unicodeSafePrefix } from "@lark-agent/conversation-runtime";
+import { type ApprovalNotice, configuredLarkCodexReasoningEffort, unicodeSafePrefix } from "@lark-agent/conversation-runtime";
 import { acpDiagnostic, formatAcpFailure, LarkApprovalError, sanitizeLarkReply, type ExecutionWorkSummary } from "@lark-agent/conversation-runtime";
 import type { LarkWorkerProgressState } from "@lark-agent/adapter-lark-cli";
 import { deliveredReport } from "./taskProgress.js";
@@ -59,6 +59,7 @@ type Snapshot = {
   inputs?: { id: string; state: "accepted" | "notAccepted" | "uncertain" | "pending" }[];
 };
 export type TaskEngineHost = {
+  watchApprovals?(lane: "task", signal: AbortSignal, notify: (notice: ApprovalNotice) => void): void;
   supports(engine: string): boolean;
   call<T>(request: Record<string, unknown>, signal: AbortSignal): Promise<T>;
 };
@@ -86,9 +87,9 @@ type Options = {
     current: () => boolean,
     confirmWorkerRequest?: () => Promise<boolean>
   ) => Promise<boolean>;
-  send: (messageId: number, text: string, key: string) => { receipt?: string | null };
+  send: (messageId: number, text: string, key: string) => { receipt?: string | null } | Promise<{ receipt?: string | null }>;
   upload?: (name: string, bytes: Buffer, signal: AbortSignal) => Promise<string>;
-  sendFile?: (messageId: number, fileKey: string, key: string) => { receipt?: string | null };
+  sendFile?: (messageId: number, fileKey: string, key: string) => { receipt?: string | null } | Promise<{ receipt?: string | null }>;
   readback?: (messageId: number, text: string, attemptedAt: string, signal: AbortSignal, fileKey?: string) => Promise<string | undefined>;
   report: (error: unknown) => void;
 };
@@ -187,6 +188,7 @@ export class TaskOrchestration {
   private busy = false;
   private restoreHandoffProgress = true;
   private readonly pendingApprovals = new Set<string>();
+  private readonly answered = new Map<string, Set<string>>();
 
   constructor(private readonly options: Options) {
     this.db = options.db;
@@ -270,8 +272,16 @@ export class TaskOrchestration {
       this.db.prepare("UPDATE lark_orchestration_commands SET status='failed' WHERE status='authorizing'").run();
       this.db.prepare("UPDATE lark_orchestration_tasks SET status='failed' WHERE status='authorizing'").run();
     })();
+    options.host.watchApprovals?.("task", this.lifetime.signal, notice => {
+      void this.onApproval(notice).catch(error => {
+        if (!this.lifetime.signal.aborted) this.options.report(error);
+      });
+    });
   }
 
+  private delivery?: Promise<void>;
+  get sending() { return Boolean(this.delivery); }
+  async drain() { await this.delivery; }
   close() { this.lifetime.abort(); }
   private task(id: string) {
     return this.db.prepare("SELECT * FROM lark_orchestration_tasks WHERE id=?").get(id) as Task;
@@ -617,11 +627,13 @@ export class TaskOrchestration {
         .run(new Date().toISOString(), event.id).changes) continue;
       try {
         const sendKey = digest(event.id).slice(0, 50);
-        const sent = key ? this.options.sendFile?.(sourceId, key, sendKey)
-          : this.options.send(sourceId, event.body, sendKey);
+        const sent = await (key ? this.options.sendFile?.(sourceId, key, sendKey)
+          : this.options.send(sourceId, event.body, sendKey));
+        if (!this.db.open) return;
         const receipt = sent?.receipt;
         if (receipt) this.db.prepare("UPDATE lark_orchestration_outbox SET state='sent',receipt=? WHERE id=?").run(receipt, event.id);
       } catch (error) { this.options.report(error); }
+      if (signal.aborted) return;
       // A lost receipt is not proof of non-delivery. Do not retry a started send.
       this.reportHandoff(event.task_id);
     }
@@ -781,6 +793,7 @@ export class TaskOrchestration {
       else if (visible) this.publishResult(job.id, task, this.resultSource(job), job.id,
         this.spec(current).delivery === "worker_only" ? output.body : "任务 " + task.id + "\n" + output.body);
     })();
+    this.answered.delete(job.id);
     this.options.onJobEnd?.(job.id);
     this.reportHandoff(job.task_id, snapshot?.work);
   }
@@ -860,6 +873,74 @@ export class TaskOrchestration {
     }
   }
 
+  // Separate from tick: a slow delivery or file upload must not delay a
+  // permission callback. The notification is an input, never a grant.
+  private async onApproval({ id, generation, engineId, approval }: ApprovalNotice) {
+    const signal = this.lifetime.signal;
+    if (signal.aborted || !this.db.open) return;
+    const job = this.db.prepare("SELECT * FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'")
+      .get(id, generation) as Job | undefined;
+    if (!job || (JSON.parse(job.route) as Route).engine !== engineId) return;
+    const task = this.task(job.task_id);
+    if (approval && (job.kind !== "worker" || this.workerTurn(job.id))) {
+      this.processApproval(job, task, approval);
+      return;
+    }
+    // Reconnect, large request or an unconfirmed correction: recover only
+    // this job and bind accepted input before checking its permissions.
+    const snapshot = await this.options.host.call<Snapshot | null>({ method: "attach", id, generation, afterSequence: 0 }, signal);
+    if (signal.aborted || !snapshot || snapshot.engineId !== engineId || snapshot.status.state !== "active"
+      || !this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'").get(id, generation)) return;
+    if (job.kind === "worker" && this.reconcileFollowUp(job, snapshot)
+      && snapshot.inputs?.some(input => input.state === "pending")) return;
+    for (const request of snapshot.approvals) this.processApproval(job, this.task(job.task_id), request);
+  }
+
+  private processApproval(job: Job, task: Task, pending: Snapshot["approvals"][number]) {
+    const signal = this.lifetime.signal;
+    const ref = { generation: job.generation, id: job.id };
+    const engineId = (JSON.parse(job.route) as Route).engine;
+    if (signal.aborted || this.pendingApprovals.has(pending.id) || this.answered.get(job.id)?.has(pending.id)) return;
+    this.pendingApprovals.add(pending.id);
+    const stillSubmitted = () => !signal.aborted && Boolean(this.db.prepare(
+      "SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'").get(job.id, ref.generation));
+    const origin = taskOrigin(task);
+    const stillCurrent = () => {
+      if (!stillSubmitted() || !this.options.allows(origin, "execute")) return false;
+      if (job.kind !== "worker") return true;
+      const turn = this.workerTurn(job.id);
+      return Boolean(turn && turn.inputId === pending.inputId);
+    };
+    const confirmWorkerRequest = job.kind === "worker" ? async () => {
+      if (!stillCurrent()) return false;
+      const active = await this.options.host.call<Snapshot | null>({ method: "attach", ...ref, afterSequence: 0 }, signal);
+      return stillCurrent() && active?.status.state === "active" && active.engineId === engineId
+        && active.approvals.some(request => request.id === pending.id && request.inputId === pending.inputId);
+    } : undefined;
+    const authorize = async () => {
+      if (!this.options.authorizeOperation || !pending.operation || pending.operation.engineId !== engineId
+        || !stillCurrent()) return false;
+      return this.options.authorizeOperation(origin, job.id, { id: pending.id, ...pending.operation },
+        signal, stillCurrent, confirmWorkerRequest);
+    };
+    const answer = async (allow: boolean, error?: unknown) => {
+      if (!stillSubmitted()) return;
+      const granted = allow && stillCurrent();
+      const response = await this.options.host.call<{ accepted: boolean }>(
+        { method: "answerApproval", ...ref, requestId: pending.id, allow: granted }, signal);
+      if (!stillSubmitted()) return;
+      // A polling snapshot can have been captured just before this reply.
+      const seen = this.answered.get(job.id) ?? new Set<string>();
+      seen.add(pending.id);
+      this.answered.set(job.id, seen);
+      if (response?.accepted && job.kind === "worker")
+        this.workerIssue(job, granted ? null : approvalIssue(pending.operation?.text ?? "", error));
+    };
+    void authorize().then(allow => answer(allow), error => answer(false, error))
+      .catch(() => { /* Reconcile still-pending requests on the next attach. */ })
+      .finally(() => this.pendingApprovals.delete(pending.id));
+  }
+
   async tick() {
     const signal = this.lifetime.signal;
     if (signal.aborted || this.busy) return;
@@ -871,7 +952,8 @@ export class TaskOrchestration {
           ORDER BY (status IN ('queued','running','uncertain')) DESC,rowid DESC LIMIT 50`).pluck().all() as string[];
         for (const id of handoffs) this.reportHandoff(id);
       }
-      await this.flush();
+      this.delivery = this.flush();
+      try { await this.delivery; } finally { this.delivery = undefined; }
       if (signal.aborted) return;
       // A replacement host cannot acknowledge the previous generation's receipts.
       // Stale entries must not crowd the current host out of the bounded retry queue.
@@ -907,41 +989,8 @@ export class TaskOrchestration {
           // An input receipt and its first permission can arrive together.
           // Bind the input before any permission is considered.
           const handoff = job.kind === "worker" && this.reconcileFollowUp(job, snapshot);
-          for (const pending of snapshot.approvals) {
-            if (handoff && snapshot.inputs?.some(input => input.state === "pending")) continue;
-            if (this.pendingApprovals.has(pending.id)) continue;
-            const stillSubmitted = () => Boolean(this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'")
-              .get(job.id, ref.generation));
-            const answer = async (allow: boolean, error?: unknown) => {
-              const response = await this.options.host.call<{ accepted: boolean }>(
-                { method: "answerApproval", ...ref, requestId: pending.id, allow }, signal);
-              // A withdrawn request must not explain a later empty turn.
-              if (!signal.aborted && response?.accepted && job.kind === "worker" && stillSubmitted())
-                this.workerIssue(job, allow ? null : approvalIssue(pending.operation?.text ?? "", error));
-            };
-            if (!this.options.authorizeOperation || !pending.operation || pending.operation.engineId !== snapshot.engineId
-              || (job.kind === "worker" && this.workerTurn(job.id)?.inputId !== pending.inputId)) {
-              await answer(false);
-              if (signal.aborted) return;
-              continue;
-            }
-            this.pendingApprovals.add(pending.id);
-            const origin = taskOrigin(task);
-            const stillCurrent = () => !this.lifetime.signal.aborted
-              && stillSubmitted() && this.options.allows(origin, "execute");
-            const confirmWorkerRequest = job.kind === "worker" ? async () => {
-              if (!stillCurrent()) return false;
-              const active = await this.options.host.call<Snapshot | null>({ method: "attach", ...ref, afterSequence: 0 }, signal);
-              return stillCurrent() && active?.status.state === "active" && active.engineId === snapshot.engineId
-                && active.approvals.some(request => request.id === pending.id && request.inputId === pending.inputId);
-            } : undefined;
-            void this.options.authorizeOperation(origin, job.id, { id: pending.id, ...pending.operation },
-              signal, stillCurrent, confirmWorkerRequest)
-              .then(allow => stillCurrent() ? answer(allow) : undefined,
-                error => stillCurrent() ? answer(false, error) : undefined)
-              .catch(() => {})
-              .finally(() => { this.pendingApprovals.delete(pending.id); });
-          }
+          if (!handoff || !snapshot.inputs?.some(input => input.state === "pending"))
+            for (const pending of snapshot.approvals) this.processApproval(job, task, pending);
           const { status } = snapshot;
           if (snapshot.nativeIdentity?.sessionId || status.sessionId)
             this.db.prepare("UPDATE lark_orchestration_jobs SET native_session_id=?,native_turn_id=COALESCE(?,native_turn_id) WHERE id=?")

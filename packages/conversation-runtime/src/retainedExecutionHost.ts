@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { lstatSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type ServerResponse, type IncomingMessage } from "node:http";
 import { createConnection } from "node:net";
 import path from "node:path";
 import { z } from "zod";
@@ -19,6 +19,7 @@ const foregroundImages = z.array(z.strictObject({ mimeType: z.enum(["image/png",
 const promptText = z.string().min(1).max(256_000);
 const calls = z.discriminatedUnion("method", [
   z.strictObject({ method: z.literal("status") }),
+  z.strictObject({ method: z.literal("watchApprovals"), lane: z.enum(["task", "foreground"]) }),
   z.strictObject({
     method: z.literal("start"), generation, id, engineId: id, text: promptText,
     reasoningEffort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).nullable().optional(),
@@ -128,7 +129,23 @@ export async function listenRetainedExecutionHost(options: {
       scope.workspace.resolved, scope.workspace.dev, scope.workspace.ino, sessionId])).digest("hex");
   const foregroundTurns = new Set<string>();
   const supportsForegroundMcp = (engineId: string) => Boolean(options.foregroundMcpServer && engines.get(engineId)?.supportsLarkMcp);
-  const turns = new RetainedExecutionTurns();
+  // The same private, authenticated peer that can attach owns authorization.
+  // Only the host may accept a decision, against its still-live request ID.
+  const subscribers = new Map<ServerResponse, "task" | "foreground">();
+  const write = (res: ServerResponse, line: string) => {
+    if (res.destroyed || res.writableEnded) return;
+    // A slow or lost subscriber reconnects and reconciles outstanding requests.
+    if (res.writableNeedDrain) { res.destroy(); return; }
+    res.write(line + "\n");
+  };
+  const turns = new RetainedExecutionTurns(undefined, (id, engineId, approval) => {
+    const lane = taskScopes.has(id) ? "task" : "foreground";
+    const ref = { generation: hostGeneration, id, engineId };
+    // Large operations stay on the existing untruncated attach channel.
+    const inline = approval.operation.text.length <= 16_384;
+    const line = JSON.stringify(inline ? { ...ref, approval } : ref);
+    for (const [res, target] of subscribers) if (target === lane) write(res, line);
+  });
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, async (req, res) => {
     const send = (status: number, result: unknown) => {
       res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(result));
@@ -144,6 +161,18 @@ export async function listenRetainedExecutionHost(options: {
     try {
       const call = await parseRequest(req);
       if (!call) return send(400, { error: "invalid request" });
+      if (call.method === "watchApprovals") {
+        res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
+        res.flushHeaders();
+        subscribers.set(res, call.lane);
+        res.once("close", () => subscribers.delete(res));
+        // Hints on reconnect only. Do not replay command contents or decisions.
+        for (const { id, engineId } of turns.pendingApprovalTurns()) {
+          if ((taskScopes.has(id) ? "task" : "foreground") === call.lane)
+            write(res, JSON.stringify({ generation: hostGeneration, id, engineId }));
+        }
+        return;
+      }
       if (call.method === "status") {
         const fixedAvailable = pinnedWorkspace(options.workspace, fixedWorkspace);
         const fixed = capabilities(fixedAvailable && options.workspace, false);
@@ -239,6 +268,8 @@ export async function listenRetainedExecutionHost(options: {
     get unacknowledgedTurns() { return turns.unacknowledgedCount; },
     async close() {
       foregroundTurns.clear();
+      for (const res of subscribers.keys()) res.end();
+      subscribers.clear();
       const closed = new Promise<void>(resolve => server.close(() => resolve()));
       await Promise.all([closed, turns.stop()]);
       try { if (lstatSync(socketPath).isSocket()) unlinkSync(socketPath); } catch { /* Already removed. */ }

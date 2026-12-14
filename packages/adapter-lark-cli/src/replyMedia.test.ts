@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { sendLarkMediaReply } from "./reply.js";
 
-test("video attachments use a stream upload and a file reply without changing image or document delivery", (t) => {
+test("video attachments use a stream upload and a file reply without changing image or document delivery", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-reply-media-"));
   const executable = path.join(root, "lark-cli");
   const log = path.join(root, "calls.jsonl");
@@ -32,7 +32,7 @@ if (args[1] === "files") {
   const calls = (): Array<{ args: string[]; cwd: string }> =>
     fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 
-  assert.deepEqual(sendLarkMediaReply("om_source", cwd, "output/my clip.MP4", "video-key"), { ok: true, messageId: "om_fixture" });
+  assert.deepEqual(await sendLarkMediaReply("om_source", cwd, "output/my clip.MP4", "video-key"), { ok: true, messageId: "om_fixture" });
   assert.deepEqual(calls(), [
     { cwd, args: ["im", "files", "create", "--as", "bot", "--data",
       JSON.stringify({ file_name: "my clip.MP4", file_type: "stream" }),
@@ -43,20 +43,20 @@ if (args[1] === "files") {
   ]);
 
   for (const [file, flag] of [["output/photo.png", "--image"], ["output/report.pdf", "--file"]]) {
-    assert.equal(sendLarkMediaReply("om_source", cwd, file, "attachment-key").ok, true);
+    assert.equal((await sendLarkMediaReply("om_source", cwd, file, "attachment-key")).ok, true);
     assert.deepEqual(calls().at(-1)?.args, ["im", "+messages-reply", "--as", "bot", "--message-id", "om_source",
       flag, file, "--idempotency-key", "attachment-key"]);
   }
   assert.equal(calls().length, 4);
 
-  assert.deepEqual(sendLarkMediaReply("om_source", cwd, "output/refused.mp4", "refused-key"),
+  assert.deepEqual(await sendLarkMediaReply("om_source", cwd, "output/refused.mp4", "refused-key"),
     { ok: false, error: "No confirmed video attachment upload receipt" });
   assert.equal(calls().length, 5);
-  assert.deepEqual(sendLarkMediaReply("om_source", cwd, "../unsafe.mp4", "unsafe-key"),
+  assert.deepEqual(await sendLarkMediaReply("om_source", cwd, "../unsafe.mp4", "unsafe-key"),
     { ok: false, error: "Invalid video attachment path" });
   assert.equal(calls().length, 5);
 
-  assert.deepEqual(sendLarkMediaReply("om_source", cwd, "output/clip.mov", "no-receipt"),
+  assert.deepEqual(await sendLarkMediaReply("om_source", cwd, "output/clip.mov", "no-receipt"),
     { ok: false, error: "No confirmed video attachment reply receipt" });
   assert.equal(calls().length, 7);
 });

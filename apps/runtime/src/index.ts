@@ -1,3 +1,4 @@
+import { drainLarkIngress, drainLarkDeliveries, hasActiveLarkDeliveries } from "@lark-agent/conversation-runtime";
 import { isProgressQuestion, progressForQuestion, updatedProgress } from "./plugins/taskProgress.js";
 import { authorizeOutreach, type OutreachContact } from "./outreachPolicy.js";
 import { GroupPrivacy, registerGroupPrivacyRoutes } from "./groupPrivacy.js";
@@ -82,15 +83,18 @@ onLarkTurnEnded,hasLarkManualTurnApproval,loadApprovalTaskContext,formatApproval
 LarkApprovalError,loadApprovalDirectQuote,type LarkApprovalStatus
 } from "@lark-agent/conversation-runtime";
 
-type ProactiveMessageSender = (recipientId: string, text: string, idempotencyKey: string) => LarkSentMessage | { ok: false; error: string };
+type MaybeAsync<T> = T | Promise<T>;
+type ProactiveMessageSender = (recipientId: string, text: string, idempotencyKey: string) => MaybeAsync<LarkSentMessage | { ok: false; error: string }>;
+type CardSender = (...args: Parameters<typeof sendApprovalCard>) => MaybeAsync<Awaited<ReturnType<typeof sendApprovalCard>>>;
+type CardUpdater = (...args: Parameters<typeof updateApprovalCard>) => MaybeAsync<void>;
 type RuntimeAdapters = { managedChatCreator?: ManagedChatCreator; groupQuestionCli?: ConstructorParameters<typeof AgentMessaging>[1]["cli"];
   retainedEngineHost?: RetainedHostConfig; plugins?: readonly LarkRuntimePlugin[];
   disabledBuiltinPlugins?: readonly string[]; personEntityEnabled?: boolean; taskOrchestrationEnabled?: boolean; taskEngineHost?: TaskEngineHost;
   taskOrchestrationChatIds?: readonly string[];
   taskOrchestrationConcurrency?: { global: number; perEngine: number } };
-export type RuntimeConfig = { model?:string; defaultExecution?: ExecutionEngineRoute; wholeTaskAutoApproval?: boolean; executionEngines?: readonly ExecutionEngine[]; databasePath: string; mode: "shadow" | "active"; trustedSenderIds: string[]; approverId?: string; workspaceRoot?: string; hostBaseUrl?: string; hostToken?: string; runtimeToken?: string; host?: string; port?: number; turnActivityProbe?: (messageId: number, turnId: string) => Promise<boolean>; approvalCardSender?: typeof sendApprovalCard; approvalCardUpdater?: typeof updateApprovalCard; textReplySender?: LarkTextReplySender; reactionSender?: LarkReactionSender; proactiveMessageSender?: ProactiveMessageSender; turnApprovalReviewer?: TurnApprovalReviewer; autoApprovalNotificationSender?: AutoApprovalNotificationSender; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; ownerMentionAssistMembershipProbe?: (chatId: string, ownerId: string) => Promise<boolean | null>; ownerMentionAssistDelayMs?: number };
+export type RuntimeConfig = { model?:string; defaultExecution?: ExecutionEngineRoute; wholeTaskAutoApproval?: boolean; executionEngines?: readonly ExecutionEngine[]; databasePath: string; mode: "shadow" | "active"; trustedSenderIds: string[]; approverId?: string; workspaceRoot?: string; hostBaseUrl?: string; hostToken?: string; runtimeToken?: string; host?: string; port?: number; turnActivityProbe?: (messageId: number, turnId: string) => Promise<boolean>; approvalCardSender?: CardSender; approvalCardUpdater?: CardUpdater; textReplySender?: LarkTextReplySender; reactionSender?: LarkReactionSender; proactiveMessageSender?: ProactiveMessageSender; turnApprovalReviewer?: TurnApprovalReviewer; autoApprovalNotificationSender?: AutoApprovalNotificationSender; progressSender?: LarkProgressSender; progressUpdater?: LarkProgressUpdater; ownerMentionAssistMembershipProbe?: (chatId: string, ownerId: string) => Promise<boolean | null>; ownerMentionAssistDelayMs?: number };
 type StoredCapability = { id: string; title: string; description: string; input_schema: string; risk: "read" | "local-write" | "external-write" };
-type PendingApproval = { resolve: (status: LarkApprovalStatus) => void; timer: NodeJS.Timeout; cleanup: () => void; stillCurrent?: () => boolean; wholeTask?: boolean;
+type PendingApproval = { receipt?: Promise<unknown>; resolve: (status: LarkApprovalStatus) => void; timer: NodeJS.Timeout; cleanup: () => void; stillCurrent?: () => boolean; wholeTask?: boolean;
   confirmWorkerRequest?: () => Promise<boolean>;
   plan?: ApprovalPlan; requiresPlan: boolean; exactManualOnly?: boolean; planInput: TurnApprovalInput; planApplied: (plan: ApprovalPlan, approver: string) => void };
 type MessageCursor = { messageAt: string; id: number };
@@ -251,7 +255,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const completion = pluginHost.mount("completion-reactions", mountCompletionReactionsPlugin);
   const stopProgressObserver = () => { progress?.stop(); };
   if (progress) pluginHost.maintenance("progress-cards", progress.tick);
-  if (completion) pluginHost.maintenance("completion-reactions", () => { completion.tick(); });
+  if (completion) pluginHost.maintenance("completion-reactions", async () => { await completion.tick(); });
   configureTurnApprovalReviewer(config.turnApprovalReviewer);
   pluginHost.mount("owner-assist", () => {
     configureOwnerMentionAssist({ membershipProbe: config.ownerMentionAssistMembershipProbe, privateSender: config.proactiveMessageSender,
@@ -285,7 +289,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   reconcileLarkCodexResponder();
   if (pluginHost.enabled("owner-assist")) reconcileOwnerMentionAssists();
   const pendingApprovals = new Map<number, PendingApproval>();
-  type ScopeGrant = { allows: ReturnType<typeof wholeTurnScope>; decision: Promise<WholeTaskDecision> };
+  type ScopeGrant = { allows: ReturnType<typeof wholeTurnScope>; decision: Promise<WholeTaskDecision>;
+    settled?: WholeTaskDecision };
   const wholeTasks = new Map<string, ScopeGrant & { identity: string; messageId: number; senderId: string; approverId: string;
     limitedReadOnly: boolean; cwd: string | null; readNamespace?: string; supplements: ScopeGrant[] }>();
   const authorizations = new Set<{ turnId: string; messageId: number; controller: AbortController; started: boolean }>();
@@ -365,7 +370,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (process.env.LARK_AGENT_TEST_DATABASE === "1") throw new Error("Test runtime cannot upload a real file");
       return uploadLarkReplyFile(name, bytes, signal);
     },
-    send: (id, text, key) => {
+    send: async (id, text, key) => {
       const source = taskSource(id);
       if (!source) throw new Error("Original task message disappeared");
       let presentation: ReturnType<typeof renderLarkReply> | undefined;
@@ -373,16 +378,16 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         const { overflowMarkdown: _overflow, ...rendered } = renderLarkReply(text);
         presentation = rendered;
       } catch { presentation = undefined; }
-      const sent = config.textReplySender ? config.textReplySender(source.message_id, text, key, presentation)
-        : sendLarkTextReply(source.message_id, text, key, presentation, Boolean(source.thread_id));
+      const sent = config.textReplySender ? await config.textReplySender(source.message_id, text, key, presentation)
+        : await sendLarkTextReply(source.message_id, text, key, presentation, Boolean(source.thread_id));
       if (!sent.ok) throw new Error("Task reply did not return a success receipt");
       return { receipt: sent.messageId };
     },
-    sendFile: (id, fileKey, key) => {
+    sendFile: async (id, fileKey, key) => {
       if (process.env.LARK_AGENT_TEST_DATABASE === "1") throw new Error("Test runtime cannot send a real file");
       const source = taskSource(id);
       if (!source) throw new Error("Original task message disappeared");
-      const sent = sendLarkFileReply(source.message_id, fileKey, key, Boolean(source.thread_id));
+      const sent = await sendLarkFileReply(source.message_id, fileKey, key, Boolean(source.thread_id));
       if (!sent.ok) throw new Error("Task file did not return a success receipt");
       return { receipt: sent.messageId };
     },
@@ -448,6 +453,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     Boolean(pending && (pending.stillCurrent?.() ?? true)
       && (pending.confirmWorkerRequest || liveTurn(row.lark_message_id, row.turn_id ?? ""))
       && approvalIdentityMatches(row) && row.approver_id === approverId);
+  const cardOperations = new Set<Promise<unknown>>();
+  const trackCard = <T>(operation: Promise<T>) => {
+    cardOperations.add(operation);
+    const release = () => { cardOperations.delete(operation); };
+    void operation.then(release, release);
+    return operation;
+  };
   const settleApproval = (id: number, status: "approved" | "rejected" | "expired" | "failed", scope: "once" | "turn" = "once", reason: string | null = null) => {
     const row = store.approval(id);
     const pending = pendingApprovals.get(id);
@@ -476,12 +488,14 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     }
     if (row.card_message_id) {
       const shownPlan = pending?.planInput.readOnlyWholeTask ? boundedReadApprovalPlan(pending.plan) : pending?.plan;
-      try { (config.approvalCardUpdater ?? updateApprovalCard)(row.card_message_id, { ...approvalDetails(row.lark_message_id, row.operation, row.capability_id),
+      try { const update = (config.approvalCardUpdater ?? updateApprovalCard)(row.card_message_id, { ...approvalDetails(row.lark_message_id, row.operation, row.capability_id),
         ...(pending?.confirmWorkerRequest && { cwd: pending.planInput.cwd }),
         taskPlan: shownPlan ? approvalPlanSummary(shownPlan) : undefined, wholeTask: pending?.wholeTask, supplementalRead: pending?.planInput.supplementalRead,
         taskIntent: pending?.planInput.taskIntent,
         operationIntents: pending?.planInput.operationIntent ? [pending.planInput.operationIntent] : undefined,
-        status, approvalScope: storedScope, planApproved, decidedAt: new Date().toISOString(), reason }); }
+        status, approvalScope: storedScope, planApproved, decidedAt: new Date().toISOString(), reason });
+        if (update instanceof Promise) void trackCard(update).catch(() => app.log.warn("capability_approval_card_update_failed"));
+      }
       catch { app.log.warn("capability_approval_card_update_failed"); }
     }
     return true;
@@ -537,7 +551,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     if (previous) return result;
     try {
       const shownPlan = planInput.readOnlyWholeTask ? boundedReadApprovalPlan(plan) : plan;
-      const card = (config.approvalCardSender ?? sendApprovalCard)(approverId, { approvalId, ...approvalDetails(input.messageId, input.operation, input.capabilityId),
+      const sending = (config.approvalCardSender ?? sendApprovalCard)(approverId, { approvalId, ...approvalDetails(input.messageId, input.operation, input.capabilityId),
         ...(confirmWorkerRequest && { cwd: planInput.cwd }),
         taskIntent: planInput.taskIntent,
         operationIntents: planInput.operationIntent ? [planInput.operationIntent] : undefined,
@@ -546,9 +560,15 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         reason: planInput.readOnlyWholeTask ? "仅授权本轮限定只读查询，不含写入或部署。" :
           planInput.wholeTask ? "人工允许后，当前轮不按原计划逐项复审；既有权限和安全限制仍有效。" :
             "仅在本 turn 仍有效时执行；批准不代表操作已完成。" });
+      const pending = pendingApprovals.get(approvalId);
+      if (pending && sending instanceof Promise) pending.receipt = trackCard(sending);
+      const card = sending instanceof Promise ? await sending : sending;
+      // The callback can be withdrawn or the turn can end during CLI I/O.
+      // A late receipt cannot revive an expired request.
+      if (!store.db.open || store.approval(approvalId)?.status !== "pending") return result;
       if (card.ok && card.messageId) store.setApprovalCardMessage(approvalId, card.messageId);
       else settleApproval(approvalId, "failed", "once", "审批卡未取得发送回执，操作未执行。");
-    } catch { settleApproval(approvalId, "failed", "once", "审批卡发送失败，操作未执行。"); }
+    } catch { if (store.db.open) settleApproval(approvalId, "failed", "once", "审批卡发送失败，操作未执行。"); }
     return result;
   };
   const isReadOnlyTask = (input: TurnApprovalInput) => {
@@ -633,7 +653,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         validate();
         return { source: inherited, reviewId: undefined, validate, markApplied() {} };
       }
-      if (cached) {
+      if (cached && !cached.settled) {
         // A new native request may replace a withdrawn request before the expiry sweep.
         for (const [id, pending] of pendingApprovals) {
           if (pending.planInput.turnId !== input.turnId || !pending.confirmWorkerRequest || !pending.wholeTask) continue;
@@ -714,7 +734,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (wholeTasks.get(input.turnId) !== state || approver !== approverId) throw new LarkApprovalError("failed");
     };
     let grant: ScopeGrant = state;
-    let result = await waitForTurnAuthorization(state.decision, options.signal);
+    // A resolved turn decision avoids another wait, model call or card.
+    // Identity, protected writes, live policy and supplemental scopes are
+    // still validated for every operation below.
+    let result = state.settled ?? await waitForTurnAuthorization(state.decision, options.signal);
+    state.settled = result;
     assertCurrent();
     if (!result.approved) {
       if (worker && result.status === "failed") wholeTasks.delete(input.turnId);
@@ -734,7 +758,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         const existing = state.supplements.find(g => g.allows(input));
         grant = existing ?? createGrant(supplement);
         if (!existing) state.supplements.push(grant);
-        result = await waitForTurnAuthorization(grant.decision, options.signal);
+        result = grant.settled ?? await waitForTurnAuthorization(grant.decision, options.signal);
+        grant.settled = result;
       }
     }
     const validate = () => {
@@ -866,7 +891,14 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
 
   };
   const decide = async (id: number, decision: "approve" | "approve-turn" | "reject", actorId?: string, messageId?: string) => {
-    const row = store.approval(id);
+    let row = store.approval(id);
+    // Feishu can deliver the click before the sender returns its message ID.
+    const receipt = pendingApprovals.get(id)?.receipt;
+    if (receipt && actorId && actorId === row?.approver_id && !row.card_message_id) {
+      await receipt.catch(() => {});
+      if (!store.db.open || runtimeClosing.signal.aborted) return { ok: false };
+      row = store.approval(id);
+    }
     if (!row || row.status !== "pending" || (actorId && (actorId !== row.approver_id || messageId !== row.card_message_id))) return { ok: false };
     const retainedRequest = retainedApproval(id);
     const confirmWorkerRequest = pendingApprovals.get(id)?.confirmWorkerRequest;
@@ -901,11 +933,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const removeTurnListener = onLarkTurnEnded(store.db, clearLocalAuthorization);
   const removeDetachListener = onLarkNativeTurnDetached(store.db, clearLocalAuthorization);
   app.addHook("preClose", async () => {
+    stopListener();
+    await drainLarkIngress();
     runtimeClosing.abort();
     taskOrchestration?.close();
     pluginHost.pause();
     stopRetainedLarkRecovery();
-    stopListener();
     removeExternalNativeApprovalHandler();
 
     wholeTasks.clear();
@@ -913,6 +946,9 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     for (const id of [...pendingApprovals.keys()]) settleApproval(id, "failed", "once", "服务已关闭，操作未执行。");
     while (activeCapabilityCalls > 0) await new Promise(resolve => setTimeout(resolve, 20));
     stopLarkCodexResponder();
+    await taskOrchestration?.drain();
+    await drainLarkDeliveries();
+    await Promise.allSettled([...cardOperations]);
     await progress?.drain();
     stopProgressObserver();
     if (pluginHost.enabled("owner-assist")) await drainOwnerAssistNotifications();
@@ -939,7 +975,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (!recipient || !message) throw new Error("recipient and text are required");
       if (!contact) throw new Error("Missing authorized Lark contact");
       const idempotencyKey = `lag-contact-${createHash("sha1").update(`${contact.open_id}:${message}`).digest("hex").slice(0, 24)}`;
-      const sent = (config.proactiveMessageSender ?? sendLarkTextMessage)(contact.open_id, message, idempotencyKey);
+      const sent = await (config.proactiveMessageSender ?? sendLarkTextMessage)(contact.open_id, message, idempotencyKey);
       if (!sent.ok) throw new Error(sent.error);
       if (sent.messageId) {
         try {
@@ -1162,7 +1198,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   };
   let agentMessaging: AgentMessaging | undefined;
   const groupPrivacy = new GroupPrivacy(store, { ownerId: () => approverId ?? "", model: configuredLarkCodexModel,
-    canChangeEnabled: () => activeCapabilityCalls === 0 && larkExecutionStatus().activeTurns === 0
+    canChangeEnabled: () => !hasActiveLarkDeliveries() && !taskOrchestration?.sending && activeCapabilityCalls === 0 && larkExecutionStatus().activeTurns === 0
       && !store.db.prepare("SELECT 1 FROM lark_messages WHERE codex_status IN ('queued','running') LIMIT 1").get(),
     enabledChanged: enabled => { conversationConfig.groupPrivacyEnforced = enabled; },
     canDispatchOutreach: id => pluginHost.enabled("agent-outreach") &&
@@ -1950,7 +1986,11 @@ if (process.argv[1]?.endsWith("index.ts")) {
   await runtime.app.listen({ host: "127.0.0.1", port });
   const recoveryLifetime = new AbortController();
   resumeQueuedLarkCodexReplies();
-  setInterval(() => { runtime.expireApprovals(); runtime.recoverOrphanedRuns(); retryPendingLarkTextReplies(); retryPendingLarkMediaReplies(); retryPendingLarkExecutionReceipts();
+  const maintenance = setInterval(() => {
+    runtime.expireApprovals();
+    runtime.recoverOrphanedRuns();
+    void Promise.all([retryPendingLarkTextReplies(), retryPendingLarkMediaReplies(), retryPendingLarkExecutionReceipts()])
+      .catch(() => console.warn("lark_delivery_retry_failed"));
     if (!recoveryLifetime.signal.aborted) {
       resumeQueuedLarkCodexReplies();
       void inspectInterruptedLarkReplies(recoveryLifetime.signal).catch(() => console.warn("lark_reply_recovery_readback_failed"));
@@ -1959,5 +1999,5 @@ if (process.argv[1]?.endsWith("index.ts")) {
     void retryPendingAutoApprovalNotifications().catch((error) => console.warn(`Auto-approval notification retry failed: ${error instanceof Error ? error.message : String(error)}`));
 }, 2_000).unref();
   if (process.env.LARK_AGENT_LISTEN !== "false") runtime.startListener();
-  registerLarkSignalShutdown(runtime, () => recoveryLifetime.abort());
+  registerLarkSignalShutdown(runtime, () => { clearInterval(maintenance); recoveryLifetime.abort(); });
 }

@@ -33,7 +33,7 @@ test("automatic authorization notification is durable, once per review, and sent
     queueTurnAutoApprovalNotification(1);assert.equal((f.store.db.prepare("SELECT count(*) n FROM lark_delivery_outbox").get() as {n:number}).n,0);
     markTurnAutoApprovalApplied(1);markTurnAutoApprovalApplied(1);
     assert.equal((f.store.db.prepare("SELECT count(*) n FROM lark_delivery_outbox").get() as {n:number}).n,1);
-    assert.equal(retryPendingLarkMediaReplies(),0);
+    assert.equal(await retryPendingLarkMediaReplies(),0);
     await retryPendingAutoApprovalNotifications();
     assert.equal((f.store.db.prepare("SELECT status FROM lark_delivery_outbox").get() as {status:string}).status,"pending");
     f.reopen();f.store.db.prepare("UPDATE lark_delivery_outbox SET next_attempt_at='2000-01-01'").run();

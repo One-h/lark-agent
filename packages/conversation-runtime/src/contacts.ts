@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { db, nowIso, type LarkContactRow } from "./context.js";
 
 type LarkCliUser = {
@@ -216,38 +217,25 @@ function larkCliContactSearchError(output: string): Error | null {
   }
 }
 
-function fetchLarkContactSearch(): LarkContactSearchResult {
-  let lastError: Error | null = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const result = spawnSync(
-      "lark-cli",
-      [
-        "contact",
-        "+search-user",
-        "--as",
-        "user",
-        "--has-chatted",
-        "--exclude-external-users",
-        "--page-size",
-        "30",
-        "--format",
-        "json"
-      ],
-      { encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }
-    );
-    if (!result.error && result.status === 0) {
-      return larkContactSearchFromCliOutput(result.stdout);
+const execute = promisify(execFile);
+async function fetchLarkContactSearch(): Promise<LarkContactSearchResult> {
+  for (let attempt = 1; ; attempt++) {
+    let stdout: string;
+    try {
+      ({ stdout } = await execute("lark-cli", [
+        "contact", "+search-user", "--as", "user", "--has-chatted",
+        "--exclude-external-users", "--page-size", "30", "--format", "json"
+      ], { encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }));
+    } catch (error) {
+      const failure = error as Error & { stdout?: string; stderr?: string };
+      const output = failure.stdout?.trim() || failure.stderr?.trim() || "";
+      const parsed = output ? larkCliContactSearchError(output) : null;
+      const cliError = parsed && !/invalid JSON/.test(parsed.message) ? parsed : null;
+      if (attempt < 3 && /\bEOF\b/i.test(cliError?.message || output || failure.message)) continue;
+      throw cliError ?? new Error("lark-cli could not read the chatted contacts");
     }
-    const cliOutput = result.stdout.trim() || result.stderr.trim();
-    const cliError = cliOutput ? larkCliContactSearchError(cliOutput) : null;
-    lastError = result.error
-      ? new Error(result.error.message || "lark-cli could not start the contact directory sync")
-      : cliError && !/invalid JSON/.test(cliError.message)
-        ? cliError
-        : new Error(cliOutput || `lark-cli exited with code ${result.status}`);
-    if (!/\bEOF\b/i.test(lastError.message)) break;
+    return larkContactSearchFromCliOutput(stdout);
   }
-  throw lastError ?? new Error("lark-cli could not read the chatted contacts");
 }
 
 export function larkContactSearchFromCliOutput(output: string): LarkContactSearchResult {
@@ -271,10 +259,12 @@ export function larkContactSearchFromCliOutput(output: string): LarkContactSearc
   };
 }
 
-export function syncLarkContactsFromCli(): LarkContactSyncResult {
+export async function syncLarkContactsFromCli(): Promise<LarkContactSyncResult> {
+  const database = db;
   backfillLarkContactsFromMessageMentions();
   let upserted = 0;
-  const search = fetchLarkContactSearch();
+  const search = await fetchLarkContactSearch();
+  if (!database.open || database !== db) throw new Error("Lark runtime changed during contact sync");
   for (const user of search.users) {
     const contact = contactFromCliUser(user);
     if (!contact) continue;

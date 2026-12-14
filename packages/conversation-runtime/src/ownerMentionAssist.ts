@@ -10,7 +10,8 @@ export type OwnerAssistRow = { lark_message_id: number; owner_id: string; decisi
   draft: string; question: string; owner_context_cursor: number; decision_turn_id: string | null; ready_turn_id: string | null; membership_checked_at: number;
   manual_approved: number; version: number; notified: number; notice_generation: number; notify_attempts: number; notify_after: string };
 type MembershipProbe = (chatId: string, ownerId: string) => Promise<boolean | null>;
-type PrivateSender = typeof sendLarkTextMessage;
+type PrivateSender = (...args: Parameters<typeof sendLarkTextMessage>) =>
+  ReturnType<typeof sendLarkTextMessage> | Awaited<ReturnType<typeof sendLarkTextMessage>>;
 const exec = promisify(execFile);
 let membershipProbe: MembershipProbe = probeMembership;
 let privateSender: PrivateSender = sendLarkTextMessage;
@@ -133,6 +134,29 @@ function currentPolicy(source: LarkMessageRow, row: OwnerAssistRow): boolean {
     && config.runtimeMode === "active" && !config.groupPrivacyEnforced && policy?.effectiveEnabled && policy.ownerId === row.owner_id);
 }
 
+// A same-topic owner message invalidates the old context as soon as it
+// arrives, even while its reply metadata is still being fetched. Ingress
+// commits in chat order, so the latest promise covers earlier arrivals.
+const incoming = new WeakMap<Database.Database, Map<string, Promise<void>>>();
+export function trackOwnerContext(chat: string, thread: string | null, sender: string, committed: Promise<void>) {
+  let messages = incoming.get(db);
+  if (!messages) { messages = new Map(); incoming.set(db, messages); }
+  const key = JSON.stringify([chat, thread || "", sender]);
+  messages.set(key, committed);
+  void committed.then(() => { if (messages.get(key) === committed) messages.delete(key); });
+}
+function incomingContext(source: LarkMessageRow, row: OwnerAssistRow) {
+  return incoming.get(db)?.get(JSON.stringify([source.chat_id, source.thread_id || "", row.owner_id]));
+}
+
+async function waitForOwnerContext(database: Database.Database, source: LarkMessageRow, row: OwnerAssistRow) {
+  while (db === database) {
+    const pending = incomingContext(source, row);
+    if (!pending) return;
+    await pending;
+  }
+}
+
 function ownerMessages(source: LarkMessageRow, row: OwnerAssistRow) {
   const settings = getAppSettings();
   const rows = db.prepare(`SELECT id,message_id,content,message_at,reply_to_message_id FROM lark_messages
@@ -157,7 +181,7 @@ export function ownerAssistMayExecute(id: number): boolean {
   if (source?.reply_trigger !== "owner_mention") return true;
   const row = ownerAssistRow(id);
   return Boolean(row && row.decision === "handle" && row.status === "handling"
-    && row.decision_turn_id === source.codex_turn_id && !row.manual_approved && currentPolicy(source, row)
+    && row.decision_turn_id === source.codex_turn_id && !row.manual_approved && currentPolicy(source, row) && !incomingContext(source, row)
     && ownerMessages(source, row).cursor === row.owner_context_cursor);
 }
 
@@ -208,6 +232,7 @@ export async function decideOwnerMentionAssist(id: number, turnId: string, input
       return result({ state: "owner_context_updated", owner_context_cursor: context.cursor, ownerResponses: context.messages.filter(message => message.id > previous.owner_context_cursor), preparedDraftRetained: true });
     }
     const membership = await checkMembership(source.chat_id!, previous.owner_id);
+    await waitForOwnerContext(database, source, previous);
     if (db !== database || !database.open || !stillActive() || !currentPolicy(source, previous)) return failure("对应 turn 或配置已失效");
     if (membership !== true) {
       update(id, { decision: "owner_required", status: "needs_owner", reason: "无法确认你与机器人仍在该群，未自动接手", question: "请检查群成员读取权限及成员关系。" });
@@ -237,6 +262,7 @@ export async function decideOwnerMentionAssist(id: number, turnId: string, input
       instruction: "结合本人新增发言判断是否还有值得补充的内容，重新提交决策；不要机械取消草稿。" });
   }
   const membership = await checkMembership(source.chat_id!, current.owner_id);
+  await waitForOwnerContext(database, source, current);
   if (db !== database || !database.open || !stillActive()) return failure("对应 turn 已结束");
   if (!currentPolicy(source, current)) return failure("协同代答配置已变化");
   const latest = ownerMessages(source, current);
@@ -260,7 +286,7 @@ export function ownerAssistPublicAllowed(id: number): boolean {
   const row = ownerAssistRow(id);
   if (!row || !currentPolicy(source, row)) return false;
   if (row.status === "sent") return true;
-  return row.status === "ready" && Boolean(row.manual_approved || row.decision === "handle" && row.ready_turn_id === source.codex_turn_id)
+  return row.status === "ready" && !incomingContext(source, row) && Boolean(row.manual_approved || row.decision === "handle" && row.ready_turn_id === source.codex_turn_id)
     && Date.now() - row.membership_checked_at < 30_000 && ownerMessages(source, row).cursor === row.owner_context_cursor;
 }
 
@@ -329,7 +355,7 @@ async function sendOwnerAssistNotifications(database: Database.Database): Promis
       ? `群聊协同待确认 #${row.lark_message_id}\n请求：${(source.content ?? "").slice(0, 600)}\n${row.reason}\n${row.question}\n${row.draft ? `草稿：${row.draft.slice(0, 1200)}\n` : ""}请在个人收件箱确认机器人回复：http://127.0.0.1:4732/personal-inbox`
       : `群聊协同 #${row.lark_message_id} 无法确认群成员读取权限。未转发群消息或草稿，请在控制台检查设置：http://127.0.0.1:4732/personal-inbox`;
     let sent: { ok: boolean; messageId?: string | null };
-    try { sent = privateSender(row.owner_id, text, larkReplyIdempotencyKey(membership === true ? "ownerassist" : "ownerassist-config", `${row.lark_message_id}:${row.notice_generation}`)); }
+    try { sent = await privateSender(row.owner_id, text, larkReplyIdempotencyKey(membership === true ? "ownerassist" : "ownerassist-config", `${row.lark_message_id}:${row.notice_generation}`)); }
     catch { sent = { ok: false }; }
     if (database !== db || !database.open) return;
     const delivered = sent.ok && Boolean(sent.messageId);
@@ -352,7 +378,7 @@ export function listOwnerMentionAssists() {
     .map(row => ({ ...row, ownerResponses: ownerMessages(row, row).messages, enabled: currentPolicy(row, row) && !["queued","running"].includes(row.codex_status) }));
 }
 
-async function reviewOwnerAssistInternal(id: number, input: Record<string, unknown>, publish: (source: LarkMessageRow, text: string, key: string) => void) {
+async function reviewOwnerAssistInternal(id: number, input: Record<string, unknown>, publish: (source: LarkMessageRow, text: string, key: string) => void | Promise<void>) {
   const database = db;
   if (Object.keys(input).some(key => !["action", "text", "version"].includes(key)) || !["send", "dismiss"].includes(String(input.action))) throw new Error("无效的草稿处理请求");
   const row = ownerAssistRow(id), source = sourceRow(id);
@@ -362,13 +388,13 @@ async function reviewOwnerAssistInternal(id: number, input: Record<string, unkno
   if (typeof input.text !== "string" || !input.text.trim() || input.text.length > 6000) throw new Error("请提供 1–6000 字的机器人回复");
   if (!currentPolicy(source, row) || await checkMembership(source.chat_id!, row.owner_id) !== true) throw new Error("群开关或成员关系不允许发送");
   if (database !== db || !database.open) throw new Error("确认期间运行时上下文已变化，未发送草稿");
-  if (ownerAssistRow(id)?.version !== row.version || !currentPolicy(source, row)) throw new Error("确认期间上下文或配置已变化，请刷新");
+  if (ownerAssistRow(id)?.version !== row.version || !currentPolicy(source, row) || incomingContext(source, row)) throw new Error("确认期间上下文或配置已变化，请刷新");
   update(id, { draft: input.text.trim(), status: "ready", manual_approved: 1, notified: 1,
     owner_context_cursor: ownerMessages(source, row).cursor, membership_checked_at: Date.now() });
-  publish(source, input.text.trim(), larkReplyIdempotencyKey("ownerreview", `${id}:${row.version}`));
+  await publish(source, input.text.trim(), larkReplyIdempotencyKey("ownerreview", `${id}:${row.version}`));
 }
 
-export async function reviewOwnerMentionAssist(id: number, input: Record<string, unknown>, publish: (source: LarkMessageRow, text: string, key: string) => void) {
+export async function reviewOwnerMentionAssist(id: number, input: Record<string, unknown>, publish: (source: LarkMessageRow, text: string, key: string) => void | Promise<void>) {
   const database = db;
   manualReviews.set(database,(manualReviews.get(database) ?? 0)+1);
   try { return await reviewOwnerAssistInternal(id,input,publish); }

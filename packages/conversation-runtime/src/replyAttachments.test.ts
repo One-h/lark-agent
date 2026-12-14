@@ -224,7 +224,7 @@ test("structured attachments and legacy declarations share validation without du
   } finally { store.close(); f.close(); }
 });
 
-test("registered file delivery survives store reopen and reports terminal integrity failure once", () => {
+test("registered file delivery survives store reopen and reports terminal integrity failure once", async () => {
   const f = fixture(); const databasePath = path.join(f.root, "test.sqlite"); let store = new SqliteAgentStore(databasePath);
   const notices: string[] = [];
   const configure = () => configureConversationRuntime({ database: store.db, mode: "active", repoRoot: f.root, larkStickerDirectory: f.root,
@@ -238,19 +238,19 @@ test("registered file delivery survives store reopen and reports terminal integr
     store.db.prepare("INSERT INTO lark_delivery_outbox(id,lark_message_id,kind,payload,idempotency_key,next_attempt_at,created_at) VALUES(1,1,'media',?,'file-key',?,?)").run(payload, now, now);
     const row = { id: 1, lark_message_id: 1, kind: "media" as const, payload, idempotency_key: "file-key", attempts: 0 };
     let sends = 0; const send = () => { sends++; return { ok: true as const }; };
-    assert.equal(deliverLarkOutboxRow(row, send).sentCount, 0); assert.equal(sends, 0);
+    assert.equal((await deliverLarkOutboxRow(row, send)).sentCount, 0); assert.equal(sends, 0);
     store.close(); store = new SqliteAgentStore(databasePath); configure();
     store.db.prepare("UPDATE lark_messages SET reply_status='sent',reply_sent_at=? WHERE id=1").run(now);
-    assert.equal(deliverLarkOutboxRow(row, send).sentCount, 1); assert.equal(deliverLarkOutboxRow(row, send).sentCount, 0); assert.equal(sends, 1);
+    assert.equal((await deliverLarkOutboxRow(row, send)).sentCount, 1); assert.equal((await deliverLarkOutboxRow(row, send)).sentCount, 0); assert.equal(sends, 1);
     store.db.prepare("UPDATE lark_delivery_outbox SET status='pending' WHERE id=1").run();
     fs.writeFileSync(selected.absolutePath, "changed snapshot");
     store.db.exec("CREATE TRIGGER reject_attachment_notice BEFORE INSERT ON lark_delivery_outbox WHEN NEW.kind='media-notice' BEGIN SELECT RAISE(FAIL,'fixture full storage'); END;");
-    assert.throws(() => deliverLarkOutboxRow(row, send), /fixture full storage/);
+    await assert.rejects(() => deliverLarkOutboxRow(row, send), /fixture full storage/);
     assert.equal((store.db.prepare("SELECT status FROM lark_delivery_outbox WHERE id=1").get() as { status: string }).status, "pending");
     store.db.exec("DROP TRIGGER reject_attachment_notice");
-    assert.equal(deliverLarkOutboxRow(row, send).ok, false); assert.equal(sends, 1);
+    assert.equal((await deliverLarkOutboxRow(row, send)).ok, false); assert.equal(sends, 1);
     assert.equal((store.db.prepare("SELECT count(*) n FROM lark_delivery_outbox WHERE kind='media-notice'").get() as { n: number }).n, 1);
-    retryPendingLarkTextReplies(); retryPendingLarkTextReplies(); assert.equal(notices.length, 1);
+    await retryPendingLarkTextReplies(); await retryPendingLarkTextReplies(); assert.equal(notices.length, 1);
     assert.match(notices[0], /未能送达/);
   } finally { store.close(); f.close(); }
 });

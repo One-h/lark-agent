@@ -1,7 +1,8 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { defaultLarkAcknowledgeReactionEmoji, isLarkReactionEmojiType, larkReactionEmojiTypes } from "@lark-agent/adapter-lark-cli";
+import { promisify } from "node:util";
+import { execFile, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { defaultLarkAcknowledgeReactionEmoji, isLarkReactionEmojiType, larkReactionEmojiTypes, resolveLarkBotOpenId } from "@lark-agent/adapter-lark-cli";
 import { config, db, getAppSettings, larkReactionSender, nowIso, type LarkMessageRow } from "./context.js";
-import { ensureOwnerMentionAssist, observeOwnerAssistContext, ownerMentionAssistSettings, ownerAssistSourceAllowed } from "./ownerMentionAssist.js";
+import { trackOwnerContext, ensureOwnerMentionAssist, observeOwnerAssistContext, ownerMentionAssistSettings, ownerAssistSourceAllowed } from "./ownerMentionAssist.js";
 import { appendOwnerAssistContext, claimLarkCodexReply, scheduleLarkCodexReply, stageTaskProgressReply, stageGroupModelCommandReply } from "./responder.js";
 import { parseGroupModelCommand, applyGroupModelCommand } from "./groupModelCommand.js";
 import { applyLarkRoute } from "./runtimeHooks.js";
@@ -28,15 +29,13 @@ type ListenerState = {
 
 const listeners = {} as Record<ListenerKind, ListenerState>;
 let intentionallyStopped = false;
-let currentBotOpenId: string | undefined;
-let botOpenIdRetryAfterMs = 0;
 let externalMessageHandler: ((event: LarkEvent, fromListener: boolean) => boolean) | null = null;
 let externalMessageFallback: ((event: LarkEvent) => boolean) | undefined;
 export function setExternalMessageHandler(handler: ((event: LarkEvent, fromListener: boolean) => boolean) | null,
   fallback?: (event: LarkEvent) => boolean) { externalMessageHandler = handler; externalMessageFallback = fallback; }
 
 let additionalApprovalHandler: ((event: LarkEvent) => boolean) | null = null;
-const botOpenIdRetryDelayMs = 5_000;
+const execute = promisify(execFile);
 
 function cleanupStaleConsumers(): void {
   const result = spawnSync("ps", ["-axo", "pid,ppid,pgid,command"], { encoding: "utf8" });
@@ -97,49 +96,16 @@ function mentionIdentifier(value: unknown): string | null {
   return stringValue(nested.open_id) ?? stringValue(nested.openId) ?? stringValue(nested.user_id) ?? stringValue(nested.userId);
 }
 
-export function larkBotOpenIdFromAuthStatus(stdout: string): string | null {
-  try {
-    const parsed = JSON.parse(stdout) as { identities?: { bot?: { openId?: unknown; open_id?: unknown } } };
-    return stringValue(parsed.identities?.bot?.openId) ?? stringValue(parsed.identities?.bot?.open_id);
-  } catch {
-    return null;
-  }
-}
+export { larkBotOpenIdFromAuthStatus } from "@lark-agent/adapter-lark-cli";
 
-function resolveCurrentBotOpenId(): string | null {
-  if (currentBotOpenId) {
-    return currentBotOpenId;
-  }
-  if (Date.now() < botOpenIdRetryAfterMs) {
-    return null;
-  }
-  const result = spawnSync("lark-cli", ["auth", "status", "--json", "--verify"], {
-    cwd: process.cwd(),
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1",
-      LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1"
-    }
-  });
-  const resolved = result.status === 0 ? larkBotOpenIdFromAuthStatus(result.stdout) : null;
-  if (resolved) {
-    currentBotOpenId = resolved;
-    botOpenIdRetryAfterMs = 0;
-    return resolved;
-  }
-  botOpenIdRetryAfterMs = Date.now() + botOpenIdRetryDelayMs;
-  if (!resolved) {
-    console.warn(`Unable to resolve current Lark bot open_id: ${(result.stderr || result.stdout || "lark-cli auth status failed").trim()}`);
-  }
-  return null;
-}
-
-export function isAtMeMessage(event: LarkEvent, botOpenId?: string): boolean {
+export function isAtMeMessage(event: LarkEvent, currentBotOpenId: string | null): boolean;
+export function isAtMeMessage(event: LarkEvent): Promise<boolean>;
+export function isAtMeMessage(event: LarkEvent, currentBotOpenId?: string | null): boolean | Promise<boolean> {
+  if (currentBotOpenId === undefined) return event.chat_type === "p2p" ? Promise.resolve(true)
+    : resolveLarkBotOpenId(db).then(id => isAtMeMessage(event, id));
   if (event.chat_type === "p2p") {
     return true;
   }
-  const currentBotOpenId = botOpenId ?? resolveCurrentBotOpenId();
   const mentions = eventMentions(event);
   if (!currentBotOpenId) {
     return false;
@@ -178,10 +144,14 @@ export function shouldStartSpontaneousLarkReply(
     && randomValue < normalizedRate;
 }
 
-export function isOwnerMentionAssistMessage(event: LarkEvent): boolean {
+export async function isOwnerMentionAssistMessage(event: LarkEvent): Promise<boolean> {
+  const botId = event.sender_type === "bot" ? await resolveLarkBotOpenId(db) : null;
+  return ownerMentionedBy(event, botId);
+}
+
+function ownerMentionedBy(event: LarkEvent, botId: string | null): boolean {
   if (event.chat_type !== "group" || typeof event.chat_id !== "string" || !ownerAssistSourceAllowed(event.sender_type, event.sender_id, event.chat_id)) return false;
   if (event.sender_type === "bot") {
-    const botId = resolveCurrentBotOpenId();
     // A bot explicitly addressing this agent is not requesting owner assistance.
     if (!botId || event.sender_id === botId || isAtMeMessage(event, botId)) return false;
   }
@@ -215,8 +185,11 @@ export function groupMessageReactionEmoji(event: LarkEvent, active = config.runt
   return validReactionEmoji(settings.larkGroupMessageReactionEmoji);
 }
 
-function reactToMessage(messageId: string, emojiType: string): { ok: true } | { ok: false; error: string } {
-  return larkReactionSender(messageId, emojiType);
+async function reactToMessage(messageId: string, emojiType: string): Promise<void> {
+  try {
+    const reaction = await larkReactionSender(messageId, emojiType);
+    if (!reaction.ok) console.warn("lark_acknowledgement_failed");
+  } catch { console.warn("lark_acknowledgement_failed"); }
 }
 
 type LarkMessageSnapshot = {
@@ -244,27 +217,56 @@ function firstFetchedMessage(stdout: string): LarkMessageSnapshot | null {
   }
 }
 
-function fetchLarkMessage(messageId: string): LarkMessageSnapshot | null {
-  const result = spawnSync("lark-cli", ["im", "+messages-mget", "--as", "bot", "--message-ids", messageId, "--format", "json"], {
-    cwd: process.cwd(),
-    encoding: "utf8"
-  });
-  if (result.status !== 0) {
-    console.warn(`Unable to fetch Lark message ${messageId}: ${(result.stderr || result.stdout).trim()}`);
+// Fetch independent reply snapshots concurrently, with bounded subprocesses
+// even if the listener receives a burst of unrelated group messages.
+const maxConcurrentReplyReads = 4;
+const waitingReads: (() => void)[] = [];
+let activeReads = 0;
+const replyReads = new WeakMap<typeof db, Map<string, Promise<LarkMessageSnapshot | null>>>();
+async function readSnapshot(database: typeof db, messageId: string, group: boolean): Promise<LarkMessageSnapshot | null> {
+  if (activeReads >= maxConcurrentReplyReads) await new Promise<void>(resolve => waitingReads.push(resolve));
+  else activeReads++;
+  try {
+    if (database !== db || !database.open || group && config.groupPrivacyEnforced) return null;
+    const { stdout } = await execute("lark-cli", ["im", "+messages-mget", "--as", "bot", "--message-ids", messageId, "--format", "json"],
+      { encoding: "utf8", timeout: 15_000 });
+    const message = firstFetchedMessage(stdout);
+    return message?.message_id && message.message_id !== messageId ? null : message;
+  } catch {
+    console.warn("lark_reply_lookup_failed");
     return null;
+  } finally {
+    const next = waitingReads.shift();
+    if (next) next();
+    else activeReads--;
   }
-  return firstFetchedMessage(result.stdout);
 }
 
-function resolveReplyContext(messageId: string | null, eventReplyToId: string | null): LarkReplyContext {
-  if (!messageId) {
-    return { replyToMessageId: null, replyToMessageType: null, replyToContent: null, replyToRawJson: null };
+function fetchLarkMessage(database: typeof db, messageId: string, group: boolean) {
+  let pending = replyReads.get(database);
+  if (!pending) { pending = new Map(); replyReads.set(database, pending); }
+  const same = pending.get(messageId);
+  if (same) return same;
+  const read = readSnapshot(database, messageId, group).finally(() => pending.delete(messageId));
+  pending.set(messageId, read);
+  return read;
+}
+
+async function lookupReply(database: typeof db, event: LarkEvent, messageId: string | null) {
+  const direct = stringValue(event.reply_to);
+  const group = event.chat_type === "group";
+  if (!messageId || config.groupPrivacyEnforced && group) return;
+  const id = direct ?? stringValue((await fetchLarkMessage(database, messageId, group))?.reply_to);
+  if (!id) return;
+  return { id, message: await fetchLarkMessage(database, id, group) };
+}
+
+type ReplySnapshot = Awaited<ReturnType<typeof lookupReply>>;
+function resolveReplyContext(event: LarkEvent, reply?: ReplySnapshot): LarkReplyContext {
+  if (!reply || config.groupPrivacyEnforced && event.chat_type === "group") {
+    return { replyToMessageId: stringValue(event.reply_to), replyToMessageType: null, replyToContent: null, replyToRawJson: null };
   }
-  const replyToMessageId = eventReplyToId ?? stringValue(fetchLarkMessage(messageId)?.reply_to);
-  if (!replyToMessageId) {
-    return { replyToMessageId: null, replyToMessageType: null, replyToContent: null, replyToRawJson: null };
-  }
-  const repliedMessage = fetchLarkMessage(replyToMessageId);
+  const { id: replyToMessageId, message: repliedMessage } = reply;
   const local = db.prepare("SELECT message_type,content,raw_json FROM lark_messages WHERE message_id=?").get(replyToMessageId) as { message_type: string | null; content: string | null; raw_json: string } | undefined;
   const remoteContent = stringValue(repliedMessage?.content);
   const localContent = local?.content ?? null;
@@ -278,26 +280,33 @@ function resolveReplyContext(messageId: string | null, eventReplyToId: string | 
   };
 }
 
-function persistLarkEvent(event: LarkEvent, fromListener = false): void {
+type ExistingEvent = Pick<LarkMessageRow, "id" | "reply_trigger" | "listener_verified" | "codex_dispatch_phase" | "codex_status">;
+
+function existingEvent(messageId: string | null, eventId: string | null): ExistingEvent | undefined {
+  if (!messageId && !eventId) return;
+  return db.prepare(`SELECT id, reply_trigger, listener_verified, codex_dispatch_phase, codex_status
+    FROM lark_messages WHERE message_id=? OR event_id=? ORDER BY listener_verified DESC LIMIT 1`)
+    .get(messageId, eventId) as ExistingEvent | undefined;
+}
+
+function protectedEvent(existing: ExistingEvent | undefined, fromListener: boolean): boolean {
+  // Local intake cannot replace a listener-authenticated message.
+  return Boolean(existing && (existing.codex_dispatch_phase || ["topic", "topic_command", "model_command"].includes(existing.reply_trigger)
+    || !fromListener && existing.listener_verified === 1));
+}
+
+function persistLarkEvent(event: LarkEvent, fromListener: boolean, botOpenId: string | null, snapshot: ReplySnapshot, receivedAt: string): void {
   const eventId = stringValue(event.event_id);
   const messageId = stringValue(event.message_id) ?? stringValue(event.id);
-  // A local intake request cannot replace a listener-authenticated message.
-  const existing = messageId || eventId
-    ? db.prepare("SELECT reply_trigger, listener_verified, codex_dispatch_phase FROM lark_messages WHERE message_id=? OR event_id=? ORDER BY listener_verified DESC LIMIT 1")
-      .get(messageId, eventId) as { reply_trigger: string; listener_verified: number; codex_dispatch_phase: string | null } | undefined
-    : undefined;
-  if (existing?.codex_dispatch_phase || existing?.reply_trigger === "topic" || existing?.reply_trigger === "topic_command"
-    || existing?.reply_trigger === "model_command" || (!fromListener && existing?.listener_verified === 1)) return;
   const fromBot = event.sender_type === "bot";
-  const botOpenId = fromBot ? resolveCurrentBotOpenId() : undefined;
   const directlyMentioned = fromBot
     ? event.chat_type === "group" && typeof event.sender_id === "string" && Boolean(event.sender_id.trim())
       && typeof botOpenId === "string" && event.sender_id !== botOpenId && isAtMeMessage(event, botOpenId)
-    : isAtMeMessage(event);
+    : isAtMeMessage(event, botOpenId);
   const chatId = stringValue(event.chat_id);
   const rootMessageId = stringValue(event.root_id);
   const threadId = stringValue(event.thread_id);
-  const ownerMentioned = isOwnerMentionAssistMessage(event);
+  const ownerMentioned = ownerMentionedBy(event, botOpenId);
   const topicMessage = { chat_id: chatId, chat_type: stringValue(event.chat_type), message_id: messageId,
     root_message_id: rootMessageId, thread_id: threadId, sender_type: stringValue(event.sender_type) };
   const mentions = eventMentions(event);
@@ -307,9 +316,7 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
   if (modelCommand && (!fromListener || !chatId || !messageId)) return;
   const topicContinuation = !ownerMentioned && !directlyMentioned && isNativeTopicConversation(topicMessage);
   const spontaneous = !ownerMentioned && !topicContinuation && shouldStartSpontaneousLarkReply(event, directlyMentioned, hasRecentHandledLarkMessage(chatId));
-  const replyContext = config.groupPrivacyEnforced && event.chat_type === "group"
-    ? { replyToMessageId: stringValue(event.reply_to), replyToMessageType: null, replyToContent: null, replyToRawJson: null }
-    : resolveReplyContext(messageId, stringValue(event.reply_to));
+  const replyContext = resolveReplyContext(event, snapshot);
   const routeEvent = { ...event, message_id: messageId, reply_to: replyContext.replyToMessageId,
     privacy_trigger: directlyMentioned || spontaneous || ownerMentioned || topicContinuation };
   const defaultShouldRespond = !modelCommand && config.runtimeMode === "active" && (directlyMentioned || spontaneous || ownerMentioned || topicContinuation);
@@ -323,10 +330,9 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
     replyError = "Missing message_id for Lark reply";
   }
 
-  const receivedAt = nowIso();
   const messageAt = eventMessageAt(event, receivedAt);
-  let deliverCommand: (() => void) | undefined;
-  const { insert, queuedId, externallyRouted, shouldRespond } = db.transaction(() => {
+  let deliverCommand: (() => Promise<void>) | undefined;
+  const { insert, queuedId, shouldRespond } = db.transaction(() => {
     let routed = externalMessageHandler?.(routeEvent, fromListener) ?? false;
     if (routed) { replyStatus = "skipped"; replyError = null; }
     const insert = db.prepare(`
@@ -383,9 +389,12 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
         if (!deliverCommand) queuedId = persisted.id;
       } else db.prepare("UPDATE lark_messages SET reply_status='skipped' WHERE id=? AND codex_status='skipped' AND reply_status='pending'").run(persisted.id);
     }
-    return { insert, queuedId, externallyRouted: routed, shouldRespond };
+    return { insert, queuedId, shouldRespond };
   })();
-  if (modelCommand || deliverCommand) { deliverCommand?.(); return; }
+  if (modelCommand || deliverCommand) {
+    if (deliverCommand) trackIngress(deliverCommand().catch(() => console.warn("lark_command_delivery_failed")));
+    return;
+  }
   if (insert.changes === 0) {
     const keyColumn = messageId ? "message_id" : "event_id";
     const keyValue = messageId ?? eventId;
@@ -452,42 +461,71 @@ function persistLarkEvent(event: LarkEvent, fromListener = false): void {
     appendOwnerAssistContext(persisted);
     const groupEmoji = groupMessageReactionEmoji(event);
     const reactionEmoji = groupEmoji ?? (directlyMentioned || topicContinuation ? validReactionEmoji(getAppSettings().larkAcknowledgeReactionEmoji) : null);
-    if (reactionEmoji) {
-      const reaction = reactToMessage(messageId, reactionEmoji);
-      if (!reaction.ok) {
-        console.warn(`Unable to react to Lark group message ${messageId}: ${reaction.error}`);
-      }
-    }
+    if (reactionEmoji) trackIngress(reactToMessage(messageId, reactionEmoji));
   }
   if (queuedId !== undefined) scheduleLarkCodexReply(queuedId);
 }
 
-export function ingestLarkEvent(event: Record<string, unknown>): { id: number | null; duplicate: boolean; responded: boolean } {
+type IngestResult = { id: number | null; duplicate: boolean; responded: boolean };
+const ingress = new Set<Promise<unknown>>();
+const chatTails = new WeakMap<typeof db, Map<string, Promise<void>>>();
+
+function trackIngress<T>(operation: Promise<T>): Promise<T> {
+  ingress.add(operation);
+  const remove = () => { ingress.delete(operation); };
+  void operation.then(remove, remove);
+  return operation;
+}
+
+export async function drainLarkIngress(): Promise<void> {
+  while (ingress.size) await Promise.allSettled(ingress);
+}
+
+// Approval callbacks do not share this queue. Only commits for the same
+// chat must stay in arrival order (including model switches and follow-ups).
+function receive(event: LarkEvent, fromListener: boolean): Promise<IngestResult> {
+  const database = db, receivedAt = nowIso();
   const messageId = stringValue(event.message_id) ?? stringValue(event.id);
   const eventId = stringValue(event.event_id);
-  const existing = messageId
-    ? db.prepare("SELECT id FROM lark_messages WHERE message_id=?").get(messageId) as { id: number } | undefined
-    : eventId
-      ? db.prepare("SELECT id FROM lark_messages WHERE event_id=?").get(eventId) as { id: number } | undefined
-      : undefined;
-  persistLarkEvent(event);
-  const row = messageId
-    ? db.prepare("SELECT id, codex_status FROM lark_messages WHERE message_id=?").get(messageId) as { id: number; codex_status: string } | undefined
-    : eventId
-      ? db.prepare("SELECT id, codex_status FROM lark_messages WHERE event_id=?").get(eventId) as { id: number; codex_status: string } | undefined
-      : undefined;
-  return { id: row?.id ?? null, duplicate: Boolean(existing), responded: config.runtimeMode === "active" && Boolean(row && ["queued", "running", "answered", "no_reply"].includes(row.codex_status)) };
+  const chat = stringValue(event.chat_id) ?? "";
+  const first = existingEvent(messageId, eventId);
+  const result = (row: Pick<LarkMessageRow, "id" | "codex_status"> | undefined, duplicate: boolean) => ({
+    id: row?.id ?? null, duplicate,
+    responded: config.runtimeMode === "active" && Boolean(row && ["queued", "running", "answered", "no_reply"].includes(row.codex_status))
+  });
+  if (protectedEvent(first, fromListener)) return Promise.resolve(result(first, true));
+  let tails = chatTails.get(database);
+  if (!tails) { tails = new Map(); chatTails.set(database, tails); }
+  const prior = tails.get(chat);
+  const bot = event.chat_type === "group" && eventMentions(event).length > 0 ? resolveLarkBotOpenId(database) : null;
+  const pending = Promise.all([prior, bot, lookupReply(database, event, messageId)]).then(([, botId, reply]) => {
+    if (database !== db || !database.open) throw new Error("Lark runtime changed during message intake");
+    // Another arrival may have claimed this ID while the CLI child was running.
+    const existing = existingEvent(messageId, eventId);
+    if (protectedEvent(existing, fromListener)) return result(existing, true);
+    persistLarkEvent(event, fromListener, botId, reply, receivedAt);
+    return result(fromListener ? undefined : existingEvent(messageId, eventId), Boolean(existing));
+  });
+  const done = () => { if (tails.get(chat) === tail) tails.delete(chat); };
+  const tail = pending.then(done, done);
+  tails.set(chat, tail);
+  const sender = stringValue(event.sender_id);
+  if (chat && sender && event.chat_type === "group" && event.sender_type === "user")
+    trackOwnerContext(chat, stringValue(event.thread_id), sender, tail);
+  return trackIngress(pending);
+}
+
+export function ingestLarkEvent(event: LarkEvent): Promise<IngestResult> {
+  return receive(event, false);
 }
 
 function handleLine(line: string): void {
   const trimmed = line.trim();
-  if (!trimmed) {
-    return;
-  }
+  if (!trimmed) return;
   try {
-    persistLarkEvent(JSON.parse(trimmed) as LarkEvent, true);
-  } catch (error) {
-    console.warn(`Lark message event skipped: ${error instanceof Error ? error.message : String(error)}`);
+    void receive(JSON.parse(trimmed) as LarkEvent, true).catch(() => console.warn("lark_ingress_failed"));
+  } catch {
+    console.warn("lark_ingress_malformed");
   }
 }
 
@@ -580,6 +618,7 @@ function startListener(kind: ListenerKind): void {
   console.log(`Started Lark ${listener.label} listener: ${listener.command}`);
 
   child.stdout.on("data", (chunk: Buffer) => {
+    if (listener.consumer !== child || intentionallyStopped) return;
     listener.stdoutBuffer += chunk.toString();
     const lines = listener.stdoutBuffer.split(/\r?\n/);
     listener.stdoutBuffer = lines.pop() ?? "";
@@ -600,8 +639,8 @@ function startListener(kind: ListenerKind): void {
     console.warn(`Lark ${listener.label} listener exited with code ${code}`);
     if (listener.consumer === child) {
       listener.consumer = null;
+      scheduleRestart(kind);
     }
-    scheduleRestart(kind);
   });
 }
 

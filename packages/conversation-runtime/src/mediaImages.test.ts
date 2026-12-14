@@ -142,7 +142,7 @@ if (!argv[2].includes("/resources/")) {
   assert.match(fs.readFileSync(path.join(taskDir, "image-download-error.log"), "utf8"), /not a supported image/);
 });
 
-test("an event quote falls back to the stored parent when remote lookup fails", () => {
+test("an event quote falls back to the stored parent when remote lookup fails", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-quoted-fallback-"));
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
@@ -156,7 +156,7 @@ test("an event quote falls back to the stored parent when remote lookup fails", 
     const now = new Date().toISOString();
     store.db.prepare("INSERT INTO lark_messages (message_id,chat_id,chat_type,sender_type,message_type,content,raw_json,received_at,created_at) VALUES ('om_parent','oc_group','group','user','post',?,'{}',?,?)")
       .run("![Image](img_from_local)", now, now);
-    ingestLarkEvent({ event_id: "evt_child", message_id: "om_child", chat_id: "oc_group", chat_type: "group", sender_id: "ou_sender", sender_type: "user",
+    await ingestLarkEvent({ event_id: "evt_child", message_id: "om_child", chat_id: "oc_group", chat_type: "group", sender_id: "ou_sender", sender_type: "user",
       message_type: "text", content: "看引用图", reply_to: "om_parent" });
     const child = store.db.prepare("SELECT reply_to_message_id,reply_to_message_type,reply_to_content FROM lark_messages WHERE message_id='om_child'").get() as Record<string, string>;
     assert.equal(child.reply_to_message_id, "om_parent");
@@ -170,7 +170,7 @@ test("an event quote falls back to the stored parent when remote lookup fails", 
   }
 });
 
-test("a stripped remote rich-text quote uses the locally stored image keys", () => {
+test("a stripped remote rich-text quote uses the locally stored image keys", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-quoted-richtext-"));
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
@@ -183,7 +183,7 @@ test("a stripped remote rich-text quote uses the locally stored image keys", () 
     const now = new Date().toISOString();
     store.db.prepare("INSERT INTO lark_messages (message_id,chat_id,chat_type,sender_type,message_type,content,raw_json,received_at,created_at) VALUES ('om_parent','oc_group','group','user','post',?,'{}',?,?)")
       .run("![Image](img_saved)", now, now);
-    ingestLarkEvent({ event_id: "evt_rich_child", message_id: "om_rich_child", chat_id: "oc_group", chat_type: "group", sender_id: "ou_sender", sender_type: "user",
+    await ingestLarkEvent({ event_id: "evt_rich_child", message_id: "om_rich_child", chat_id: "oc_group", chat_type: "group", sender_id: "ou_sender", sender_type: "user",
       message_type: "text", content: "看引用图", reply_to: "om_parent" });
     const child = store.db.prepare("SELECT reply_to_content FROM lark_messages WHERE message_id='om_rich_child'").get() as { reply_to_content: string };
     assert.match(child.reply_to_content, /img_saved/);

@@ -1,10 +1,19 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import crypto from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { LarkReplyPresentation } from "./richReply.js";
+
+// Keep the same receipt/error classification for all outbound transports.
+// Never stringify execFile's error: it can include the entire message body.
+function runCli(args: string[], options: { cwd?: string; maxBuffer?: number } = {}) {
+  return new Promise<{ stdout: string; stderr: string; status: string | number | null; error: ExecFileException | null; pid?: number }>(resolve => {
+    const child = execFile("lark-cli", args, { encoding: "utf8", timeout: 30_000, ...options },
+      (error, stdout, stderr) => resolve({ stdout, stderr, status: error ? error.code ?? null : 0, error, pid: child.pid }));
+  });
+}
 
 export function larkReplyIdempotencyKey(kind: string, seed: string): string {
   const hash = crypto.createHash("sha1").update(seed).digest("hex").slice(0, 16);
@@ -107,29 +116,24 @@ export async function uploadLarkReplyFile(name: string, bytes: Buffer, signal: A
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
-export function sendLarkFileReply(messageId: string, fileKey: string, idempotencyKey: string, inThread = false): LarkSendResult {
+export async function sendLarkFileReply(messageId: string, fileKey: string, idempotencyKey: string, inThread = false): Promise<LarkSendResult> {
   if (!/^file_[A-Za-z0-9_-]{1,150}$/.test(fileKey)) return { ok: false, error: "Invalid uploaded file key" };
-  const result = spawnSync("lark-cli", ["im", "+messages-reply", "--as", "bot", "--message-id", messageId,
+  const result = await runCli(["im", "+messages-reply", "--as", "bot", "--message-id", messageId,
     "--msg-type", "file", "--content", JSON.stringify({ file_key: fileKey }), "--idempotency-key", idempotencyKey,
-    ...(inThread ? ["--reply-in-thread"] : []), "--format", "json"],
-  { encoding: "utf8", timeout: 30_000 });
+    ...(inThread ? ["--reply-in-thread"] : []), "--format", "json"]);
   return result.status === 0 ? parseLarkSentMessage(result.stdout) : { ok: false, error: "File reply did not return a receipt" };
 }
 
-export function sendLarkTextReply(
+export async function sendLarkTextReply(
   messageId: string,
   text: string,
   idempotencyKey: string,
   presentation?: LarkReplyPresentation,
   inThread = false
-): LarkSendResult {
-  const result = spawnSync(
-    "lark-cli",
-    ["im", "+messages-reply", "--as", "bot", "--message-id", messageId,
+): Promise<LarkSendResult> {
+  const result = await runCli(["im", "+messages-reply", "--as", "bot", "--message-id", messageId,
       ...(presentation ? ["--msg-type", presentation.msgType, "--content", JSON.stringify(presentation.content)] : ["--text", text]),
-      "--idempotency-key", idempotencyKey, ...(inThread ? ["--reply-in-thread"] : []), "--format", "json"],
-    { cwd: process.cwd(), encoding: "utf8", timeout: 30_000 }
-  );
+      "--idempotency-key", idempotencyKey, ...(inThread ? ["--reply-in-thread"] : []), "--format", "json"]);
   if (result.status === 0) {
     return parseLarkSentMessage(result.stdout);
   }
@@ -138,12 +142,8 @@ export function sendLarkTextReply(
     ...(!result.pid && (code === "ENOENT" || code === "EACCES") ? { notSent: true as const } : {}) };
 }
 
-export function sendLarkTextMessage(recipientId: string, text: string, idempotencyKey: string): LarkSendResult {
-  const result = spawnSync(
-    "lark-cli",
-    ["im", "+messages-send", "--as", "bot", "--user-id", recipientId, "--text", text, "--idempotency-key", idempotencyKey, "--format", "json"],
-    { cwd: process.cwd(), encoding: "utf8", timeout: 30_000 }
-  );
+export async function sendLarkTextMessage(recipientId: string, text: string, idempotencyKey: string): Promise<LarkSendResult> {
+  const result = await runCli(["im", "+messages-send", "--as", "bot", "--user-id", recipientId, "--text", text, "--idempotency-key", idempotencyKey, "--format", "json"]);
   if (result.status === 0) return parseLarkSentMessage(result.stdout);
   return { ok: false, error: (result.stderr || result.stdout || `lark-cli exited with code ${result.status}`).trim() };
 }
@@ -171,33 +171,32 @@ export function buildLarkMediaReplyArgs(messageId: string, relativePath: string,
   ];
 }
 
-export function sendLarkMediaReply(
+export async function sendLarkMediaReply(
   messageId: string,
   taskDir: string,
   relativePath: string,
   idempotencyKey: string
-): { ok: true; messageId?: string | null } | { ok: false; error: string } {
+): Promise<{ ok: true; messageId?: string | null } | { ok: false; error: string }> {
   if (videoAttachmentExtensions.has(path.extname(relativePath).toLowerCase())) {
     if (path.isAbsolute(relativePath) || relativePath.split(/[\\/]/).includes("..")) {
       return { ok: false, error: "Invalid video attachment path" };
     }
-    const upload = spawnSync("lark-cli", streamFileUploadArgs(relativePath), {
-      cwd: taskDir, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024
+    const upload = await runCli(streamFileUploadArgs(relativePath), {
+      cwd: taskDir, maxBuffer: 256 * 1024
     });
     if (upload.status !== 0) {
-      return { ok: false, error: (upload.stderr || upload.stdout || upload.error?.message || "Video attachment upload failed").trim() };
+      return { ok: false, error: (upload.stderr || upload.stdout || "Video attachment upload failed").trim() };
     }
     const key = uploadedFileKey(upload.stdout);
     if (!key) return { ok: false, error: "No confirmed video attachment upload receipt" };
 
-    const sent = sendLarkFileReply(messageId, key, idempotencyKey);
+    const sent = await sendLarkFileReply(messageId, key, idempotencyKey);
     if (!sent.ok) return sent;
     return sent.messageId ? { ok: true, messageId: sent.messageId } : { ok: false, error: "No confirmed video attachment reply receipt" };
   }
 
-  const result = spawnSync("lark-cli", buildLarkMediaReplyArgs(messageId, relativePath, idempotencyKey), {
-    cwd: taskDir,
-    encoding: "utf8"
+  const result = await runCli(buildLarkMediaReplyArgs(messageId, relativePath, idempotencyKey), {
+    cwd: taskDir
   });
   if (result.status === 0) {
     const messageId = parseLarkSentMessage(result.stdout).messageId;
@@ -206,11 +205,9 @@ export function sendLarkMediaReply(
   return { ok: false, error: (result.stderr || result.stdout || `lark-cli exited with code ${result.status}`).trim() };
 }
 
-export function uploadLarkReplyImage(taskDir: string, relativePath: string): { ok: true; imageKey: string } | { ok: false; error: string } {
-  const result = spawnSync(
-    "lark-cli",
-    ["im", "images", "create", "--as", "bot", "--data", JSON.stringify({ image_type: "message" }), "--file", relativePath],
-    { cwd: taskDir, encoding: "utf8" }
+export async function uploadLarkReplyImage(taskDir: string, relativePath: string): Promise<{ ok: true; imageKey: string } | { ok: false; error: string }> {
+  const result = await runCli(["im", "images", "create", "--as", "bot", "--data", JSON.stringify({ image_type: "message" }), "--file", relativePath],
+    { cwd: taskDir }
   );
   if (result.status !== 0) {
     return { ok: false, error: (result.stderr || result.stdout || `lark-cli exited with code ${result.status}`).trim() };
@@ -246,23 +243,22 @@ export function buildLarkImagePostReplyArgs(messageId: string, imageKeys: string
   ];
 }
 
-export function sendLarkImagePostReply(
+export async function sendLarkImagePostReply(
   messageId: string,
   taskDir: string,
   imagePaths: string[],
   idempotencyKey: string
-): { ok: true; imageCount: number; messageId?: string | null } | { ok: false; error: string } {
+): Promise<{ ok: true; imageCount: number; messageId?: string | null } | { ok: false; error: string }> {
   const imageKeys: string[] = [];
   for (const imagePath of imagePaths) {
-    const uploaded = uploadLarkReplyImage(taskDir, imagePath);
+    const uploaded = await uploadLarkReplyImage(taskDir, imagePath);
     if (!uploaded.ok) {
       return uploaded;
     }
     imageKeys.push(uploaded.imageKey);
   }
-  const result = spawnSync("lark-cli", buildLarkImagePostReplyArgs(messageId, imageKeys, idempotencyKey), {
-    cwd: taskDir,
-    encoding: "utf8"
+  const result = await runCli(buildLarkImagePostReplyArgs(messageId, imageKeys, idempotencyKey), {
+    cwd: taskDir
   });
   if (result.status === 0) {
     const messageId = parseLarkSentMessage(result.stdout).messageId;
@@ -446,20 +442,18 @@ export function buildLarkExecutionReceiptCard(input: { status: LarkExecutionRece
   };
 }
 
-export function sendLarkExecutionReceiptCard(messageId: string, input: { status: LarkExecutionReceiptEntry["status"]; entries: LarkExecutionReceiptEntry[] }, idempotencyKey: string): { ok: true; messageId: string | null } | { ok: false; error: string } {
-  const result = spawnSync("lark-cli", ["im", "+messages-reply", "--as", "bot", "--message-id", messageId, "--msg-type", "interactive", "--content", JSON.stringify(buildLarkExecutionReceiptCard(input)), "--idempotency-key", idempotencyKey], { cwd: process.cwd(), encoding: "utf8" });
+export async function sendLarkExecutionReceiptCard(messageId: string, input: { status: LarkExecutionReceiptEntry["status"]; entries: LarkExecutionReceiptEntry[] }, idempotencyKey: string): Promise<{ ok: true; messageId: string | null } | { ok: false; error: string }> {
+  const result = await runCli(["im", "+messages-reply", "--as", "bot", "--message-id", messageId, "--msg-type", "interactive", "--content", JSON.stringify(buildLarkExecutionReceiptCard(input)), "--idempotency-key", idempotencyKey]);
   if (result.status !== 0) return { ok: false, error: (result.stderr || result.stdout || `lark-cli exited with code ${result.status}`).trim() };
   try { const parsed = JSON.parse(result.stdout) as { data?: { message_id?: unknown } }; return { ok: true, messageId: typeof parsed.data?.message_id === "string" ? parsed.data.message_id : null }; } catch { return { ok: true, messageId: null }; }
 }
 
-export function sendLarkExecutionApprovalCard(
+export async function sendLarkExecutionApprovalCard(
   approverOpenId: string,
   input: LarkExecutionApprovalCardInput,
   idempotencyKey: string
-): { ok: true; messageId: string | null } | { ok: false; error: string } {
-  const result = spawnSync(
-    "lark-cli",
-    [
+): Promise<{ ok: true; messageId: string | null } | { ok: false; error: string }> {
+  const result = await runCli([
       "im",
       "+messages-send",
       "--as",
@@ -472,9 +466,7 @@ export function sendLarkExecutionApprovalCard(
       JSON.stringify(buildLarkExecutionApprovalCard(input)),
       "--idempotency-key",
       idempotencyKey
-    ],
-    { cwd: process.cwd(), encoding: "utf8" }
-  );
+    ]);
   if (result.status === 0) {
     try {
       const parsed = JSON.parse(result.stdout) as { data?: { message_id?: unknown } };
@@ -486,13 +478,11 @@ export function sendLarkExecutionApprovalCard(
   return { ok: false, error: (result.stderr || result.stdout || `lark-cli exited with code ${result.status}`).trim() };
 }
 
-export function updateLarkExecutionApprovalCard(
+export async function updateLarkExecutionApprovalCard(
   messageId: string,
   input: LarkExecutionApprovalResultCardInput
-): { ok: true } | { ok: false; error: string } {
-  const result = spawnSync(
-    "lark-cli",
-    [
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const result = await runCli([
       "api",
       "PATCH",
       `/open-apis/im/v1/messages/${messageId}`,
@@ -500,22 +490,18 @@ export function updateLarkExecutionApprovalCard(
       "bot",
       "--data",
       JSON.stringify({ content: JSON.stringify(buildLarkExecutionApprovalResultCard(input)) })
-    ],
-    { cwd: process.cwd(), encoding: "utf8" }
-  );
+    ]);
   if (result.status === 0) {
     return { ok: true };
   }
   return { ok: false, error: (result.stderr || result.stdout || `lark-cli exited with code ${result.status}`).trim() };
 }
 
-export function updatePendingLarkExecutionApprovalCard(
+export async function updatePendingLarkExecutionApprovalCard(
   messageId: string,
   input: LarkExecutionApprovalCardInput
-): { ok: true } | { ok: false; error: string } {
-  const result = spawnSync(
-    "lark-cli",
-    [
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const result = await runCli([
       "api",
       "PATCH",
       `/open-apis/im/v1/messages/${messageId}`,
@@ -523,9 +509,7 @@ export function updatePendingLarkExecutionApprovalCard(
       "bot",
       "--data",
       JSON.stringify({ content: JSON.stringify(buildLarkExecutionApprovalCard(input)) })
-    ],
-    { cwd: process.cwd(), encoding: "utf8" }
-  );
+    ]);
   if (result.status === 0) {
     return { ok: true };
   }
@@ -546,8 +530,8 @@ export function buildLarkReactionArgs(messageId: string, emojiType: string): str
   ];
 }
 
-export function sendLarkReaction(messageId: string, emojiType: string): { ok: true } | { ok: false; error: string } {
-  const result = spawnSync("lark-cli", buildLarkReactionArgs(messageId, emojiType), { cwd: process.cwd(), encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024 });
+export async function sendLarkReaction(messageId: string, emojiType: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const result = await runCli(buildLarkReactionArgs(messageId, emojiType));
   if (result.status === 0) {
     return { ok: true };
   }

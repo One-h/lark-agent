@@ -4,7 +4,8 @@ import {
   larkAtTag,
   larkReplyIdempotencyKey,
   sendLarkTextMessage,
-  sendLarkTextReply
+  sendLarkTextReply,
+  type LarkSendResult
 } from "@lark-agent/adapter-lark-cli";
 import { config as conversationConfig, recordOutboundLarkMessage } from "@lark-agent/conversation-runtime";
 
@@ -16,8 +17,8 @@ type OutboundInput = {
 };
 
 export type OutboundSenders = {
-  sendDirect: typeof sendLarkTextMessage;
-  sendReply: typeof sendLarkTextReply;
+  sendDirect: (...args: Parameters<typeof sendLarkTextMessage>) => LarkSendResult | Promise<LarkSendResult>;
+  sendReply: (...args: Parameters<typeof sendLarkTextReply>) => LarkSendResult | Promise<LarkSendResult>;
   record: typeof recordOutboundLarkMessage;
 };
 
@@ -61,11 +62,11 @@ function resolveContact(store: SqliteAgentStore, recipient: string): { open_id: 
   return row ? row as { open_id: string; name: string; p2p_chat_id: string | null } : null;
 }
 
-export function sendHostOutboundMessage(
+export async function sendHostOutboundMessage(
   store: SqliteAgentStore,
   input: OutboundInput,
   senders: OutboundSenders = defaultSenders
-): { sent: true; recipient: string; messageId: string | null } {
+): Promise<{ sent: true; recipient: string; messageId: string | null }> {
   const text = normalizedText(input.text, 20_000);
   if (!text) throw new Error("text is required");
 
@@ -90,7 +91,7 @@ export function sendHostOutboundMessage(
       ? `${larkAtTag(source.sender_id!, source.sender_name ?? "")} `
       : "";
     const key = normalizedIdempotencyKey(input.idempotencyKey, `reply:${larkMessageId}:${text}`);
-    const sent = senders.sendReply(source.message_id, `${mention}${text}`, key);
+    const sent = await senders.sendReply(source.message_id, `${mention}${text}`, key);
     if (!sent.ok) throw new Error(sent.error);
     if (sent.messageId) {
       recordOutbound(senders, {
@@ -113,7 +114,7 @@ export function sendHostOutboundMessage(
   const contact = resolveContact(store, recipient);
   if (!contact) throw new Error(`Lark contact not found: ${recipient}`);
   const key = normalizedIdempotencyKey(input.idempotencyKey, `direct:${contact.open_id}:${text}`);
-  const sent = senders.sendDirect(contact.open_id, text, key);
+  const sent = await senders.sendDirect(contact.open_id, text, key);
   if (!sent.ok) throw new Error(sent.error);
   if (sent.messageId) {
     recordOutbound(senders, {
@@ -140,7 +141,7 @@ export function registerHostOutboundRoutes(
   app.post("/v1/internal/outbound", async (request, reply) => {
     if (!authenticated(request)) return reply.code(401).send({ error: "unauthorized" });
     try {
-      return sendHostOutboundMessage(store, (request.body ?? {}) as OutboundInput, senders);
+      return await sendHostOutboundMessage(store, (request.body ?? {}) as OutboundInput, senders);
     } catch (error) {
       return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
     }

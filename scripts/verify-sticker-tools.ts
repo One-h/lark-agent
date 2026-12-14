@@ -50,7 +50,7 @@ try {
   let row: any;
   for(let i=0;i<120;i++){
     await new Promise(r=>setTimeout(r,1000));
-    retryPendingLarkTextReplies();retryPendingLarkMediaReplies();
+    await retryPendingLarkTextReplies(); await retryPendingLarkMediaReplies();
     row=runtime.store.db.prepare("SELECT codex_status,codex_error,codex_reply,codex_task_dir FROM lark_messages WHERE id=?").get(id);
     if(row.codex_status==="answered"&&delivery.includes("sticker"))break;
     if(["failed","no_reply"].includes(row.codex_status))break;

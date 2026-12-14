@@ -73,7 +73,7 @@ test("conversation runtime worker preserves mention, spontaneous and approval po
   assert.deepEqual(parseLarkExecutionApprovalAction({ action_tag: "button", action_value: JSON.stringify({ action: "approve-turn", approval_token: "token" }) }), { token: "token", decision: "approve-turn" });
 });
 
-test("conversation runtime acknowledgement reactions do not masquerade as text replies", () => {
+test("conversation runtime acknowledgement reactions do not masquerade as text replies", async () => {
   const { root, store } = fixture();
   const originalPath = process.env.PATH;
   try {
@@ -94,7 +94,7 @@ test("conversation runtime acknowledgement reactions do not masquerade as text r
         return { ok: true };
       }
     });
-    const ingested = ingestLarkEvent({
+    const ingested = await ingestLarkEvent({
       event_id: "evt-ack",
       message_id: "om-ack",
       chat_id: "oc-ack",

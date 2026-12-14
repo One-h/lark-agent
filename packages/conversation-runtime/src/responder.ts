@@ -1,3 +1,5 @@
+import { deliveryRunning, runDelivery } from "./deliveryTasks.js";
+export { drainLarkDeliveries, hasActiveLarkDeliveries } from "./deliveryTasks.js";
 import { captureLarkExecutionConfig, recordLarkExecutionConfig } from "./executionConfig.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -950,7 +952,8 @@ function observeConfirmedLarkReply(database: typeof db, id: number, confirmation
   } catch { console.warn("lark_reply_observer_lookup_failed"); }
 }
 
-function deliverQueuedLarkTextReply(id: number): boolean {
+async function deliverQueuedLarkTextReply(id: number): Promise<boolean> {
+  const database = db;
   if (groupPrivacyBlocks(id)) {
     db.prepare("UPDATE lark_messages SET reply_status='skipped',reply_error='Group privacy owner review required',reply_next_attempt_at=NULL WHERE id=?").run(id);
     return false;
@@ -969,13 +972,16 @@ function deliverQueuedLarkTextReply(id: number): boolean {
     db.prepare("UPDATE lark_messages SET reply_status='failed',reply_error='Invalid reply presentation snapshot',reply_next_attempt_at=NULL WHERE id=?").run(id);
     return false;
   }
-  let delivered: ReturnType<typeof larkTextReplySender>;
+  let delivered: Awaited<ReturnType<typeof larkTextReplySender>>;
   db.prepare("UPDATE lark_messages SET reply_send_stage='attempted',reply_send_attempted_at=COALESCE(reply_send_attempted_at,?) WHERE id=?").run(nowIso(), id);
-  try { delivered = larkTextReplySender(message.message_id, message.reply_delivery_text, message.reply_delivery_key, presentation); }
+  try { delivered = await larkTextReplySender(message.message_id, message.reply_delivery_text, message.reply_delivery_key, presentation); }
   catch { delivered = { ok: false, error: "Reply transport failed" }; }
+  if (database !== db || !database.open || !database.prepare(
+    "SELECT 1 FROM lark_messages WHERE id=? AND reply_status='pending' AND reply_delivery_key=? AND codex_turn_id IS ?"
+  ).get(id, message.reply_delivery_key, message.codex_turn_id)) return false;
   const requiresReceipt = presentation || message.reply_trigger === "owner_mention"
     || message.codex_dispatch_phase === "finalized" && message.codex_recovery_engine_status === "completed";
-  const sent: ReturnType<typeof larkTextReplySender> = requiresReceipt && delivered.ok && !delivered.messageId
+  const sent: Awaited<ReturnType<typeof larkTextReplySender>> = requiresReceipt && delivered.ok && !delivered.messageId
     ? { ok: false as const, error: "Reply returned no delivery receipt" } : delivered;
   if (sent.ok) {
     const sentAt = nowIso();
@@ -1012,7 +1018,7 @@ function deliverQueuedLarkTextReply(id: number): boolean {
   return false;
 }
 
-function queueLarkTextReply(message: LarkMessageRow, text: string, idempotencyKey: string, rich?: { taskDir: string; turnId: string; markdown: string }, defer = false): number[] {
+function queueLarkTextReply(message: LarkMessageRow, text: string, idempotencyKey: string, rich?: { taskDir: string; turnId: string; markdown: string }): number[] {
   if (!message.message_id) return [];
   let presentation: LarkReplyPresentation | undefined;
   let overflow: ReplyMedia | undefined;
@@ -1043,47 +1049,57 @@ function queueLarkTextReply(message: LarkMessageRow, text: string, idempotencyKe
       mediaIds.push((db.prepare("SELECT id FROM lark_delivery_outbox WHERE idempotency_key=?").get(key) as { id: number }).id);
     }
   })();
-  if (!defer) deliverStagedLarkReply(message.id, mediaIds);
   return mediaIds;
 }
 
-function deliverStagedLarkReply(textMessageId: number | undefined, mediaIds: number[]): void {
-  if (textMessageId !== undefined) deliverQueuedLarkTextReply(textMessageId);
-  for (const id of mediaIds) deliverLarkOutboxRow(db.prepare("SELECT * FROM lark_delivery_outbox WHERE id=?").get(id) as LarkDeliveryOutboxRow);
+function deliverStagedLarkReply(messageId: number, mediaIds: number[]): Promise<void> {
+  return runDelivery("reply:" + messageId, undefined, async () => {
+    const database = db;
+    await deliverQueuedLarkTextReply(messageId);
+    for (const id of mediaIds) {
+      if (database !== db || !database.open) break;
+      await deliverLarkOutboxRow(database.prepare("SELECT * FROM lark_delivery_outbox WHERE id=?").get(id) as LarkDeliveryOutboxRow);
+    }
+  });
 }
 
-export function retryPendingLarkTextReplies(limit = 10): number {
-  if (config.runtimeMode !== "active") return 0;
-  const rows = db.prepare(`
-    SELECT id FROM lark_messages
-    WHERE reply_status = 'pending' AND reply_delivery_text IS NOT NULL
-      AND reply_next_attempt_at IS NOT NULL AND reply_next_attempt_at <= ?
-    ORDER BY reply_next_attempt_at, id LIMIT ?
-  `).all(nowIso(), limit) as Array<{ id: number }>;
-  for (const row of rows) deliverQueuedLarkTextReply(row.id);
-  return rows.length + retryLarkMediaFailureNotices(limit);
+export function retryPendingLarkTextReplies(limit = 10): Promise<number> {
+  return runDelivery("text-sweep", 0, async () => {
+    if (config.runtimeMode !== "active") return 0;
+    const database = db;
+    const rows = db.prepare(`
+      SELECT id FROM lark_messages
+      WHERE reply_status = 'pending' AND reply_delivery_text IS NOT NULL
+        AND reply_next_attempt_at IS NOT NULL AND reply_next_attempt_at <= ?
+      ORDER BY reply_next_attempt_at, id LIMIT ?
+    `).all(nowIso(), limit) as Array<{ id: number }>;
+    await Promise.all(rows.map(row => deliverStagedLarkReply(row.id, [])));
+    if (database !== db || !database.open) return rows.length;
+    return rows.length + await retryLarkMediaFailureNotices(limit);
+  });
 }
 
 // Called inside admission, after normal privacy and claim checks. Delivery runs after commit.
-export function stageTaskProgressReply(source: LarkMessageRow): (() => void) | undefined {
+export function stageTaskProgressReply(source: LarkMessageRow): (() => Promise<void>) | undefined {
   if (!source.message_id || source.listener_verified !== 1) return;
   const text = larkTaskProgress(source, "inbound");
   if (!text) return;
   if (!db.prepare(`UPDATE lark_messages SET codex_status='answered',codex_dispatch_phase='finalized',
     codex_reply=?,codex_finished_at=? WHERE id=? AND codex_status='queued'`).run(text, nowIso(), source.id).changes) return;
-  queueLarkTextReply(source, formatLarkFinalReply(source, text), larkReplyIdempotencyKey("taskprogress", source.message_id), undefined, true);
+  queueLarkTextReply(source, formatLarkFinalReply(source, text), larkReplyIdempotencyKey("taskprogress", source.message_id));
   return () => deliverStagedLarkReply(source.id, []);
 }
 
-export function stageGroupModelCommandReply(source: LarkMessageRow, text: string): () => void {
+export function stageGroupModelCommandReply(source: LarkMessageRow, text: string): () => Promise<void> {
   if (source.reply_trigger !== "model_command" || !source.message_id) throw new Error("Expected model command");
-  queueLarkTextReply(source, text, larkReplyIdempotencyKey("modelcommand", source.message_id), undefined, true);
+  queueLarkTextReply(source, text, larkReplyIdempotencyKey("modelcommand", source.message_id));
   return () => deliverStagedLarkReply(source.id, []);
 }
 
-export function publishApprovedOwnerAssistDraft(source: LarkMessageRow, text: string, key: string): void {
+export function publishApprovedOwnerAssistDraft(source: LarkMessageRow, text: string, key: string): Promise<void> {
   if (source.reply_trigger !== "owner_mention" || !ownerAssistRow(source.id)?.manual_approved) throw new Error("Owner-approved reply context required");
   queueLarkTextReply(source, formatLarkFinalReply(source, text), key);
+  return deliverStagedLarkReply(source.id, []);
 }
 
 function queueLarkMediaFailureNotice(messageId: number, platformMessageId: string, turnId: string | undefined, seed: string): void {
@@ -1092,7 +1108,8 @@ function queueLarkMediaFailureNotice(messageId: number, platformMessageId: strin
     .run(messageId, JSON.stringify({ messageId: platformMessageId, turnId }), larkReplyIdempotencyKey("mediafail", turnId ? `${turnId}:${messageId}` : seed), now, now);
 }
 
-function retryLarkMediaFailureNotices(limit: number): number {
+async function retryLarkMediaFailureNotices(limit: number): Promise<number> {
+  const database = db;
   if (config.runtimeMode !== "active") return 0;
   const rows = db.prepare("SELECT id,lark_message_id,payload,idempotency_key,attempts FROM lark_delivery_outbox WHERE kind='media-notice' AND status='pending' AND next_attempt_at<=? ORDER BY id LIMIT ?")
     .all(nowIso(), limit) as Array<{ id: number; lark_message_id: number; payload: string; idempotency_key: string; attempts: number }>;
@@ -1118,8 +1135,9 @@ function retryLarkMediaFailureNotices(limit: number): number {
     const text = formatLarkFinalReply(message, "本次有附件未能送达，不能视为已交付；请重试附件发送。已生成的文件不会因此删除。");
     let sent;
     db.prepare("UPDATE lark_delivery_outbox SET send_stage='attempted' WHERE id=?").run(row.id);
-    try { sent = larkTextReplySender(payload.messageId, text, row.idempotency_key); }
+    try { sent = await larkTextReplySender(payload.messageId, text, row.idempotency_key); }
     catch { sent = { ok: false as const, error: "Attachment failure notification could not be delivered" }; }
+    if (database !== db || !database.open) break;
     if (sent.ok) {
       const sentAt = nowIso();
       const confirmed = db.transaction(() => {
@@ -1153,7 +1171,14 @@ type LarkDeliveryOutboxRow = {
 type LarkDeliveryPayload = { messageId: string; taskDir: string; paths: string[]; stickerIds?: string[]; chatId?: string | null;
   turnId?: string; afterTextKey?: string; afterTextMessageId?: number; expectedFiles?: Array<{ path: string; sha256: string }> };
 
-export function deliverLarkOutboxRow(row: LarkDeliveryOutboxRow, mediaSender = larkMediaReplySender): { ok: boolean; sentCount: number; error?: string } {
+type DeliveryResult = { ok: boolean; sentCount: number; error?: string };
+
+export function deliverLarkOutboxRow(row: LarkDeliveryOutboxRow, mediaSender = larkMediaReplySender): Promise<DeliveryResult> {
+  return runDelivery<DeliveryResult>("media:" + row.id, { ok: true, sentCount: 0 }, () => sendMediaRow(row, mediaSender));
+}
+
+async function sendMediaRow(row: LarkDeliveryOutboxRow, mediaSender: typeof larkMediaReplySender): Promise<DeliveryResult> {
+  const database = db;
   if (!ownerAssistPublicAllowed(row.lark_message_id)) {
     db.prepare("UPDATE lark_delivery_outbox SET status='failed',last_error='Owner assistance publication requires review' WHERE id=? AND status='pending'").run(row.id);
     return { ok: false, sentCount: 0, error: "Owner assistance publication requires review" };
@@ -1162,7 +1187,12 @@ export function deliverLarkOutboxRow(row: LarkDeliveryOutboxRow, mediaSender = l
     db.prepare("UPDATE lark_delivery_outbox SET status='failed',last_error='Group privacy owner review required' WHERE id=? AND status='pending'").run(row.id);
     return {ok:false,sentCount:0,error:"Group privacy owner review required"};
   }
-  const current = db.prepare("SELECT status FROM lark_delivery_outbox WHERE id=?").get(row.id) as { status: string } | undefined;
+  const current = db.prepare("SELECT status,attempts,idempotency_key FROM lark_delivery_outbox WHERE id=?").get(row.id) as
+    Pick<LarkDeliveryOutboxRow, "attempts" | "idempotency_key"> & { status: string } | undefined;
+  // A previous item in this sweep may have awaited I/O while another
+  // immediate delivery finished or scheduled a retry for this row.
+  if (current && (current.attempts !== row.attempts || current.idempotency_key !== row.idempotency_key))
+    return { ok: false, sentCount: 0, error: "Stale delivery attempt" };
   if (current?.status === "sent") return { ok: true, sentCount: 0 };
   if (current?.status !== "pending") return { ok: false, sentCount: 0, error: "Delivery is not pending" };
   let payload: LarkDeliveryPayload;
@@ -1208,9 +1238,10 @@ export function deliverLarkOutboxRow(row: LarkDeliveryOutboxRow, mediaSender = l
   db.prepare("UPDATE lark_delivery_outbox SET send_stage='attempted' WHERE id=?").run(row.id);
   try {
     sent = row.kind === "image-post"
-      ? sendLarkImagePostReply(payload.messageId, payload.taskDir, payload.paths, row.idempotency_key)
-      : mediaSender(payload.messageId, payload.taskDir, payload.paths[0], row.idempotency_key);
+      ? await sendLarkImagePostReply(payload.messageId, payload.taskDir, payload.paths, row.idempotency_key)
+      : await mediaSender(payload.messageId, payload.taskDir, payload.paths[0], row.idempotency_key);
   } catch { sent = { ok: false, error: "Attachment transport failed" }; }
+  if (database !== db || !database.open) return { ok: false, sentCount: 0, error: "Delivery store closed" };
   if (sent.ok) {
     const sentAt = nowIso();
     const confirmed = db.transaction(() => {
@@ -1239,15 +1270,22 @@ function stageLarkMediaDelivery(larkMessageId: number, kind: LarkDeliveryOutboxR
   return db.prepare("SELECT id FROM lark_delivery_outbox WHERE idempotency_key=?").pluck().get(idempotencyKey) as number;
 }
 
-export function retryPendingLarkMediaReplies(limit = 10): number {
-  if (config.runtimeMode !== "active") return 0;
-  const rows = db.prepare(`SELECT id, lark_message_id, kind, payload, idempotency_key, attempts
-    FROM lark_delivery_outbox WHERE kind IN ('media','image-post') AND status='pending' AND next_attempt_at <= ?
-    AND (? OR CASE WHEN json_valid(payload) THEN coalesce(json_array_length(payload, '$.stickerIds'), 0) ELSE 0 END=0)
-    ORDER BY next_attempt_at, id LIMIT ?`).all(nowIso(), Number(larkBuiltinPluginEnabled(db, "stickers")), limit) as LarkDeliveryOutboxRow[];
-  for (const row of rows) deliverLarkOutboxRow(row);
-  for (const id of new Set(rows.map(row => row.lark_message_id))) markAttachmentOnlyReplyDelivered(id);
-  return rows.length;
+export function retryPendingLarkMediaReplies(limit = 10): Promise<number> {
+  return runDelivery("media-sweep", 0, async () => {
+    const database = db;
+    if (config.runtimeMode !== "active") return 0;
+    const rows = db.prepare(`SELECT id, lark_message_id, kind, payload, idempotency_key, attempts
+      FROM lark_delivery_outbox WHERE kind IN ('media','image-post') AND status='pending' AND next_attempt_at <= ?
+      AND (? OR CASE WHEN json_valid(payload) THEN coalesce(json_array_length(payload, '$.stickerIds'), 0) ELSE 0 END=0)
+      ORDER BY next_attempt_at, id LIMIT ?`).all(nowIso(), Number(larkBuiltinPluginEnabled(db, "stickers")), limit) as LarkDeliveryOutboxRow[];
+    for (const row of rows) {
+      if (database !== db || !database.open) return 0;
+      if (!deliveryRunning("reply:" + row.lark_message_id)) await deliverLarkOutboxRow(row);
+    }
+    if (database !== db || !database.open) return 0;
+    for (const id of new Set(rows.map(row => row.lark_message_id))) markAttachmentOnlyReplyDelivered(id);
+    return rows.length;
+  });
 }
 
 function markAttachmentOnlyReplyDelivered(messageId: number): void {
@@ -1910,42 +1948,46 @@ export function recordExecutionReceipt(larkMessageId: number, turnId: string): v
   `).run(larkMessageId, turnId, status, JSON.stringify(entries), deliveryStatus, now, now, now);
 }
 
-export function retryPendingLarkExecutionReceipts(limit = 10): number {
-  if (config.runtimeMode !== "active") return 0;
-  if (!getAppSettings().larkExecutionReceiptsEnabled) {
-    suppressPendingLarkExecutionReceipts();
-    return 0;
-  }
-  const rows = db.prepare(`
-    SELECT receipts.id, receipts.lark_message_id, receipts.turn_id, receipts.status, receipts.entries_json, messages.message_id
-    FROM lark_execution_receipts receipts
-    JOIN lark_messages messages ON messages.id = receipts.lark_message_id
-    WHERE receipts.delivery_status = 'pending' AND receipts.next_attempt_at <= ? AND messages.message_id IS NOT NULL
-    ORDER BY receipts.id LIMIT ?
-  `).all(nowIso(), limit) as Array<{ id: number; lark_message_id: number; turn_id: string; status: LarkExecutionReceiptEntry["status"]; entries_json: string; message_id: string }>;
-  for (const row of rows) {
-    if (groupPrivacyBlocks(row.lark_message_id) || !ownerAssistPublicAllowed(row.lark_message_id)) {
-      db.prepare("UPDATE lark_execution_receipts SET delivery_status='suppressed',delivery_error='Delivery policy changed',updated_at=? WHERE id=?").run(nowIso(), row.id);
-      continue;
+export function retryPendingLarkExecutionReceipts(limit = 10): Promise<number> {
+  return runDelivery("receipt-sweep", 0, async () => {
+    const database = db;
+    if (config.runtimeMode !== "active") return 0;
+    if (!getAppSettings().larkExecutionReceiptsEnabled) {
+      suppressPendingLarkExecutionReceipts();
+      return 0;
     }
-    const entries = JSON.parse(row.entries_json) as LarkExecutionReceiptEntry[];
-    db.prepare("UPDATE lark_execution_receipts SET send_stage='attempted' WHERE id=?").run(row.id);
-    const sent = sendLarkExecutionReceiptCard(row.message_id, { status: row.status, entries }, larkReplyIdempotencyKey("receipt", `${row.lark_message_id}:${row.turn_id}`));
-    if (sent.ok) {
-      const sentAt = nowIso();
-      const confirmed = db.transaction(() => {
-        db.prepare("UPDATE lark_execution_receipts SET card_message_id=?, delivery_status='sent', delivery_error=NULL, updated_at=? WHERE id=?").run(sent.messageId, sentAt, row.id);
-        return recordLarkDeliveryConfirmation(db, { messageId: row.lark_message_id, receipt: sent.messageId, confirmation: "send",
-          expectedTurnId: row.turn_id, deliveryKind: "notice", confirmedAt: sentAt });
-      })();
-      publishLarkDeliveryConfirmation(db, confirmed);
-    } else {
-      const current = db.prepare("SELECT delivery_attempts FROM lark_execution_receipts WHERE id=?").get(row.id) as { delivery_attempts: number };
-      const attempts = current.delivery_attempts + 1;
-      db.prepare("UPDATE lark_execution_receipts SET delivery_status=?, delivery_attempts=?, next_attempt_at=?, delivery_error=?, updated_at=? WHERE id=?").run(attempts >= 8 ? "failed" : "pending", attempts, new Date(Date.now() + retryDelayMs(attempts)).toISOString(), sent.error, nowIso(), row.id);
+    const rows = db.prepare(`
+      SELECT receipts.id, receipts.lark_message_id, receipts.turn_id, receipts.status, receipts.entries_json, messages.message_id
+      FROM lark_execution_receipts receipts
+      JOIN lark_messages messages ON messages.id = receipts.lark_message_id
+      WHERE receipts.delivery_status = 'pending' AND receipts.next_attempt_at <= ? AND messages.message_id IS NOT NULL
+      ORDER BY receipts.id LIMIT ?
+    `).all(nowIso(), limit) as Array<{ id: number; lark_message_id: number; turn_id: string; status: LarkExecutionReceiptEntry["status"]; entries_json: string; message_id: string }>;
+    for (const row of rows) {
+      if (!getAppSettings().larkExecutionReceiptsEnabled || groupPrivacyBlocks(row.lark_message_id) || !ownerAssistPublicAllowed(row.lark_message_id)) {
+        db.prepare("UPDATE lark_execution_receipts SET delivery_status='suppressed',delivery_error='Delivery policy changed',updated_at=? WHERE id=?").run(nowIso(), row.id);
+        continue;
+      }
+      const entries = JSON.parse(row.entries_json) as LarkExecutionReceiptEntry[];
+      db.prepare("UPDATE lark_execution_receipts SET send_stage='attempted' WHERE id=?").run(row.id);
+      const sent = await sendLarkExecutionReceiptCard(row.message_id, { status: row.status, entries }, larkReplyIdempotencyKey("receipt", `${row.lark_message_id}:${row.turn_id}`));
+      if (db !== database || !database.open) break;
+      if (sent.ok) {
+        const sentAt = nowIso();
+        const confirmed = db.transaction(() => {
+          db.prepare("UPDATE lark_execution_receipts SET card_message_id=?, delivery_status='sent', delivery_error=NULL, updated_at=? WHERE id=?").run(sent.messageId, sentAt, row.id);
+          return recordLarkDeliveryConfirmation(db, { messageId: row.lark_message_id, receipt: sent.messageId, confirmation: "send",
+            expectedTurnId: row.turn_id, deliveryKind: "notice", confirmedAt: sentAt });
+        })();
+        publishLarkDeliveryConfirmation(db, confirmed);
+      } else {
+        const current = db.prepare("SELECT delivery_attempts FROM lark_execution_receipts WHERE id=?").get(row.id) as { delivery_attempts: number };
+        const attempts = current.delivery_attempts + 1;
+        db.prepare("UPDATE lark_execution_receipts SET delivery_status=?, delivery_attempts=?, next_attempt_at=?, delivery_error=?, updated_at=? WHERE id=? AND delivery_status='pending'").run(attempts >= 8 ? "failed" : "pending", attempts, new Date(Date.now() + retryDelayMs(attempts)).toISOString(), sent.error, nowIso(), row.id);
+      }
     }
-  }
-  return rows.length;
+    return rows.length;
+  });
 }
 
 export function suppressPendingLarkExecutionReceipts(): number {
@@ -2424,7 +2466,10 @@ export function configureRetainedLarkExecution(options?: RetainedHostConfig): vo
         quarantineLarkExecution(db, row.id, nowIso());
         return;
       }
-      if (diagnostic) return stageExternalTopicMessage(row, "failed", formatAcpFailure(diagnostic), `ACP ${diagnostic.stage}:${diagnostic.code}`, undefined, binding.turn_id);
+      if (diagnostic) {
+        const deliver = stageExternalTopicMessage(row, "failed", formatAcpFailure(diagnostic), `ACP ${diagnostic.stage}:${diagnostic.code}`, undefined, binding.turn_id);
+        return () => { void deliver?.().catch(() => console.warn("retained_failure_delivery_failed")); };
+      }
       if (!result) return;
       const text = result.status === "completed" ? stripLarkStickerSelection(result.text) : "";
       const completed = result.status === "completed" && !isLarkNoReplyDecision(text);
@@ -2441,7 +2486,7 @@ export function configureRetainedLarkExecution(options?: RetainedHostConfig): vo
         result.status === "cancelled" ? "外部引擎已确认取消当前任务。" : reply,
         result.status === "cancelled" ? "Retained engine turn cancelled" : undefined,
         completed ? { turnId: binding.turn_id, trusted, media } : undefined);
-      return () => { deliver?.(); retryPendingLarkCompletionReactions(); };
+      return () => { void deliverTurn(binding.turn_id, [deliver]).catch(() => console.warn("retained_reply_delivery_failed")); };
     },
     ended(binding, result, diagnostic) {
       activeStyles.delete(binding.session_key);
@@ -2518,7 +2563,7 @@ export function cancelExternalTopicTurns(chatId: string, threadId: string): numb
 
 function stageExternalTopicMessage(message: LarkMessageRow, status: "answered" | "failed" | "no_reply", text: string, error?: string,
   final?: { turnId: string; trusted: boolean; selectedSticker?: string; media?: ReturnType<typeof extractLarkReplyMedia> },
-  turnId = final?.turnId ?? message.codex_turn_id): (() => void) | undefined {
+  turnId = final?.turnId ?? message.codex_turn_id): (() => Promise<void>) | undefined {
   if (turnId && !larkWorkerOwnsReply(message.id, turnId)) recordExecutionReceipt(message.id, turnId);
   if (message.reply_trigger === "owner_mention") {
     if (isLarkNoReplyDecision(text) && ownerAssistRow(message.id)?.decision === "handle")
@@ -2545,7 +2590,7 @@ function stageExternalTopicMessage(message: LarkMessageRow, status: "answered" |
   const textKey = text ? larkReplyIdempotencyKey("topicengine", String(message.id)) : undefined;
   const taskDir = final && larkCodexTaskPaths(message, final.trusted).taskDir;
   const mediaIds = textKey ? queueLarkTextReply(message, formatLarkFinalReply(message, text, {mentionDirectBot:true}), textKey,
-    final && taskDir ? { taskDir, turnId: final.turnId, markdown: text } : undefined, true) : [];
+    final && taskDir ? { taskDir, turnId: final.turnId, markdown: text } : undefined) : [];
   if (final?.media && taskDir && message.message_id)
     mediaIds.push(...queuePreparedReplyMedia({ row: message, messageId: message.message_id, taskDir }, final.turnId, final.media, textKey));
   if (final?.selectedSticker && taskDir && message.message_id) try {
@@ -2556,11 +2601,22 @@ function stageExternalTopicMessage(message: LarkMessageRow, status: "answered" |
   }
   if (turnId && message.message_id && status === "answered" && message.reply_trigger !== "owner_mention")
     queueLarkCompletionReactions([{id:message.id,messageId:message.message_id}],turnId,message.id,textKey,mediaIds,true);
-  return () => { deliverStagedLarkReply(message.id, mediaIds); };
+  return () => deliverStagedLarkReply(message.id, mediaIds);
+}
+
+function deliverTurn(turnId: string, deliveries: Array<(() => Promise<void>) | undefined>): Promise<void> {
+  return runDelivery("turn:" + turnId, undefined, async () => {
+    const database = db;
+    for (const deliver of deliveries) {
+      if (database !== db || !database.open) return;
+      await deliver?.();
+    }
+    if (db === database && database.open) await retryPendingLarkCompletionReactions();
+  });
 }
 
 function finishExternalTopicMessage(...args: Parameters<typeof stageExternalTopicMessage>): void {
-  db.transaction(() => stageExternalTopicMessage(...args))()?.();
+  void db.transaction(() => stageExternalTopicMessage(...args))()?.().catch(() => console.warn("acp_reply_delivery_failed"));
 }
 
 function preparePluginContext(message: LarkMessageRow, engineId: string, trusted: boolean): Promise<string> {
@@ -2909,8 +2965,7 @@ async function dispatchAcpMessage(message: LarkMessageRow, route: ExternalExecut
       }))();
       publishLarkTurnObservation(db, { kind: "turn.finished", runId: progressId, turnId: progressId, threadId: session.id,
         sourceMessageId: message.id, outcome: cancelled ? "cancelled" : result ? "completed" : "failed" });
-      for (const deliver of deliveries) deliver?.();
-      retryPendingLarkCompletionReactions();
+      await deliverTurn(progressId, deliveries);
     } finally { externalTopicTurns.delete(key); activeStyles.delete(key); }
   })();
   void run.done.catch(() => console.warn("lark_external_topic_finish_failed"));
