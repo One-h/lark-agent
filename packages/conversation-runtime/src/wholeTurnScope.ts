@@ -1,18 +1,9 @@
-import { parse } from "shell-quote";
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { commandPolicyInputs, executesDeploymentScript } from "./approvalCommands.js";
+import { commandPolicyInputs, executesDeploymentScript, simpleShellArgs } from "./approvalCommands.js";
 import type { ApprovalPlan } from "./approvalPlan.js";
 import { planCoversOperation } from "./approvalPlan.js";
 import type { TurnApprovalInput } from "./turnAutoApproval.js";
-
-function argv(command: string): string[] | undefined {
-  if (/[\r\n$\x60]/.test(command)) return;
-  try {
-    const tokens = parse(command);
-    return tokens.every((token): token is string => typeof token === "string") ? tokens : undefined;
-  } catch { return; }
-}
 
 function duration(value: string | undefined): boolean {
   return Boolean(value && /^\d{1,2}[smh]$/.test(value) && (!value.endsWith("h") || Number(value.slice(0, -1)) <= 24));
@@ -91,10 +82,7 @@ function observabilityScope(args: string[], cwd: string | null, botReadScope: bo
 }
 
 function readScope(command: string, cwd: string | null, botReadScope = false): string | undefined {
-  let args = argv(command);
-  if (!args) return;
-  if (args.length === 3 && /^\/(?:usr\/)?bin\/(?:ba|z|da)?sh$/.test(args[0]) && ["-c", "-lc"].includes(args[1]))
-    args = argv(args[2]);
+  const args = simpleShellArgs(command);
   if (!args) return;
   if (args[0] === "python3") return observabilityScope(args, cwd, botReadScope);
   // Vary only bounded output controls; the executable, flags controlling the

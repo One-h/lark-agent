@@ -10,6 +10,16 @@ function cards(payload: object | string) {
     status: "approved", approvalScope: "once", decidedAt: "2026-01-01T00:00:00.000Z" })].map(card => JSON.stringify(card));
 }
 
+test("a Worker permission card shows the scope and only offers a single approval", () => {
+  const operation = "Request additional permissions: " + JSON.stringify({
+    permissions: { network: { enabled: true }, fileSystem: { write: ["/tmp/private"] } }, reason: "private detail" });
+  const card = JSON.stringify(buildCapabilityApprovalCard({ approvalId: 42, operation, originalMessage: "fixture",
+    allowPlanApproval: false, operationIntents: ["委托任务追加审批"] }));
+  assert.match(card, /网络访问、文件系统访问/);
+  assert.match(card, /允许本次/);
+  assert.doesNotMatch(card, /private|approve-turn/);
+});
+
 test("dispatch cards show the goal before and after approval without dumping the task contract", () => {
   for (const card of cards({ action: "dispatch", goal: "核实账号能否发布视频，再更换运营人并验证",
     worker: { engine: "codex" }, delivery: "worker_only", constraints: ["Hidden constraint"], resources: ["Hidden resource"] })) {

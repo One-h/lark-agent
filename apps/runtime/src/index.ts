@@ -453,6 +453,15 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       .run(status, storedScope, reason, new Date().toISOString(), id).changes) return false;
     if (planApproved && pending?.plan) pending.planApplied(pending.plan, row.approver_id);
     if (pending) { clearTimeout(pending.timer); pending.cleanup(); pendingApprovals.delete(id); pending.resolve(status); }
+    // A Worker may have asked for a single operation before a parallel
+    // whole-task request was denied. Its older card must no longer be usable.
+    if (pending?.wholeTask && pending.confirmWorkerRequest && (status === "rejected" || status === "expired")) {
+      for (const [otherId, other] of pendingApprovals) {
+        if (other.exactManualOnly && other.confirmWorkerRequest && other.planInput.turnId === row.turn_id
+          && other.planInput.messageId === row.lark_message_id)
+          settleApproval(otherId, "failed", "once", "委托任务整轮授权未通过。");
+      }
+    }
     if (row.card_message_id) {
       const shownPlan = pending?.planInput.readOnlyWholeTask ? boundedReadApprovalPlan(pending.plan) : pending?.plan;
       try { (config.approvalCardUpdater ?? updateApprovalCard)(row.card_message_id, { ...approvalDetails(row.lark_message_id, row.operation, row.capability_id),
@@ -535,10 +544,11 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const task = approvalTask(input.originalMessage, configuredTurnAutoApprovalDataSources(store.db));
     return task?.type === "deployment_query" || task?.type === "data_query";
   };
-  const checkWorkerReuse = (input: TurnApprovalInput, source: "automatic" | "manual") => {
-    if ((source === "automatic" && input.operation.startsWith("Modify workspace files")) ||
-      requiresManualTurnApproval(input) || isProtectedTurnWrite(input.operation, input.nativeEngineId, isReadOnlyTask(input)))
-      throw new LarkApprovalError("blocked");
+  const workerApprovalReason = (input: TurnApprovalInput, source?: "automatic" | "manual") => {
+    if (input.operation.startsWith("Request additional permissions")) return "申请额外本机权限";
+    if (source === "automatic" && input.operation.startsWith("Modify workspace files")) return "修改工作区文件";
+    if (requiresManualTurnApproval(input)) return "执行需要人工确认的操作";
+    if (isProtectedTurnWrite(input.operation, input.nativeEngineId, isReadOnlyTask(input))) return "执行整轮授权未覆盖的写操作";
   };
   // Recover only an actual whole-turn decision for this exact Worker input.
   // Once-only cards from older versions and approvals for other jobs cannot qualify.
@@ -559,7 +569,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   const wholeTaskIdentity = (input: TurnApprovalInput, approver: string) =>
     JSON.stringify([input.messageId, input.senderId, input.originalMessage, approver]);
   const authorizeWholeTask = async (input: TurnApprovalInput, options: {
-    allowModelReview: boolean; display: string; signal: AbortSignal; assertActive(): void; stillCurrent?: () => boolean;
+    allowModelReview: boolean; display: string; capabilityId?: string; signal: AbortSignal; assertActive(): void; stillCurrent?: () => boolean;
     confirmWorkerRequest?: PendingApproval["confirmWorkerRequest"];
   }) => {
     if (!approverId || !input.senderId || !input.operationKind) throw new Error("未能确认本轮任务的操作范围。");
@@ -567,8 +577,18 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     const approver = approverId;
     const senderId = input.senderId;
     const worker = options.confirmWorkerRequest ? taskOrchestration?.workerTurn(input.turnId) : undefined;
+    const approveWorkerOnce = async (reason: string, validate: () => void) => {
+      validate();
+      const status = await awaitApproval({ messageId: input.messageId, turnId: input.turnId, operation: options.display,
+        capabilityId: options.capabilityId }, options.signal,
+        { ...input, wholeTask: false, taskIntent: wholeTaskIntent(input), operationIntent: "委托任务追加审批，仅限本次" + reason },
+        () => {}, options.stillCurrent, true, options.confirmWorkerRequest);
+      if (status !== "approved") throw new LarkApprovalError(status);
+      validate();
+      return { source: "manual" as const, reviewId: undefined, validate, markApplied() {} };
+    };
     if (options.confirmWorkerRequest) {
-      if (!worker || (input.operationKind === "command" && worker.workspace !== input.cwd) || input.operation.startsWith("Request additional permissions"))
+      if (!worker || (input.operationKind === "command" && worker.workspace !== input.cwd))
         throw new LarkApprovalError("blocked");
       const source = taskSource(worker.sourceId);
       if (!source || source.sender_id !== input.senderId) throw new LarkApprovalError("failed");
@@ -577,7 +597,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const workerCurrent = () => {
         if (!store.db.open || original.signal.aborted || !original.stillCurrent?.()) return false;
         const live = taskOrchestration?.workerTurn(input.turnId);
-        return live?.sourceId === worker.sourceId && live.revision === worker.revision && live.workspace === worker.workspace;
+        return approverId === approver && live?.sourceId === worker.sourceId && live.revision === worker.revision && live.workspace === worker.workspace;
       };
       options = { ...original, stillCurrent: workerCurrent, assertActive() {
         original.assertActive();
@@ -595,15 +615,16 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
           options.assertActive();
           if (approverId !== approver || (inherited === "automatic" && store.setting("turnAutoApprovalEnabled", "false") !== "true"))
             throw new LarkApprovalError("failed");
-          checkWorkerReuse(input, inherited);
         };
+        const reason = workerApprovalReason(input, inherited);
+        if (reason) return approveWorkerOnce(reason, validate);
         validate();
         return { source: inherited, reviewId: undefined, validate, markApplied() {} };
       }
       if (cached) {
         // A new native request may replace a withdrawn request before the expiry sweep.
         for (const [id, pending] of pendingApprovals) {
-          if (pending.planInput.turnId !== input.turnId || !pending.confirmWorkerRequest) continue;
+          if (pending.planInput.turnId !== input.turnId || !pending.confirmWorkerRequest || !pending.wholeTask) continue;
           const active = await pending.confirmWorkerRequest();
           if (!active && pendingApprovals.get(id) === pending && wholeTasks.get(input.turnId) === cached) {
             settleApproval(id, "failed", "once", "原 Worker 请求已撤回。");
@@ -612,6 +633,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
           options.assertActive();
           break;
         }
+      }
+      // A sensitive first request can be approved on its own. It must never
+      // seed a whole-turn grant or override an existing rejection.
+      if (!wholeTasks.has(input.turnId)) {
+        const reason = workerApprovalReason(input);
+        if (reason) return approveWorkerOnce(reason, options.assertActive);
       }
     }
     const identity = wholeTaskIdentity(input, approver);
@@ -703,7 +730,6 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (!result.approved) throw new LarkApprovalError(result.status);
       if (result.source === "automatic") {
         if (store.setting("turnAutoApprovalEnabled", "false") !== "true") throw new LarkApprovalError("failed");
-        if (worker) checkWorkerReuse(input, result.source);
         // Ordinary reviews grant the active turn, not a list of operations.
         if (!state.limitedReadOnly && !input.readOnlyWholeTask) return;
       }
@@ -713,6 +739,10 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         throw new LarkApprovalError("blocked");
     };
     if (!result.approved) throw new LarkApprovalError(result.status);
+    if (worker) {
+      const reason = workerApprovalReason(input, result.source);
+      if (reason) return approveWorkerOnce(reason, assertCurrent);
+    }
     validate();
     const { source, reviewId, taskIntent } = result;
     return { source, reviewId, validate, markApplied: () => {

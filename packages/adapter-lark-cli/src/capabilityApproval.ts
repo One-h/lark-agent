@@ -26,6 +26,16 @@ function delegationCardIntent(operation: string): string | null {
 
 export function formatCapabilityApprovalOperation(operation: string): string {
   if (operation.startsWith(delegationPrefix)) return "委托任务";
+  if (operation.startsWith("Request additional permissions: ")) {
+    try {
+      const { permissions } = JSON.parse(operation.slice("Request additional permissions: ".length));
+      const scope = [permissions?.network?.enabled && "网络访问", permissions?.fileSystem && "文件系统访问"].filter(Boolean);
+      if (scope.length) return scope.join("、");
+    } catch { /* Older hosts supply only the reason. */ }
+    return "额外本机权限";
+  }
+  if (operation.startsWith("Modify workspace files")) return "工作区文件修改";
+  if (operation.startsWith("Run command: ") || operation.startsWith("Run command (Codex): ")) return "本机命令";
   if (/^acp\.[a-z0-9-]+\.read_file: /.test(operation)) {
     try {
       const args = JSON.parse(operation.slice(operation.indexOf(": ") + 2));

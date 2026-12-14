@@ -265,6 +265,46 @@ test("restricted Codex fails closed on missing or weaker native verification and
   } finally { await session.close(); }
 });
 
+test("a restricted Worker waits for the exact permissions request and continues the same Codex turn", async t => {
+  const f = await fixture(t);
+  const engine = createTaskCodexEngine(f.client);
+  const signal = new AbortController().signal;
+  const requests: { text: string; answer: (allow: boolean) => void }[] = [];
+  const opening = engine.open({ sessionId: null, model: null, policy: larkExecutionPolicy(f.root, false), signal,
+    authorizeNative: operation => new Promise<boolean>(answer => requests.push({ text: operation.text, answer })) });
+  f.reply(await f.nth("config/read"), { config: { mcp_servers: {} } });
+  f.thread(await f.nth("thread/start"), "worker", { sandbox: { type: "readOnly", networkAccess: true }, approvalPolicy: "on-request" });
+  f.reply(await f.nth("mcpServerStatus/list"), { data: [], nextCursor: null });
+  const session = await opening;
+  try {
+    const running = session.run("fixture", signal);
+    f.reply(await f.nth("turn/start"), { turn: { id: "turn", status: "inProgress" } });
+    const permissions = { fileSystem: { read: ["/tmp/fixture"] }, network: { enabled: true } };
+    for (const [index, allow] of [true, false].entries()) {
+      const id = 900 + index;
+      f.send({ id, method: "item/permissions/requestApproval", params: { threadId: "worker", turnId: "turn", itemId: String(id), permissions } });
+      const pending = await until(() => requests[index]);
+      assert.equal(f.serverResponses.length, index);
+      assert.match(pending.text, /^Request additional permissions: /);
+      assert.deepEqual(JSON.parse(pending.text.slice(pending.text.indexOf("{"))).permissions, permissions);
+      pending.answer(allow);
+      const response = await until(() => f.serverResponses.find(row => row.id === id));
+      assert.deepEqual(response.result, { permissions: allow ? permissions : {} });
+    }
+    const command = "git --version", reason = "check the version before reviewing DROP TABLE examples";
+    f.send({ id: 902, method: "item/commandExecution/requestApproval", params: { threadId: "worker", turnId: "turn",
+      itemId: "command", command, reason } });
+    const cmd = await until(() => requests[2]);
+    assert.equal(cmd.text, "Run command (Codex): " + JSON.stringify({ command, reason }));
+    cmd.answer(true);
+    assert.deepEqual((await until(() => f.serverResponses.find(row => row.id === 902))).result, { decision: "accept" });
+    f.notify("turn/completed", { threadId: "worker", turn: { id: "turn", status: "completed",
+      items: [{ type: "agentMessage", phase: "final_answer", text: "finished" }] } });
+    assert.deepEqual(await running, { status: "completed", text: "finished" });
+    assert.equal(f.calls.filter(call => call.method === "turn/start").length, 1);
+  } finally { await session.close(); }
+});
+
 test("restricted pool accepts disabled inventory placeholders, not advertised tools", { timeout: 10_000 }, async t => {
   const base = await fixture(t), scoped = await fixture(t);
   const engine = createTaskCodexEngine(base.client, [], { get: (_cwd, disabled) => {

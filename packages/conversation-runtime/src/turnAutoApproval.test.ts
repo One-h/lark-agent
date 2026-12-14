@@ -50,6 +50,36 @@ test("native document text stays visible to review without triggering command gu
   } finally { f.close(); }
 });
 
+test("command guards distinguish literal examples, summaries and continuations from active commands", () => {
+  const check = (operation: string, nativeEngineId?: string) =>
+    requiresManualTurnApproval({ ...input, operation, nativeEngineId }) || isProtectedTurnWrite(operation, nativeEngineId);
+  const agy = (CommandLine: string, toolSummary = "example: DROP TABLE records") =>
+    "acp.agy.run_command: " + JSON.stringify({ CommandLine, toolSummary, BypassSandbox: true });
+  for (const command of [
+    "git --version", "git --help", "python3 batch.py \\\n  --plan", 'echo "DROP TABLE records"',
+    'echo "kubectl apply -f test.yaml"', "printf '%s' 'argocd app sync demo'", "echo git push",
+    "echo 'node deploy-app.mjs --execute'", "git status", "git -C /tmp --version",
+    'echo "DROP TABLE example;"', "/bin/zsh -lc 'echo \"kubectl apply -f example.yml\"'"
+  ]) {
+    assert.equal(check(command), false, command);
+    assert.equal(check(agy(command), "agy"), false, command);
+    assert.equal(check("Run command: " + command, "codex"), false, command);
+    assert.equal(check("Run command (Codex): " + JSON.stringify({ command, reason: "Find DROP TABLE in notes" }), "codex"), false, command);
+  }
+  for (const command of [
+    "git --version && git push", "git pu\\\nsh", "git \\\n push", "kubectl ap\\\nply -f test.yaml",
+    "echo ok && argocd app sync demo", "echo $(git push)", "echo ok | kubectl apply -f -",
+    "echo 'DROP TABLE records' | sqlite3 demo.db", "mysql -e 'DROP TABLE records'", "kubectl delete pod test"
+  ]) {
+    assert.equal(check(command), true, command);
+    assert.equal(check(agy(command, "read only"), "agy"), true, command);
+    assert.equal(check("Run command (Codex): " + JSON.stringify({ command, reason: "example" }), "codex"), true, command);
+  }
+  assert.equal(check(agy("ls")), true);
+  assert.equal(check('acp.agy.unknown: {"CommandLine":"pwd","toolSummary":"DROP TABLE records"}', "agy"), true);
+  assert.equal(check('acp.agy.run_command: {"CommandLine":"pwd","command":"git push"}', "agy"), true);
+});
+
 test("long native ACP reviews include the full operation while ordinary command limits remain unchanged", async () => {
   const f = fixture();
   try {

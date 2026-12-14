@@ -5,11 +5,44 @@ export function isNativeAcpOperation(operation: string, engineId?: string): bool
   return !!engineId && operation.startsWith("acp." + engineId + ".");
 }
 
+function argv(command: string): string[] | undefined {
+  if (/[\r\n$\x60]/.test(command)) return;
+  try {
+    const tokens = parse(command);
+    return tokens.every((token): token is string => typeof token === "string") ? tokens : undefined;
+  } catch { return; }
+}
+
+export function simpleShellArgs(command: string): string[] | undefined {
+  const args = argv(command);
+  if (args?.length === 3 && /^\/(?:usr\/)?bin\/(?:ba|z|da)?sh$/.test(args[0]) && ["-c", "-lc"].includes(args[1]))
+    return argv(args[2]);
+  return args;
+}
+
+// Classify only a plain, standalone print as data. Pipelines, redirections,
+// expansions and compound commands still go through all command guards.
+function shellPolicyInputs(command: string): string[] {
+  const joined = /#|\\\\\r?\n/.test(command) ? command : command.replace(/\\\r?\n/g, "");
+  if (/\b(?:echo|printf)\b/.test(joined) && !/[()]/.test(joined)) {
+    const args = simpleShellArgs(joined);
+    if (args && (args[0] === "echo" || args[0] === "printf")) return [];
+  }
+  return [joined];
+}
+
 // Only native callbacks carry an engine identity. Keep the original operation
 // for review, equality, size limits and audit. Never infer a file write from
 // plain command text, an MCP tool name or an arbitrary "content" key.
 export function commandPolicyInputs(operation: string, nativeEngineId?: string): string[] {
-  if (!isNativeAcpOperation(operation, nativeEngineId)) return [operation];
+  if (nativeEngineId === "codex" && operation.startsWith("Run command (Codex): ")) {
+    try {
+      const { command } = JSON.parse(operation.slice("Run command (Codex): ".length));
+      if (typeof command === "string" && command.trim()) return shellPolicyInputs(command);
+    } catch { /* Unknown envelopes retain the full policy input. */ }
+  }
+  if (!isNativeAcpOperation(operation, nativeEngineId))
+    return shellPolicyInputs(nativeEngineId === "codex" ? operation.replace(/^Run command: /, "") : operation);
   const match = /^acp\.(agy|claude|opencode|dsh)\.(\w+): (\{.*\})$/s.exec(operation);
   if (!match) return [operation];
   let args: Record<string, unknown>;
@@ -28,9 +61,17 @@ export function commandPolicyInputs(operation: string, nativeEngineId?: string):
     || (tool === "opencode.edit" && file("filePath", ["oldString", "newString"], "replaceAll"))) {
     return [];
   }
-  // JSON quoting otherwise hides shell verbs (for example git push) from the CLI parser.
+  // Keep the full operation on the approval record. Only a recognized native
+  // shell request can separate presentation metadata from executable text.
+  if (tool === "agy.run_command" && typeof args.CommandLine === "string" && args.CommandLine.trim()
+    && Object.keys(args).every(key => ["CommandLine", "toolSummary", "BypassSandbox", "NotificationTimeoutSeconds",
+      "WaitMsBeforeAsync", "Cwd", "SafeToAutoRun"].includes(key))) return shellPolicyInputs(args.CommandLine);
+  if (["claude.Bash", "claude.run_command", "opencode.bash", "dsh.bash"].includes(tool)
+    && typeof args.command === "string" && args.command.trim()
+    && Object.keys(args).every(key => ["command", "description", "timeout", "workdir", "run_in_background"].includes(key)))
+    return shellPolicyInputs(args.command);
   const commands = [args.CommandLine, args.command].filter((value): value is string => typeof value === "string");
-  return [operation, ...commands];
+  return [operation, ...commands.flatMap(shellPolicyInputs)];
 }
 
 export function executesDeploymentScript(command: string): boolean {
@@ -61,6 +102,7 @@ function commandIndex(tokens: ParseEntry[], start: number, tool: Tool): number |
     if (token === "--") return typeof tokens[index + 1] === "string" ? index + 1 : null;
     if (!token.startsWith("-")) return token.includes("$") ? null : index;
     const option = token.split("=", 1)[0];
+    if (tool === "git" && ["--version", "-v", "--help", "-h"].includes(token)) return index;
     if (valueOptions[tool].has(option)) {
       if (!token.includes("=")) {
         if (typeof tokens[++index] !== "string") return null;
@@ -80,7 +122,7 @@ function commandIndex(tokens: ParseEntry[], start: number, tool: Tool): number |
 }
 
 export function requiresManualCliApproval(operation: string, depth = 0): boolean {
-  // Ambiguous line continuations are never eligible for an automatic grant.
+  // Ambiguous continuations (comments or escaped backslashes) remain manual.
   if (depth > 4 || /\\\r?\n/.test(operation)) return true;
   let tokens: ParseEntry[];
   try {

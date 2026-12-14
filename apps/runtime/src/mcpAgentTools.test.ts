@@ -504,17 +504,24 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
         await waitFor(() => starts > 0);
         finish();
         await waitFor(() => db.prepare("SELECT 1 FROM lark_messages WHERE id=2 AND codex_status NOT IN ('queued','running')").get());
+        const cardCount = mode === "automatic" ? 1 : 2;
+        await waitFor(() => { runtime.tickPlugins(); return cards.length === cardCount; });
+        assert.equal(answers.size, 7);
+        assert.match(cards.at(-1)!, /委托任务追加审批/);
+        assert.doesNotMatch(cards.at(-1)!, /approve-turn|secret_table/);
+        const action = mode === "automatic" ? "reject" : "approve";
+        assert.equal((await runtime.app.inject({ method: "POST", headers: auth, url: "/v1/approvals/" + approvalId + "/" + action })).statusCode, 200);
         await waitFor(() => { runtime.tickPlugins(); return answers.size === 8; });
-        assert.deepEqual([...answers.values()], [...Array(7).fill(true), false]);
+        assert.deepEqual([...answers.values()], [...Array(7).fill(true), action === "approve"]);
         if (mode === "automatic") {
           const body = await waitFor(() => {
             runtime.tickPlugins();
             return db.prepare("SELECT body FROM lark_orchestration_outbox WHERE id IN (SELECT id FROM lark_orchestration_jobs)").pluck().get() as string;
           });
-          assert.match(body, /执行命令时被系统策略拦截/);
-          assert.doesNotMatch(body, /secret_table|DROP TABLE|审批人明确拒绝/);
+          assert.match(body, /执行命令时审批人明确拒绝/);
+          assert.doesNotMatch(body, /secret_table|DROP TABLE|系统策略拦截/);
         }
-        assert.equal(cards.length, mode === "automatic" ? 0 : 1);
+        assert.equal(cards.length, cardCount);
         assert.equal(reviews, mode === "disabled" ? 0 : mode === "other-workspace" ? 2 : 1);
       }
       assert.equal(starts, mode === "rejected" ? 0 : 1);

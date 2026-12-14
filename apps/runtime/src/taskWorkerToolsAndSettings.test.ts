@@ -231,6 +231,7 @@ test("delegated Worker shares one turn decision after the foreground ends: " + s
   const cards: { id: number; operation: string; allowPlanApproval?: boolean; wholeTask?: boolean }[] = [];
   let reviews = 0;
   const decisions: boolean[] = [];
+  let parallelPermission: boolean | undefined;
   const withdrawn = new AbortController();
   let resume!: () => void;
   const pause = new Promise<void>(resolve => { resume = resolve; });
@@ -241,10 +242,14 @@ test("delegated Worker shares one turn decision after the foreground ends: " + s
       return {
         id: "worker-session",
         async run(_text, signal) {
+          if (decision === "reject" || decision === "expire") {
+            void authorizeNative!({ engineId: "codex", text: "Request additional permissions", cwd: dir }, signal, () => true)
+              .then(allow => { parallelPermission = allow; });
+          }
           for (const operation of [...(decision === "approve-turn" ? ["withdraw"] : []), "one", "two", "three"]) {
             if (operation === "two") {
               if (decision === "automatic") {
-                for (const text of ["Run command: git push", "Modify workspace files", "Request additional permissions"]) {
+                for (const text of ["Run command: git push", "Modify workspace files", "Request additional permissions", "Run command: git push"]) {
                   decisions.push(await authorizeNative!({ engineId: "codex", text, cwd: dir }, signal, () => true));
                 }
               }
@@ -331,7 +336,7 @@ test("delegated Worker shares one turn decision after the foreground ends: " + s
     assert.equal(runtime.store.approval(stale)?.status, "failed");
   }
   if (decision !== "automatic") {
-    const id = await card(decision === "approve-turn" ? 1 : 0, "one");
+    const id = await card(1, "one");
     runtime.expireApprovals();
     assert.equal(runtime.store.approval(id)?.status, "pending");
     assert.equal((await click(id, "approve-turn", "ou_requester")).ok, false);
@@ -347,16 +352,53 @@ test("delegated Worker shares one turn decision after the foreground ends: " + s
       if (decision === "approve-turn") assert.equal(runtime.store.approval(id)?.approval_scope, "turn");
       else assert.equal(runtime.store.approval(id)?.status, "rejected");
     }
+    if (decision === "reject" || decision === "expire") {
+      assert.equal(cards[0].operation, "Request additional permissions");
+      assert.equal(cards[0].allowPlanApproval, false);
+      assert.equal((await click(cards[0].id)).ok, false);
+      await waitFor(() => parallelPermission === false, "pending permission survived a denied turn");
+    }
   }
-  const firstCount = decision === "approve-turn" ? 2 : decision === "automatic" ? 4 : 1;
+  const onceCard = async (index: number, text: string) => {
+    await waitFor(() => cards.length > index, "missing supplemental approval for " + text);
+    const item = cards[index]!;
+    assert.equal(item.operation, text);
+    assert.equal(item.allowPlanApproval, false);
+    assert.equal(item.wholeTask, false);
+    runtime.expireApprovals();
+    assert.equal(runtime.store.approval(item.id)?.status, "pending");
+    assert.equal((await click(item.id, "approve-turn")).ok, false);
+    return item.id;
+  };
+  if (decision === "automatic") {
+    const push = await onceCard(0, "Run command: git push");
+    assert.deepEqual(decisions, [true]);
+    assert.equal((await click(push, "approve", "ou_requester")).ok, false);
+    assert.equal((await click(push)).ok, true);
+    assert.equal((await click(push)).ok, false);
+    assert.equal(runtime.store.approval(push)?.approval_scope, "once");
+    const files = await onceCard(1, "Modify workspace files");
+    assert.equal((await click(files, "reject")).ok, true);
+    const permissions = await onceCard(2, "Request additional permissions");
+    assert.equal((await click(permissions)).ok, true);
+    const repeat = await onceCard(3, "Run command: git push");
+    db.prepare("UPDATE lark_capability_approvals SET expires_at=? WHERE id=?").run(new Date(0).toISOString(), repeat);
+    assert.equal((await click(repeat)).ok, false);
+    assert.equal(runtime.store.approval(repeat)?.status, "expired");
+  }
+  const firstCount = decision === "approve-turn" ? 2 : decision === "automatic" ? 5 : 1;
   await waitFor(() => decisions.length === firstCount, "missing first Worker decision");
   await runtime.app.close();
   runtime.stop();
   runtime = startRuntime();
   resume();
+  if (scenario === "read-only") {
+    const extra = await onceCard(2, "Run command: python3 batch.py --execute");
+    assert.equal((await click(extra, "reject")).ok, true);
+  }
   await waitFor(() => decisions.length === firstCount + 2, "Worker did not receive all native decisions");
   assert.deepEqual(decisions, decision === "approve-turn" ? [false, true, scenario !== "read-only", true]
-    : decision === "automatic" ? [true, false, false, false, true, true] : [false, false, false]);
+    : decision === "automatic" ? [true, true, false, true, false, true, true] : [false, false, false]);
   assert.equal(reviews, decision === "automatic" ? 1 : 0);
-  assert.equal(cards.length, decision === "approve-turn" ? 2 : decision === "automatic" ? 0 : 1);
+  assert.equal(cards.length, scenario === "read-only" ? 3 : decision === "automatic" ? 4 : 2);
 });

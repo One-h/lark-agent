@@ -259,16 +259,17 @@ function describeCodexApprovalRequest(request: CodexAppServerRequest): string {
   if (request.method === "item/commandExecution/requestApproval") {
     const command = typeof params.command === "string" && params.command.trim() ? params.command.trim()
       : Array.isArray(params.command) ? params.command.filter((part): part is string => typeof part === "string").join(" ") : "";
-    const reason = typeof params.reason === "string" && params.reason.trim() ? ` (${params.reason.trim()})` : "";
-    return command ? `Run command: ${command}${reason}` : `Run command${reason}`;
+    if (params.additionalPermissions && typeof params.additionalPermissions === "object")
+      return "Request additional permissions: " + JSON.stringify({ command, permissions: params.additionalPermissions, reason: params.reason });
+    return "Run command (Codex): " + JSON.stringify({ command, reason: params.reason });
   }
   if (request.method === "item/fileChange/requestApproval") {
     const reason = typeof params.reason === "string" && params.reason.trim() ? `: ${params.reason.trim()}` : "";
-    return `Modify workspace files${reason}`;
+    const root = typeof params.grantRoot === "string" ? " " + JSON.stringify({ grantRoot: params.grantRoot }) : "";
+    return `Modify workspace files${root}${reason}`;
   }
   if (request.method === "item/permissions/requestApproval") {
-    const reason = typeof params.reason === "string" && params.reason.trim() ? `: ${params.reason.trim()}` : "";
-    return `Request additional permissions${reason}`;
+    return "Request additional permissions: " + JSON.stringify({ permissions: params.permissions, reason: params.reason });
   }
   return request.method;
 }
@@ -384,12 +385,14 @@ function codexSession(client: CodexAppServerClient, id: string, cwd: string, mod
       const params = (request.params ?? {}) as { threadId?: unknown; turnId?: unknown; permissions?: unknown };
       if (params.threadId !== id) return false;
       if (current.turnId && typeof params.turnId === "string" && params.turnId !== current.turnId) return false;
-      const stillCurrent = () => !current.terminal && !current.signal.aborted && !disconnected();
+      const stillCurrent = () => !current.terminal && !current.signal.aborted && !disconnected()
+        && (!current.turnId || typeof params.turnId !== "string" || params.turnId === current.turnId);
       const text = describeCodexApprovalRequest(request);
       void authorizeNative({ engineId: "codex", text, cwd }, current.signal, stillCurrent)
         .catch(() => false)
         .then(allow => {
           if (disconnected()) return;
+          allow = allow && stillCurrent();
           if (request.method === "item/permissions/requestApproval") {
             client.respondToRequest(request.id, { permissions: allow && params.permissions && typeof params.permissions === "object" ? params.permissions : {} });
           } else {
