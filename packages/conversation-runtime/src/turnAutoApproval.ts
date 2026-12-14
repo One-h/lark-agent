@@ -3,7 +3,7 @@ import path from "node:path";
 import { config, appSettingValue, db, nowIso, validLarkCodexModel } from "./context.js";
 import { defaultTurnApprovalPrompt, reviewTurnWithCodex, wholeTaskIntent } from "./turnApprovalReviewer.js";
 import { queueTurnAutoApprovalNotification } from "./turnApprovalNotifications.js";
-import { requiresManualCliApproval } from "./approvalCommands.js";
+import { commandPolicyInputs, requiresManualCliApproval } from "./approvalCommands.js";
 import { loadApprovalDirectQuote, loadApprovalTaskContext, type ApprovalTaskContext } from "./approvalTaskContext.js";
 import { approvalPlanSummary, clearApprovalPlan, currentApprovalPlan, currentApprovalPlanGrant, reviewLimit,
   operationIsDeclaredRemoteWrite, planCoversOperation, type ApprovalOperationKind, type ApprovalPlan } from "./approvalPlan.js";
@@ -43,6 +43,7 @@ export type TurnApprovalInput = {
   originalMessage: string; operation: string; cwd: string | null;
   operationIntent?: string | null;
   operationKind?: ApprovalOperationKind;
+  nativeEngineId?: string;
   approvalPlan?: ApprovalPlan;
   directQuote?: string;
   taskContext?: ApprovalTaskContext;
@@ -130,8 +131,8 @@ export function approvalTask(message: string, dataSources: readonly string[] = [
 }
 
 export function requiresManualTurnApproval(input: TurnApprovalInput): boolean {
-  return requiresManualCliApproval(input.operation)
-    || /\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+table|truncate\s+table)\b/i.test(input.operation);
+  return commandPolicyInputs(input.operation, input.nativeEngineId).some(text => requiresManualCliApproval(text)
+    || /\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+table|truncate\s+table)\b/i.test(text));
 }
 
 function requiresModelScopeReview(message: string): boolean {
@@ -180,7 +181,7 @@ function deploymentWrite(operation: string): boolean {
 }
 
 function outsideAutomaticOperationScope(input: TurnApprovalInput, task: ApprovalTask | null): boolean {
-  const isDeployment = deploymentWrite(input.operation);
+  const isDeployment = commandPolicyInputs(input.operation, input.nativeEngineId).some(deploymentWrite);
   return requiresManualTurnApproval(input) || input.operation.length > reviewLimit(input.operation)
     || (isDeployment && task !== null && !deploymentOperationMatchesTask(task, input.operation))
     || (operationIsDeclaredRemoteWrite(input.approvalPlan, input)
@@ -283,7 +284,7 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
     }
     const approvePlan = judged.decision === "approve_turn" && plan && planCoversOperation(plan, reviewedInput)
       && judged.approvedSteps?.length === plan.steps.length && plan.steps.every((_, i) => judged.approvedSteps!.includes(i + 1))
-      && plan.steps.every(step => !outsideAutomaticOperationScope({ ...reviewedInput, operation: step.operation,
+      && plan.steps.every(step => !outsideAutomaticOperationScope({ ...reviewedInput, operation: step.operation, nativeEngineId: undefined,
         operationKind: step.kind, cwd: step.cwd }, reviewedTask));
     return finish({ approved: judged.decision !== "manual", source: "model", reason: judged.reason.slice(0, 300),
       ...(approvePlan ? { scope: "plan" as const, plan } : { scope: "once" as const }) }, judged.usage);

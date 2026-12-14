@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
+import { LarkApprovalError } from "@lark-agent/conversation-runtime";
 import { TaskOrchestration, type TaskEngineHost, type TaskOrigin } from "./taskOrchestration.js";
 import { progressForQuestion, updatedProgress } from "./taskProgress.js";
 import { TaskArtifacts } from "./taskArtifacts.js";
@@ -14,11 +15,12 @@ import { registerTaskOrchestrationReadRoutes } from "./taskOrchestrationReadRout
 const engines = ["codex", "claude", "dsh", "opencode", "agy"];
 const origin: TaskOrigin = { messageId: 1, chatId: "chat", senderId: "requester", trusted: true, policy: "policy" };
 type Native = {
-  engineId: string; status: { state: string; sessionId?: string; result?: { status: string; text: string } };
+  engineId: string; status: { state: string; diagnostic?: unknown; sessionId?: string; result?: { status: string; text: string } };
   inputs: { id: string; state: string }[]; approvals: { id: string; operation?: { engineId: string; text: string; cwd: string } }[];
 };
 
-function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boolean; artifacts?: boolean; handoffProgress?: string[] } = {}) {
+function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boolean; artifacts?: boolean; handoffProgress?: string[]; issues?: string[];
+  approve?: () => Promise<boolean> } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "lark-task-orchestration-"));
   const db = new Database(path.join(dir, "test.sqlite"));
   const starts: Record<string, unknown>[] = [];
@@ -60,7 +62,7 @@ function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boo
           if (loseSteer) throw new Error("lost steer response");
           result = { state: steeringState };
           break;
-        case "answerApproval": answers.push(request); native.get(id)!.approvals = []; break;
+        case "answerApproval": answers.push(request); native.get(id)!.approvals = []; result = { accepted: true }; break;
         case "acknowledge": result = { acknowledged: true }; break;
         default: throw new Error("unexpected call");
       }
@@ -68,7 +70,11 @@ function fixture(t: { after(fn: () => void): void }, options: { concurrent?: boo
     }
   };
   const mount = () => new TaskOrchestration({ db, host, workspace: () => dir, allows: () => allowed,
-    handoffProgress: (_message, _turn, _engine, state) => { options.handoffProgress?.push(state); },
+    authorizeOperation: options.approve,
+    handoffProgress: (_message, _turn, _engine, state, _work, issue) => {
+      options.handoffProgress?.push(state);
+      if (issue) options.issues?.push(issue);
+    },
     ...(options.concurrent ? { concurrency: { global: 2, perEngine: 1 } } : {}),
     ...(options.artifacts ? { artifacts } : {}),
     send: (id, text) => { targets.push(id); sent.push(text); return { receipt: sendReceipt }; },
@@ -136,6 +142,83 @@ test("worker progress stops when the original delivery authorization changes", a
   await tick(f);
   assert.deepEqual(progress, []);
   assert.deepEqual(f.sent, []);
+});
+
+test("a confirmed policy block survives restart and overrides an incorrect native user denial", async t => {
+  const issues: string[] = [];
+  const f = fixture(t, { issues, approve: async () => { throw new LarkApprovalError("blocked"); } });
+  await f.service.command({ ...origin, trusted: false, turnId: "foreground" },
+    { ...dispatch, delivery: "worker_only", worker: { engine: "agy" } }, approved);
+  await tick(f);
+  const snapshot = f.native.get(String(f.starts[0].id))!;
+  snapshot.approvals.push({ id: "tool", operation: { engineId: "agy", cwd: f.dir,
+    text: 'acp.agy.write_file: {"Path":"secret.txt","Content":"private"}' } });
+  await tick(f);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.answers[0].allow, false);
+  f.restart();
+  f.finish(0, "Result: blocked\nuser denied permission for secret.txt, private stderr");
+  await tick(f, 2);
+  assert.match(issues[0], /修改文件时被系统策略拦截/);
+  assert.equal(f.sent[0], issues[0]);
+  assert.equal(f.db.prepare("SELECT result FROM lark_orchestration_jobs").pluck().get(), "Result: blocked\n" + issues[0]);
+  assert.doesNotMatch(f.sent[0], /secret|private|user denied|人工拒绝/);
+});
+
+test("an approved retry clears the denial before a later empty result", async t => {
+  let calls = 0;
+  const f = fixture(t, { approve: async () => {
+    if (!calls++) throw new LarkApprovalError("expired");
+    return true;
+  } });
+  await f.service.command({ ...origin, trusted: false, turnId: "foreground" },
+    { ...dispatch, delivery: "worker_only", worker: { engine: "agy" } }, approved);
+  await tick(f);
+  const snapshot = f.native.get(String(f.starts[0].id))!;
+  for (const id of ["first", "second"]) {
+    snapshot.approvals.push({ id, operation: { engineId: "agy", cwd: f.dir, text: "tool" } });
+    await tick(f);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(f.answers.map(a => a.allow), [false, true]);
+  f.finish(0, "");
+  await tick(f, 2);
+  assert.match(f.sent[0], /未返回结果正文/);
+  assert.doesNotMatch(f.sent[0], /审批/);
+});
+
+test("blocked Worker uses safe engine diagnostics in both reply and restored progress", async t => {
+  const issues: string[] = [];
+  const f = fixture(t, { issues });
+  await f.service.command({ ...origin, turnId: "foreground" }, { ...dispatch, delivery: "worker_only", worker: { engine: "agy" } }, approved);
+  await tick(f);
+  const snapshot = f.native.get(String(f.starts[0].id))!;
+  snapshot.status = { state: "failed", diagnostic: { stage: "prompt", code: "quota", message: "private-provider-body" } };
+  await tick(f, 2);
+  assert.match(issues[0], /额度或频率受限/);
+  assert.ok(f.sent[0].includes(issues[0]));
+  assert.doesNotMatch(f.sent[0], /private-provider-body/);
+  f.restart();
+  await tick(f);
+  assert.equal(issues.at(-1), issues[0]);
+  assert.equal(f.sent.length, 1);
+});
+
+test("an empty Worker result is distinct from cancellation and a reported blocker", async t => {
+  const issues: string[] = [];
+  const f = fixture(t, { issues });
+  for (const [index, text] of ["   ", "Result: blocked\n需要补充样本。", "cancelled"].entries()) {
+    await f.service.command({ ...origin, messageId: 1 + index, turnId: "turn-" + index }, { ...dispatch, delivery: "worker_only" }, approved);
+    await tick(f);
+    f.finish(index, text);
+    if (text === "cancelled") f.native.get(String(f.starts[index].id))!.status.result = { status: "cancelled", text: "private" };
+    await tick(f, 2);
+    assert.ok(f.sent[index].includes(issues.at(-1)!));
+    assert.doesNotMatch(f.sent[index], /private|审批人/);
+  }
+  assert.match(f.sent[0], /未返回结果正文/);
+  assert.match(f.sent[1], /需要补充样本/);
+  assert.match(f.sent[2], /已取消/);
 });
 
 test("the worker card distinguishes unconfirmed delivery and a later receipt without resending", async t => {

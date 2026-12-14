@@ -9,6 +9,7 @@ import { configureConversationRuntime, setAppSettingValue } from "./context.js";
 import { approvalTask, configuredTurnAutoApprovalDataSources, deploymentOperationMatchesTask, configureTurnApprovalReviewer, decideTurnAutoApproval, finishLarkTurnAutoApproval, humanApprovalHistory, requiresManualTurnApproval, reviewLarkTurnAutoApproval, type TurnApprovalInput, type TurnApprovalReviewer } from "./turnAutoApproval.js";
 import { defaultTurnApprovalPrompt, parseTurnApprovalDecision, turnApprovalModelPrompt, turnApprovalThreadInstructions } from "./turnApprovalReviewer.js";
 import { applyPlanAuthorization, currentApprovalPlanGrant, declareApprovalPlan, parseApprovalPlan } from "./approvalPlan.js";
+import { isProtectedTurnWrite } from "./wholeTurnScope.js";
 import { matchesLarkExecutionApprovalTurn, shouldReuseLarkTurnApproval } from "./responder.js";
 
 function fixture() {
@@ -20,6 +21,34 @@ function fixture() {
 
 const input: TurnApprovalInput = { messageId: 100, turnId: "turn-new", senderId: "ou_sender",
   originalMessage: "https://git.example.com/team/repo/pulls/23 please review", operation: "node scripts/record-task.mjs review", cwd: "/tmp/workspace" };
+
+test("native document text stays visible to review without triggering command guards", async () => {
+  const f = fixture();
+  try {
+    const args = { Path: "/tmp/plan.md", Content: "禁止执行 DROP TABLE。示例 git push 和 kubectl apply --execute", Overwrite: false };
+    const operation = "acp.agy.write_file: " + JSON.stringify(args);
+    const request = { ...input, nativeEngineId: "agy", operationKind: "capability" as const, operation, wholeTask: true };
+    const result = await decideTurnAutoApproval(request, { database: f.store.db, approverId: "ou_owner", enabled: true,
+      reviewer: async candidate => {
+        assert.equal(candidate.operation, operation);
+        return { decision: "approve_turn", reason: "fixture" };
+      } });
+    assert.equal(result.approved, true);
+    assert.equal(isProtectedTurnWrite(operation, "agy"), false);
+    assert.equal(requiresManualTurnApproval({ ...input, operation }), true);
+    assert.equal(requiresManualTurnApproval({ ...request, nativeEngineId: "claude" }), true);
+    for (const op of [
+      "acp.agy.write_file: " + JSON.stringify({ ...args, command: "git push" }),
+      "acp.agy.write_file: {broken DROP TABLE",
+      "acp.agy.mcp_write_file: " + JSON.stringify(args),
+      'acp.agy.run_command: {"CommandLine":"git push origin main"}',
+      'acp.agy.run_command: {"CommandLine":"DROP TABLE records"}',
+      "DROP TABLE records"
+    ]) assert.equal(requiresManualTurnApproval({ ...request, operation: op }), true, op);
+    assert.equal(isProtectedTurnWrite('acp.agy.run_command: {"CommandLine":"kubectl apply -f deployment.yml"}', "agy"), true);
+    assert.equal(requiresManualTurnApproval({ ...request, operation: 'acp.agy.run_command: {"CommandLine":"git status"}' }), false);
+  } finally { f.close(); }
+});
 
 test("long native ACP reviews include the full operation while ordinary command limits remain unchanged", async () => {
   const f = fixture();

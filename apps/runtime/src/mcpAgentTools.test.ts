@@ -421,7 +421,8 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
         } };
       }
     };
-    const engines = [{ id: "claude", models: [], restricted: true, trusted: true }];
+    const workerEngine = mode === "automatic" ? "agy" : "claude";
+    const engines = [{ id: workerEngine, models: [], restricted: true, trusted: true }];
     const runtime = createRuntime({ databasePath: path.join(root, "test.sqlite"), mode: "active", workspaceRoot: root,
       trustedSenderIds: [], approverId: "ou_owner", runtimeToken: "fixture-host-token", executionEngines: [engine],
       taskOrchestrationEnabled: true, taskOrchestrationChatIds: ["oc_fixture"],
@@ -431,14 +432,19 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
         if (request.method === "start") { starts++; return {} as T; }
         if (request.method === "attach") {
           const id = "op-" + answers.size;
-          return { engineId: "claude", status: { state: "active", sessionId: "worker" },
+          const operation = mode === "automatic" ? (answers.size === 7
+            ? 'acp.agy.run_command: {"CommandLine":"DROP TABLE secret_table"}'
+            : 'acp.agy.write_file: {"Content":"禁止执行 DROP TABLE 和 kubectl apply","Path":"plan.md","Overwrite":false}')
+            : answers.size === 7 ? "Request additional permissions" : 'acp.claude.run_command: {"command":"ls ' + id + '"}';
+          if (mode === "automatic" && answers.size === 8)
+            return { engineId: workerEngine, status: { state: "finished", sessionId: "worker", result: { status: "completed", text: "" } }, approvals: [] } as T;
+          return { engineId: workerEngine, status: { state: "active", sessionId: "worker" },
             approvals: answers.size >= 8 ? [] : [{ id, operation: {
-              engineId: "claude", cwd: mode === "other-workspace" ? other : root,
-              text: answers.size === 7 ? "Request additional permissions" : 'acp.claude.run_command: {"command":"ls ' + id + '"}' } }] } as T;
+              engineId: workerEngine, cwd: mode === "other-workspace" ? other : root, text: operation } }] } as T;
         }
         if (request.method === "answerApproval") {
           answers.set(String(request.requestId), request.allow === true);
-          return {} as T;
+          return { accepted: true } as T;
         }
         return null as T;
       } },
@@ -484,7 +490,7 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
       assert(token && secret);
       const response = await runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call",
         headers: { authorization: "Bearer " + secret }, payload: { tool: "lark_task_orchestration", contextToken: token,
-          input: { action: "dispatch", worker: { engine: "claude" }, workspace: mode === "other-workspace" ? other : root,
+          input: { action: "dispatch", worker: { engine: workerEngine }, workspace: mode === "other-workspace" ? other : root,
             delivery: "worker_only", goal } } });
       assert.equal(response.statusCode, 200, response.body);
       assert.equal(JSON.parse(response.json().text).status, mode === "rejected" ? "rejected" : "approved");
@@ -500,6 +506,14 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
         await waitFor(() => db.prepare("SELECT 1 FROM lark_messages WHERE id=2 AND codex_status NOT IN ('queued','running')").get());
         await waitFor(() => { runtime.tickPlugins(); return answers.size === 8; });
         assert.deepEqual([...answers.values()], [...Array(7).fill(true), false]);
+        if (mode === "automatic") {
+          const body = await waitFor(() => {
+            runtime.tickPlugins();
+            return db.prepare("SELECT body FROM lark_orchestration_outbox WHERE id IN (SELECT id FROM lark_orchestration_jobs)").pluck().get() as string;
+          });
+          assert.match(body, /执行命令时被系统策略拦截/);
+          assert.doesNotMatch(body, /secret_table|DROP TABLE|审批人明确拒绝/);
+        }
         assert.equal(cards.length, mode === "automatic" ? 0 : 1);
         assert.equal(reviews, mode === "disabled" ? 0 : mode === "other-workspace" ? 2 : 1);
       }

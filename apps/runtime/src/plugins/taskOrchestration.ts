@@ -3,7 +3,7 @@ import path from "node:path";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { unicodeSafePrefix } from "@lark-agent/adapter-codex-app-server";
-import type { ExecutionWorkSummary } from "@lark-agent/conversation-runtime";
+import { acpDiagnostic, formatAcpFailure, LarkApprovalError, sanitizeLarkReply, type ExecutionWorkSummary } from "@lark-agent/conversation-runtime";
 import type { LarkWorkerProgressState } from "@lark-agent/adapter-lark-cli";
 import { deliveredReport } from "./taskProgress.js";
 import { TaskArtifacts, type TaskArtifact } from "./taskArtifacts.js";
@@ -54,7 +54,7 @@ type Snapshot = {
   engineId: string;
   nativeIdentity?: { sessionId: string; turnId: string | null };
   sessionProof?: string;
-  status: { state: string; sessionId?: string | null; result?: { status: string; text?: string } };
+  status: { state: string; diagnostic?: unknown; sessionId?: string | null; result?: { status: string; text?: string } };
   approvals: { id: string; operation?: { engineId: string; text: string; cwd: string } }[];
   inputs?: { id: string; state: "accepted" | "notAccepted" | "uncertain" | "pending" }[];
 };
@@ -75,7 +75,7 @@ type Options = {
   defaultWorker?: () => { engine: string; model?: string | null };
   concurrency?: { global: number; perEngine: number } | (() => { global: number; perEngine: number });
   admissionNotice?: boolean;
-  handoffProgress?: (messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState, work?: ExecutionWorkSummary) => void;
+  handoffProgress?: (messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState, work?: ExecutionWorkSummary, reason?: string) => void;
   allows: (origin: TaskOrigin, operation: "execute" | "deliver") => boolean;
   onJobEnd?: (jobId: string) => void;
   authorizeOperation?: (
@@ -142,6 +142,21 @@ function formatArtifactErrorReason(error: unknown): string {
   if (message.includes("Git artifact") || message.includes("commit")) return "Git 提交未在工作区仓库中找到";
   if (message.includes("changed while freezing")) return "冻结期间文件发生变化";
   return "产物校验未通过";
+}
+
+// Only send fixed descriptions of the operation and decision, never native
+// errors, tool arguments, command lines or file paths.
+function approvalIssue(text: string, error?: unknown): string {
+  const action = /^acp\.\w+\.(?:write_file|write_to_file|write|edit): /i.test(text) || text.startsWith("Modify workspace files")
+    ? "修改文件" : /^acp\.\w+\.(?:run_command|bash|shell): /i.test(text) || text.startsWith("Run command")
+      ? "执行命令" : text.startsWith("Request additional permissions") ? "申请额外权限" : "调用工具";
+  const status = error instanceof LarkApprovalError ? error.status : "failed";
+  return action + "时" + ({
+    blocked: "被系统策略拦截，操作超出本轮授权范围。",
+    rejected: "审批人明确拒绝了申请。",
+    expired: "审批超时，未收到审批决定。",
+    failed: "未能确认有效授权。"
+  })[status];
 }
 
 const uncertaintyMessages = {
@@ -238,7 +253,7 @@ export class TaskOrchestration {
           rework_used: "INTEGER NOT NULL DEFAULT 0", worker_proof: "TEXT", uncertainty_reason: "TEXT" },
         lark_orchestration_jobs: { task_revision: "INTEGER NOT NULL DEFAULT 1", contract_revision: "INTEGER NOT NULL DEFAULT 1",
           review_revision: "INTEGER NOT NULL DEFAULT 0", resume_session: "TEXT", clarification: "INTEGER NOT NULL DEFAULT 0", workspace: "TEXT",
-          native_session_id: "TEXT", native_turn_id: "TEXT", resume_proof: "TEXT" },
+          native_session_id: "TEXT", native_turn_id: "TEXT", resume_proof: "TEXT", worker_issue: "TEXT" },
         lark_orchestration_outbox: { reply_source_id: "INTEGER", artifact_id: "TEXT", artifact_name: "TEXT", file_key: "TEXT" }
       };
       for (const [table, columns] of Object.entries(migrations)) {
@@ -349,7 +364,10 @@ export class TaskOrchestration {
         : delivery.some(row => ["sending", "uploading", "invalid_artifact"].includes(row.state) || row.state === "sent")
           ? "worker_delivery_unknown" : "worker_delivering";
     }
-    try { this.options.handoffProgress(task.message_id, spec.handoffTurnId, spec.worker.engine, state, work); }
+    const reason = state === "worker_blocked" ? this.db.prepare(`SELECT worker_issue FROM lark_orchestration_jobs
+      WHERE task_id=? AND kind='worker' AND state IN ('completed','failed') ORDER BY rowid DESC LIMIT 1`)
+      .pluck().get(taskId) as string | undefined : undefined;
+    try { this.options.handoffProgress(task.message_id, spec.handoffTurnId, spec.worker.engine, state, work, reason); }
     catch (error) { this.options.report(error); }
   }
   private sameOwner(task: Task, origin: TaskOrigin): boolean {
@@ -655,7 +673,13 @@ export class TaskOrchestration {
     }
   }
 
-  private finish(job: Job, state: "completed" | "failed" | Uncertainty, sessionId: string | null, text?: string, proof?: string, work?: ExecutionWorkSummary) {
+  private workerIssue(job: Job, issue: string | null) {
+    this.db.prepare("UPDATE lark_orchestration_jobs SET worker_issue=? WHERE id=? AND kind='worker'").run(issue, job.id);
+  }
+
+  private finish(job: Job, state: "completed" | "failed" | Uncertainty, snapshot?: Snapshot) {
+    const status = snapshot?.status, sessionId = status?.sessionId ?? null;
+    const text = status?.result?.text, proof = snapshot?.sessionProof;
     let output = resultLine(text ?? "", "result");
     let artifacts: TaskArtifact[] = [];
     let artifactError: string | null = null;
@@ -669,6 +693,13 @@ export class TaskOrchestration {
       } catch (error) { this.options.report(error); artifactError = formatArtifactErrorReason(error); }
     }
     this.db.transaction(() => {
+      const noResult = state !== "completed" || (!output.body && !artifacts.length) || artifactError !== null;
+      const approval = job.kind === "worker" && (noResult || output.label === "blocked")
+        ? this.db.prepare("SELECT worker_issue FROM lark_orchestration_jobs WHERE id=? AND state='submitted'").pluck().get(job.id) as string | null : null;
+      // Some providers describe every permission cancellation as a user denial.
+      // Store the same confirmed decision we deliver to the requester.
+      if (job.kind === "worker" && output.label === "blocked" && !noResult)
+        output.body = approval ?? sanitizeLarkReply(output.body, false, [job.workspace ?? this.options.workspace()]);
       const result = job.kind === "worker" && output.label && !artifactError ? "Result: " + output.label + "\n" + output.body : text ?? null;
       const uncertain = state !== "completed" && state !== "failed";
       if (!this.db.prepare("UPDATE lark_orchestration_jobs SET state=?,session_id=?,result=?,needs_ack=? WHERE id=? AND state='submitted'")
@@ -705,11 +736,18 @@ export class TaskOrchestration {
       }
       if (sessionId) this.db.prepare("UPDATE lark_orchestration_tasks SET worker_session=?,worker_proof=? WHERE id=?")
         .run(sessionId, proof ?? null, task.id);
-      if (state !== "completed" || !text || artifactError) {
+      if (noResult) {
+        const diagnostic = acpDiagnostic(status?.diagnostic);
+        const reason = artifactError ? "产物引用无法验证（" + artifactError + "），未交付或送审。"
+          : diagnostic ? formatAcpFailure(diagnostic)
+          : status?.result?.status === "cancelled" ? "引擎已取消本轮执行。"
+          : state === "failed" ? "引擎执行失败，未返回具体错误。"
+          : output.label === "blocked" ? "Worker 报告受阻，但未说明原因。"
+          : "引擎已结束本轮执行，但未返回结果正文或产物。";
+        const issue = approval && !artifactError ? "最近一次工具审批中，" + approval + reason : reason;
+        this.workerIssue(job, issue);
         this.setStatus(task.id, "blocked");
-        if (visible) this.notify(job.id, task.id, this.resultSource(job), "任务 " + task.id + (artifactError
-          ? ` 的产物引用无法验证（${artifactError}），未交付或送审。`
-          : " 未得到可交付的结果。不会自动重跑。"));
+        if (visible) this.notify(job.id, task.id, this.resultSource(job), "任务 " + task.id + " 未完成。" + issue + "不会自动重跑。");
         return;
       }
       const pending = this.db.prepare("SELECT state FROM lark_orchestration_jobs WHERE parent_id=? AND state IN ('steering','uncertain') LIMIT 1")
@@ -729,6 +767,11 @@ export class TaskOrchestration {
         } else if (visible) this.notify(job.id, task.id, this.resultSource(job), "任务 " + task.id + " 尚未明确提交验收。已记录原回复，不会将它算作通过。\n" + output.body);
         return;
       }
+      if (output.label === "blocked") {
+        // A follow-up may belong to a topic under the original chat.
+        this.workerIssue(job, approval ?? (this.resultSource(job) === task.message_id
+          ? unicodeSafePrefix(output.body.split(/\r?\n/, 1)[0], 140) : "Worker 在跟进消息中报告受阻，请查看对应回复。"));
+      } else this.workerIssue(job, null);
       for (const item of artifacts) this.db.prepare("INSERT INTO lark_orchestration_artifacts VALUES(?,?,?,?,?)")
         .run(job.id, item.name, item.checksum, item.bytes, item.commit);
       this.db.prepare("UPDATE lark_orchestration_tasks SET current_result=?,task_revision=task_revision+1,status=? WHERE id=?")
@@ -736,12 +779,11 @@ export class TaskOrchestration {
       const current = this.task(task.id);
       if (this.spec(current).reviewer && output.label === "deliver" && (output.body || artifacts.length)
         && this.options.allows(taskOrigin(task), "execute")) this.queueReview(current, this.resultSource(job), job.id, output.body);
-      else if (visible && (output.body || artifacts.length || this.spec(current).delivery === "worker_only"))
-        this.publishResult(job.id, task, this.resultSource(job), job.id, this.spec(current).delivery === "worker_only"
-          ? output.body || (artifacts.length ? "" : "Worker 未返回可交付的结果。") : "任务 " + task.id + "\n" + output.body);
+      else if (visible) this.publishResult(job.id, task, this.resultSource(job), job.id,
+        this.spec(current).delivery === "worker_only" ? output.body : "任务 " + task.id + "\n" + output.body);
     })();
     this.options.onJobEnd?.(job.id);
-    this.reportHandoff(job.task_id, work);
+    this.reportHandoff(job.task_id, snapshot?.work);
   }
 
   activeWorkerToolContext(token: string, deriveToken: (generation: string, jobId: string) => string): {
@@ -860,22 +902,29 @@ export class TaskOrchestration {
           if (!snapshot || snapshot.engineId !== (JSON.parse(job.route) as Route).engine
             || snapshot.status.state === "acknowledged") {
             this.finish(job, !snapshot ? "engine_snapshot_missing" : snapshot.status.state === "acknowledged"
-              ? "engine_receipt_unavailable" : "engine_snapshot_mismatch", null);
+              ? "engine_receipt_unavailable" : "engine_snapshot_mismatch");
             continue;
           }
           for (const pending of snapshot.approvals) {
             if (this.pendingApprovals.has(pending.id)) continue;
-            if (!this.options.authorizeOperation || !pending.operation) {
-              await this.options.host.call({ method: "answerApproval", ...ref, requestId: pending.id, allow: false }, signal);
+            const stillSubmitted = () => Boolean(this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'")
+              .get(job.id, ref.generation));
+            const answer = async (allow: boolean, error?: unknown) => {
+              const response = await this.options.host.call<{ accepted: boolean }>(
+                { method: "answerApproval", ...ref, requestId: pending.id, allow }, signal);
+              // A withdrawn request must not explain a later empty turn.
+              if (!signal.aborted && response?.accepted && job.kind === "worker" && stillSubmitted())
+                this.workerIssue(job, allow ? null : approvalIssue(pending.operation?.text ?? "", error));
+            };
+            if (!this.options.authorizeOperation || !pending.operation || pending.operation.engineId !== snapshot.engineId) {
+              await answer(false);
               if (signal.aborted) return;
               continue;
             }
             this.pendingApprovals.add(pending.id);
             const origin = taskOrigin(task);
             const stillCurrent = () => !this.lifetime.signal.aborted
-              && Boolean(this.db.prepare("SELECT 1 FROM lark_orchestration_jobs WHERE id=? AND generation=? AND state='submitted'")
-                .get(job.id, ref.generation))
-              && this.options.allows(origin, "execute");
+              && stillSubmitted() && this.options.allows(origin, "execute");
             const confirmWorkerRequest = job.kind === "worker" ? async () => {
               if (!stillCurrent()) return false;
               const active = await this.options.host.call<Snapshot | null>({ method: "attach", ...ref, afterSequence: 0 }, signal);
@@ -884,12 +933,8 @@ export class TaskOrchestration {
             } : undefined;
             void this.options.authorizeOperation(origin, job.id, { id: pending.id, ...pending.operation },
               signal, stillCurrent, confirmWorkerRequest)
-              .catch(() => false)
-              .then(async allow => {
-                if (stillCurrent()) {
-                  await this.options.host.call({ method: "answerApproval", ...ref, requestId: pending.id, allow }, this.lifetime.signal);
-                }
-              })
+              .then(allow => stillCurrent() ? answer(allow) : undefined,
+                error => stillCurrent() ? answer(false, error) : undefined)
               .catch(() => {})
               .finally(() => { this.pendingApprovals.delete(pending.id); });
           }
@@ -899,8 +944,8 @@ export class TaskOrchestration {
               .run(snapshot.nativeIdentity?.sessionId ?? status.sessionId, snapshot.nativeIdentity?.turnId ?? null, job.id);
           if (["finished", "failed"].includes(status.state)) {
             this.reconcileFollowUp(job, snapshot);
-            const completed = status.result?.status === "completed";
-            this.finish(job, completed ? "completed" : "failed", status.sessionId ?? null, status.result?.text, snapshot.sessionProof, snapshot.work);
+            const completed = status.state === "finished" && status.result?.status === "completed";
+            this.finish(job, completed ? "completed" : "failed", snapshot);
             await this.acknowledge(job, signal);
           } else {
             this.reportHandoff(job.task_id, snapshot.work && { ...snapshot.work, waitingApproval: snapshot.approvals.length > 0 });
@@ -911,7 +956,7 @@ export class TaskOrchestration {
           this.options.report(error);
           try {
             const host = await this.options.host.call<{ generation: string }>({ method: "status" }, signal);
-            if (!signal.aborted && host.generation !== job.generation) this.finish(job, "engine_host_generation_changed", null);
+            if (!signal.aborted && host.generation !== job.generation) this.finish(job, "engine_host_generation_changed");
           } catch { /* Connection failure alone does not prove loss of the original run. */ }
         }
       }
@@ -963,8 +1008,10 @@ export class TaskOrchestration {
           this.options.report(error);
           this.db.prepare("UPDATE lark_orchestration_jobs SET state='failed' WHERE id=? AND state='queued'").run(job.id);
           this.setStatus(task.id, job.kind === "reviewer" ? "awaiting_review" : "blocked");
+          const reason = prompt.length > 24_000 ? "任务输入超过 24,000 字符，未启动该回合。" : "无法准备输入或读取产物，未启动该回合。";
+          this.workerIssue(job, reason);
           if (this.options.allows(taskOrigin(task), "deliver"))
-            this.notify(job.id + ":artifact", task.id, job.source_id, `任务 ${task.id} 无法准备输入或读取产物，未启动该回合。`);
+            this.notify(job.id + ":artifact", task.id, job.source_id, "任务 " + task.id + " " + reason);
           this.reportHandoff(task.id);
           continue;
         }
@@ -989,8 +1036,10 @@ export class TaskOrchestration {
             this.db.transaction(() => {
               this.db.prepare("UPDATE lark_orchestration_jobs SET state='failed' WHERE id=? AND state='submitted'").run(job.id);
               this.setStatus(task.id, job.kind === "reviewer" ? "awaiting_review" : "blocked");
+              const reason = "引擎无法确认原会话、工作区或执行权限，未启动。";
+              this.workerIssue(job, reason);
               if (this.options.allows(taskOrigin(task), "deliver"))
-                this.notify(job.id + ":policy", task.id, job.source_id, "任务 " + task.id + " 的引擎无法确认原会话、工作区或执行权限，未启动。");
+                this.notify(job.id + ":policy", task.id, job.source_id, "任务 " + task.id + " " + reason);
             })();
             this.reportHandoff(task.id);
             continue;

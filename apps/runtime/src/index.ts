@@ -327,7 +327,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       const input: TurnApprovalInput = {
         messageId: origin.messageId, turnId: jobId, senderId: origin.senderId,
         originalMessage: taskSource(origin.messageId)?.content ?? "", operation: request.text,
-        operationKind: "command", cwd: request.cwd
+        operationKind: "command", nativeEngineId: request.engineId, cwd: request.cwd
       };
       // A reviewer has no Worker control channel and cannot borrow a dispatch grant.
       if (!confirmWorkerRequest) {
@@ -532,7 +532,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   };
   const checkWorkerReuse = (input: TurnApprovalInput, source: "automatic" | "manual") => {
     if ((source === "automatic" && input.operation.startsWith("Modify workspace files")) ||
-      requiresManualTurnApproval(input) || isProtectedTurnWrite(input.operation)) throw new LarkApprovalError("blocked");
+      requiresManualTurnApproval(input) || isProtectedTurnWrite(input.operation, input.nativeEngineId)) throw new LarkApprovalError("blocked");
   };
   // Recover only an actual whole-turn decision for this exact Worker input.
   // Once-only cards from older versions and approvals for other jobs cannot qualify.
@@ -790,7 +790,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     };
     assertActive();
     const input: TurnApprovalInput = { messageId, turnId, senderId: source.sender_id, originalMessage: source.content ?? "",
-      operation: operation.text, operationKind: "capability", cwd: operation.cwd, retainedRequestId };
+      operation: operation.text, operationKind: "capability", nativeEngineId: operation.engineId, cwd: operation.cwd, retainedRequestId };
     const approval = await authorizeTurnOperation(input, { required: true, allowModelReview: true,
       display: operation.text, sessionId: source.codex_session_id, signal, assertActive, stillCurrent });
     assertActive();

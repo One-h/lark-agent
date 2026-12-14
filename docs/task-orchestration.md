@@ -56,6 +56,20 @@ to a runtime that does not understand the new column.
 
 Use the task tool's list action to obtain the current revision before a write. Concurrent changes, stale approval and old review callbacks are fenced by their versions. An old command with the same input can be read back without submitting it again.
 
+## Blocked workers
+
+The runtime keeps the complete native request for approval. Command checks exclude
+the contents of recognized ACP file writes and edits only when the engine and
+argument shape match. Shell commands still undergo command checks, including
+commands that write files. Unknown tools retain the full request checks.
+
+When a Worker stops without a deliverable, the reply and the handoff card show
+the available reason. The runtime records a denied tool request only after the
+engine host accepts the decision. A later accepted approval clears that hint.
+Engine diagnostics, cancellation, empty output and artifact validation failures
+are reported separately. Raw provider errors and approval arguments stay off
+the card. A blocked Worker is never retried automatically.
+
 ## Unconfirmed execution
 
 When `list` reports `uncertain`, read `reason`, `message`, `canFollowUp`, `canRetry` and `suggestedAction`.

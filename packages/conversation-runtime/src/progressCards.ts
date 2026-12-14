@@ -50,7 +50,7 @@ function elapsed(start: string, now: string): string {
   return (seconds >= 60 ? Math.floor(seconds / 60) + " 分 " : "") + seconds % 60 + " 秒";
 }
 
-export function queueLarkWorkerHandoffProgress(messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState = "worker_queued", work?: ExecutionWorkSummary): boolean {
+export function queueLarkWorkerHandoffProgress(messageId: number, turnId: string, engine: string, state: LarkWorkerProgressState = "worker_queued", work?: ExecutionWorkSummary, reason?: string): boolean {
   const source = db.prepare(`SELECT m.id,m.message_id,m.sender_type,m.chat_type,COALESCE(e.session_id,m.codex_session_id) AS session_id
     FROM lark_messages m LEFT JOIN lark_topic_engine_runs e ON e.lark_message_id=m.id
     WHERE m.id=? AND COALESCE(e.turn_id,m.codex_turn_id)=?`).get(messageId, turnId) as (ProgressSource & { session_id?: string }) | undefined;
@@ -78,7 +78,7 @@ export function queueLarkWorkerHandoffProgress(messageId: number, turnId: string
   if (state !== "worker_queued") {
     const stage = work?.waitingApproval ? "等待授权" : work?.stage ? stepLabels[work.stage] : "处理中";
     const text = (state === "worker_running" ? "当前阶段：" + stage + " · " : "") + "委托耗时 " + elapsed(handoff.at, now);
-    shown.push({ id: workerStageKey, at: now, text });
+    shown.push({ id: workerStageKey, at: now, text: state === "worker_blocked" && reason ? text + " · " + reason : text });
     if (work) shown.push({ id: workerStepsKey, at: now, text: workerSteps(work) });
     else if (previousSteps) shown.push(previousSteps);
   }

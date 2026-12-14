@@ -81,6 +81,20 @@ test("worker progress edits one card, retains elapsed time across reconnects and
   } finally { await f.close(); }
 });
 
+test("Worker failure reason appears on the card and clears on a new handoff", async () => {
+  const f = fixture();
+  try {
+    f.queue("正在安排任务");
+    await drainLarkProgressCards();
+    queueLarkWorkerHandoffProgress(1, "turn-one", "agy", "worker_blocked", { completed: { read: 2 } }, "审批超时");
+    await drainLarkProgressCards();
+    const card = JSON.stringify(buildLarkProgressCard(f.updates.at(-1)!));
+    assert.match(card, /Worker 未完成.*审批超时.*已完成 2 个工具步骤/);
+    queueLarkWorkerHandoffProgress(1, "turn-one", "agy", "worker_queued");
+    assert.doesNotMatch(f.row().entries_json, /审批超时/);
+  } finally { await f.close(); }
+});
+
 test("progress uses one message, coalesces edits, never marks the question sent, and seals its final state", async () => {
   const f = fixture(); try {
     f.queue("first"); await drainLarkProgressCards();

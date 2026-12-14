@@ -1,6 +1,34 @@
 import path from "node:path";
 import { parse, type ParseEntry } from "shell-quote";
 
+// Only native callbacks carry an engine identity. Keep the original operation
+// for review, equality, size limits and audit. Never infer a file write from
+// plain command text, an MCP tool name or an arbitrary "content" key.
+export function commandPolicyInputs(operation: string, nativeEngineId?: string): string[] {
+  if (!nativeEngineId || !operation.startsWith("acp." + nativeEngineId + ".")) return [operation];
+  const match = /^acp\.(agy|claude|opencode|dsh)\.(\w+): (\{.*\})$/s.exec(operation);
+  if (!match) return [operation];
+  let args: Record<string, unknown>;
+  try { args = JSON.parse(match[3]); } catch { return [operation]; }
+  const tool = match[1] + "." + match[2];
+  const file = (pathKey: string, bodyKeys: string[], flag?: string) =>
+    typeof args[pathKey] === "string" && !!args[pathKey].trim()
+    && bodyKeys.every(key => typeof args[key] === "string")
+    && Object.keys(args).every(key => key === pathKey || bodyKeys.includes(key)
+      || (key === flag && typeof args[key] === "boolean"));
+  if ((tool === "agy.write_file" && file("Path", ["Content"], "Overwrite"))
+    || (tool === "agy.write_to_file" && file("TargetFile", ["CodeContent"], "Overwrite"))
+    || (["claude.Write", "dsh.write", "agy.write_to_file", "opencode.edit"].includes(tool) && file("file_path", ["content"]))
+    || (tool === "claude.Edit" && file("file_path", ["old_string", "new_string"], "replace_all"))
+    || (tool === "opencode.write" && file("filePath", ["content"]))
+    || (tool === "opencode.edit" && file("filePath", ["oldString", "newString"], "replaceAll"))) {
+    return [];
+  }
+  // JSON quoting otherwise hides shell verbs (for example git push) from the CLI parser.
+  const commands = [args.CommandLine, args.command].filter((value): value is string => typeof value === "string");
+  return [operation, ...commands];
+}
+
 type Tool = "git" | "kubectl" | "argocd";
 
 const valueOptions: Record<Tool, ReadonlySet<string>> = {
