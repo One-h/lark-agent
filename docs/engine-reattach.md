@@ -4,15 +4,23 @@ This mode is disabled by default. The existing stdio paths are unchanged unless
 an operator selects a private independent engine host. Only one Lark runtime
 may open the database. Keep the engine host running across Lark restarts.
 
-Send SIGTERM only to the verified Lark runtime process for a graceful handoff.
+## Runtime hot restart
+
+Send SIGTERM directly to the verified Lark runtime process. Active turns,
+owner assists and background jobs do not need to finish before signaling it.
 Its shutdown drains local turns and in-flight submissions, but detaches
 already journaled turns owned by an independent engine. Do not restart the
 engine hosts or stop the whole process tree during a hot handoff.
+Once the old process exits, start the replacement in the same tmux session.
+Verify the listener port, health, readiness and the original host generation.
+Check that hosted work reattached or finished under its original turn IDs.
 
-Before planned maintenance, wait for `activeTurns`, `activeOwnerAssists` and
+## Engine Host maintenance
+
+Before a planned Engine Host restart, wait for `activeTurns`, `activeOwnerAssists` and
 `activeTaskJobs` in the runtime's `/v1/health` to reach zero. Background jobs
-can outlive the conversation that dispatched them. For a separate engine-host
-upgrade, also check `unacknowledgedTurns` in the private host status. The
+can outlive the conversation that dispatched them. Also check
+`unacknowledgedTurns` in the private host status. The
 host defers SIGINT and SIGTERM while work or receipts remain. Keep the runtime
 connected so it can collect results, then signal the host again when idle and
 verify it exited before starting a replacement. Killing a tmux session or

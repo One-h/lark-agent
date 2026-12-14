@@ -75,5 +75,6 @@ These rules apply to the entire repository.
 ## Service Lifecycle
 
 - Use one managed tmux session for this checkout on loopback port `4780`; reuse an existing checkout session, or use `lark-agent-runtime` / `LARK_AGENT_TMUX_SESSION` for a new install.
-- Do not start additional runtime instances against the same database. Before restarting, wait for active turns to finish and verify the session, port, and `/v1/health` afterward.
-- Also wait for `/v1/health` `activeOwnerAssists` to reach zero before a restart; private notifications and draft confirmation may still be in flight after a native turn ends.
+- For a hot restart (热重启), send `SIGTERM` directly to the verified Runtime PID. Keep the independent Engine Host and its sessions running. Do not wait for `activeTurns`, `activeOwnerAssists`, or `activeTaskJobs` to reach zero or request extra confirmation because they are active.
+- Let the Runtime drain local work and exit before starting its replacement in the same tmux session. Only one Runtime may open the database. Verify the session, port, `/v1/health`, `/v1/readiness`, and reattachment of in-flight hosted work afterward.
+- An Engine Host restart is a separate operation. Follow the [host maintenance procedure](docs/engine-reattach.md#engine-host-maintenance) only when that operation is requested.
