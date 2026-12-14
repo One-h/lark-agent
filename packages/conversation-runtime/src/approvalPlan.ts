@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type Database from "better-sqlite3";
+import { isNativeAcpOperation } from "./approvalCommands.js";
 import { redactReplyValues } from "./replySanitization.js";
 
 export const approvalPlanToolName = "lark_approval_plan";
 export const maxReviewedOperationChars = 8_000;
-// Keep the entire native request, including its serialized argument envelope, below the CLI parser limit.
-export const maxAcpOperationChars = 32_000;
-export const reviewLimit = (operation: string) =>
-  /^acp\.[a-z][a-z0-9-]{0,39}\.[A-Za-z][A-Za-z0-9_.-]{0,99}: \{/.test(operation) ? maxAcpOperationChars : maxReviewedOperationChars;
+// The ACP transport has already accepted the whole message. Review the exact
+// serialized operation that will be matched at permission time.
+export const reviewLimit = ({ operation, nativeEngineId }: { operation: string; nativeEngineId?: string }) =>
+  isNativeAcpOperation(operation, nativeEngineId) ? operation.length : maxReviewedOperationChars;
 export type ApprovalOperationKind = "command" | "capability";
 export type ApprovalPlanStep = {
   intent: string;

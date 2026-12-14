@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { createConnection } from "node:net";
 import path from "node:path";
 import { z } from "zod";
+import { isNativeAcpOperation } from "./approvalCommands.js";
 import { validLarkCodexModel } from "./context.js";
 import type { ExecutionEngine } from "./executionEngines.js";
 import { engineImageBytes, larkExecutionPolicy } from "./executionEngines.js";
@@ -156,6 +157,10 @@ export async function listenRetainedExecutionHost(options: {
       if (call.generation !== hostGeneration) return send(409, { error: "execution host generation changed" });
       if (call.method === "attach") {
         const snapshot = turns.attach(call.id, call.afterSequence);
+        // A pending ACP operation can exceed the ordinary snapshot budget even
+        // before the second round of JSON escaping on this private socket.
+        if (snapshot?.approvals.some(({ operation }) => isNativeAcpOperation(operation.text, operation.engineId)))
+          res.setHeader("x-lark-acp-approval", "1");
         const nativeIdentity = nativeIdentities.get(call.id);
         const foregroundLarkToolsActive = snapshot?.status.state === "active" && foregroundTurns.has(call.id);
         const taskScope = taskScopes.get(call.id);

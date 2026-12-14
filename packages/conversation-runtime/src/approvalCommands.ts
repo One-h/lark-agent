@@ -1,11 +1,15 @@
 import path from "node:path";
 import { parse, type ParseEntry } from "shell-quote";
 
+export function isNativeAcpOperation(operation: string, engineId?: string): boolean {
+  return !!engineId && operation.startsWith("acp." + engineId + ".");
+}
+
 // Only native callbacks carry an engine identity. Keep the original operation
 // for review, equality, size limits and audit. Never infer a file write from
 // plain command text, an MCP tool name or an arbitrary "content" key.
 export function commandPolicyInputs(operation: string, nativeEngineId?: string): string[] {
-  if (!nativeEngineId || !operation.startsWith("acp." + nativeEngineId + ".")) return [operation];
+  if (!isNativeAcpOperation(operation, nativeEngineId)) return [operation];
   const match = /^acp\.(agy|claude|opencode|dsh)\.(\w+): (\{.*\})$/s.exec(operation);
   if (!match) return [operation];
   let args: Record<string, unknown>;
@@ -73,7 +77,7 @@ function commandIndex(tokens: ParseEntry[], start: number, tool: Tool): number |
 
 export function requiresManualCliApproval(operation: string, depth = 0): boolean {
   // Ambiguous line continuations are never eligible for an automatic grant.
-  if (depth > 4 || operation.length > 32_768 || /\\\r?\n/.test(operation)) return true;
+  if (depth > 4 || /\\\r?\n/.test(operation)) return true;
   let tokens: ParseEntry[];
   try {
     tokens = parse(operation, (name) => `$${name}`);

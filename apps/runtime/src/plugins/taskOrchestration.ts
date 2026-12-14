@@ -103,7 +103,6 @@ const workerScope = "Check existing task and business records first. Do not inve
 const workerPrompt = (spec: Contract) => [
   "You are the delegated worker. Follow the workspace instructions and the authorized request.",
   "Use the relevant skills. Decide whether to continue or wrap up; do not delegate further.",
-  "Keep ACP tool requests under 32,000 characters including JSON. For larger scripts, use an authorized script file with small edits and a short invocation. Keep normal approval checks.",
   "When delivering an artifact, start the final reply with a line containing Result: deliver.",
   "When no more work is needed, start it with Result: done and explain. If blocked, use Result: blocked.",
   "Keep the remaining text as the user-facing result, including evidence and any immutable artifact references.",

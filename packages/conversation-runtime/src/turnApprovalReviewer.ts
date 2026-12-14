@@ -43,7 +43,7 @@ export function turnApprovalModelPrompt(input: TurnApprovalInput, history: Appro
       : "仅审核本轮限定只读排查，不批准写入、部署或额外权限。" } : {}),
     operationIntent: reviewContextText(input.operationIntent, 500),
     currentOperationIntent: reviewContextText(input.operationIntent, 500),
-    firstOperation: unicodeSafePrefix(input.operation, reviewLimit(input.operation)),
+    firstOperation: unicodeSafePrefix(input.operation, reviewLimit(input)),
     cwd: input.cwd,
     taskContext: input.taskContext ?? [],
     history: history.slice(0, 3).map((entry) => ({

@@ -3,7 +3,7 @@ import path from "node:path";
 import { config, appSettingValue, db, nowIso, validLarkCodexModel } from "./context.js";
 import { defaultTurnApprovalPrompt, reviewTurnWithCodex, wholeTaskIntent } from "./turnApprovalReviewer.js";
 import { queueTurnAutoApprovalNotification } from "./turnApprovalNotifications.js";
-import { commandPolicyInputs, requiresManualCliApproval } from "./approvalCommands.js";
+import { commandPolicyInputs, isNativeAcpOperation, requiresManualCliApproval } from "./approvalCommands.js";
 import { loadApprovalDirectQuote, loadApprovalTaskContext, type ApprovalTaskContext } from "./approvalTaskContext.js";
 import { approvalPlanSummary, clearApprovalPlan, currentApprovalPlan, currentApprovalPlanGrant, reviewLimit,
   operationIsDeclaredRemoteWrite, planCoversOperation, type ApprovalOperationKind, type ApprovalPlan } from "./approvalPlan.js";
@@ -131,6 +131,7 @@ export function approvalTask(message: string, dataSources: readonly string[] = [
 }
 
 export function requiresManualTurnApproval(input: TurnApprovalInput): boolean {
+  if (input.operation.length > 32_768 && !isNativeAcpOperation(input.operation, input.nativeEngineId)) return true;
   return commandPolicyInputs(input.operation, input.nativeEngineId).some(text => requiresManualCliApproval(text)
     || /\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+table|truncate\s+table)\b/i.test(text));
 }
@@ -182,7 +183,7 @@ function deploymentWrite(operation: string): boolean {
 
 function outsideAutomaticOperationScope(input: TurnApprovalInput, task: ApprovalTask | null): boolean {
   const isDeployment = commandPolicyInputs(input.operation, input.nativeEngineId).some(deploymentWrite);
-  return requiresManualTurnApproval(input) || input.operation.length > reviewLimit(input.operation)
+  return requiresManualTurnApproval(input) || input.operation.length > reviewLimit(input)
     || (isDeployment && task !== null && !deploymentOperationMatchesTask(task, input.operation))
     || (operationIsDeclaredRemoteWrite(input.approvalPlan, input)
       && !(isDeployment && task?.type === "deployment" && deploymentOperationMatchesTask(task, input.operation)));
@@ -236,7 +237,7 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
         reviewedTask?.type ?? null, reviewedTask?.target ?? null, reviewedInput.cwd, reviewedInput.wholeTask ? "turn" : result.scope ?? "once",
         reviewedInput.approvalPlan ? approvalPlanSummary(reviewedInput.approvalPlan) : null,
         reviewedInput.operationIntent ? redactReplyValues(reviewedInput.operationIntent.slice(0, 240), []) : result.taskIntent ? "整轮任务意图：" + result.taskIntent : null,
-        redactReplyValues(reviewedInput.operation.slice(0, reviewLimit(reviewedInput.operation)), []), reviewId);
+        redactReplyValues(reviewedInput.operation.slice(0, reviewLimit(reviewedInput)), []), reviewId);
     return { ...result, reviewId, reviewedPlan: reviewedInput.approvalPlan, ...(recheckedInput ? { recheckedInput } : {}) };
   };
   if (outsideAutomaticOperationScope(input, task)) {

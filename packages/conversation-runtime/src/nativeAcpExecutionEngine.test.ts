@@ -17,7 +17,7 @@ const update=fields=>send({method:'session/update',params:{sessionId,update:{too
 let promptId, scenario, outcomes=[];
 function request(id) {
  const toolName=scenario==='sticker-search'?'mcp_lark_stickers_search':scenario==='wrong-name'?'shell':'write';
- const rawInput=scenario==='wrong-arguments'?{...input,content:'unreviewed content'}:input;
+ const rawInput=scenario==='wrong-arguments'||scenario==='long-mismatch'?{...input,content:input.content+'-changed'}:input;
  send({id,method:'session/request_permission',params:{sessionId,toolCall:{toolCallId,name:toolName,title:input.path,kind:'edit',status:'in_progress',rawInput},options}});
 }
 createInterface({input:process.stdin}).on('line',line=>{
@@ -52,8 +52,8 @@ createInterface({input:process.stdin}).on('line',line=>{
 async function exercise(scenario: string, authorize: ExecutionNativeApproval, mcpServers?: Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }>) {
   const directory = await mkdtemp(path.join(tmpdir(), "native-acp-approval-"));
   const launcher = path.join(directory, "ordinary.cjs"), restrictedLauncher = path.join(directory, "restricted.cjs");
-  const fixture = scenario === "long" || scenario === "over-limit"
-    ? fakeAgent.replace("'approved content'", "'x'.repeat(" + (scenario === "long" ? 10_534 : 32_000) + ")+'-end'")
+  const fixture = scenario === "long" || scenario === "long-mismatch"
+    ? fakeAgent.replace("'approved content'", "'x'.repeat(300_000)+'-end'")
     : fakeAgent;
   const source = "#!" + process.execPath + "\n" + fixture;
   await Promise.all([writeFile(launcher, source, { mode: 0o700 }), writeFile(restrictedLauncher, source, { mode: 0o700 })]);
@@ -73,12 +73,12 @@ async function exercise(scenario: string, authorize: ExecutionNativeApproval, mc
 const selected = { outcome: "selected", optionId: "once" };
 const cancelled = { outcome: "cancelled" };
 
-test("long ACP operations reach approval intact and oversized requests never authorize a prefix", async () => {
+test("long ACP operations reach approval intact and a changed suffix invalidates the request", async () => {
   const approved: string[] = [];
   const check: ExecutionNativeApproval = async operation => { approved.push(operation.text); return true; };
   assert.deepEqual(await exercise("long", check), [selected]);
-  assert.ok(approved[0].includes("x".repeat(10_534) + "-end"));
-  assert.deepEqual(await exercise("over-limit", check), [cancelled]);
+  assert.ok(approved[0].includes("x".repeat(300_000) + "-end"));
+  assert.deepEqual(await exercise("long-mismatch", check), [cancelled]);
   assert.equal(approved.length, 1);
 });
 

@@ -50,11 +50,12 @@ export class RetainedExecutionClient {
         ...(input.method === "status" || input.method === "start" ? { agent: false as const } : {}),
         headers: { authorization: `Bearer ${this.config.token}`, "content-type": "application/json",
           ...(Array.isArray(input.images) ? { "x-lark-input-images": "1" } : {}), "content-length": Buffer.byteLength(payload) } }, response => {
+        const acpApproval = input.method === "attach" && response.headers["x-lark-acp-approval"] === "1";
         const chunks: Buffer[] = [];
         let length = 0;
         response.on("data", (chunk: Buffer) => {
           length += chunk.length;
-          if (length > 2_000_000) response.destroy(new Error("Engine host response is too large"));
+          if (!acpApproval && length > 2_000_000) response.destroy(new Error("Engine host response is too large"));
           else chunks.push(chunk);
         });
         response.on("error", reject);

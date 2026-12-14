@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { AcpExecutionError, agyFailureNotice, classifyAcpError, type AcpFailure } from "./acpFailure.js";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type LoadSessionResponse, type NewSessionResponse, type PromptResponse, type ResumeSessionResponse, type SetSessionConfigOptionResponse, type ToolKind } from "@agentclientprotocol/sdk";
-import { maxAcpOperationChars } from "./approvalPlan.js";
 import { builtinAcpDialects, createGenericAcpDialect, type AcpDialect } from "./acpDialects.js";
 import { unavailableEngineImages, type AdapterCapabilities, type AdapterCapabilityModes, type EngineImage, type EngineModelOption, type ExecutionEngine, type ExecutionEngineEvent, type ExecutionReasoningEffort, type ExecutionWorkStage, type LarkExecutionPolicy } from "./executionEngines.js";
 import { normalizeReasoningEffort, reasoningEffortPromptDirective, stageUniversalImages } from "./universalCapabilities.js";
@@ -102,7 +101,7 @@ function permissionOperation(engineId: string, tool: PermissionTool, knownName?:
     || typeof tool.rawInput !== "object" || Array.isArray(tool.rawInput)) return;
   try {
     const text = `acp.${engineId}.${name}: ${JSON.stringify(orderedJson(tool.rawInput))}`;
-    return text.length <= maxAcpOperationChars ? { name, text } : undefined;
+    return { name, text };
   } catch { return; }
 }
 

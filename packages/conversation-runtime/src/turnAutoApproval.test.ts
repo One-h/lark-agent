@@ -25,7 +25,7 @@ const input: TurnApprovalInput = { messageId: 100, turnId: "turn-new", senderId:
 test("native document text stays visible to review without triggering command guards", async () => {
   const f = fixture();
   try {
-    const args = { Path: "/tmp/plan.md", Content: "禁止执行 DROP TABLE。示例 git push 和 kubectl apply --execute", Overwrite: false };
+    const args = { Path: "/tmp/plan.md", Content: "正文".repeat(20_000) + "禁止执行 DROP TABLE。示例 git push 和 kubectl apply --execute", Overwrite: false };
     const operation = "acp.agy.write_file: " + JSON.stringify(args);
     const request = { ...input, nativeEngineId: "agy", operationKind: "capability" as const, operation, wholeTask: true };
     const result = await decideTurnAutoApproval(request, { database: f.store.db, approverId: "ou_owner", enabled: true,
@@ -53,7 +53,7 @@ test("native document text stays visible to review without triggering command gu
 test("long native ACP reviews include the full operation while ordinary command limits remain unchanged", async () => {
   const f = fixture();
   try {
-    const operation = "acp.agy.run_command: " + JSON.stringify({ CommandLine: "x".repeat(10_500) + "-tail" });
+    const operation = "acp.agy.run_command: " + JSON.stringify({ CommandLine: "echo " + "x".repeat(50_000) + "-tail" });
     let calls = 0;
     const reviewer: TurnApprovalReviewer = async candidate => {
       calls++;
@@ -61,7 +61,10 @@ test("long native ACP reviews include the full operation while ordinary command 
       return { decision: "approve_turn", reason: "fixture" };
     };
     const options = { database: f.store.db, approverId: "ou_owner", enabled: true, reviewer };
-    const result = await decideTurnAutoApproval({ ...input, operation, operationKind: "capability", wholeTask: true }, options);
+    const request = { ...input, operation, nativeEngineId: "agy", operationKind: "command" as const, wholeTask: true };
+    assert.equal(requiresManualTurnApproval({ ...request, operation: operation.replace("-tail", "; git push origin main") }), true);
+    assert.equal(requiresManualTurnApproval({ ...request, nativeEngineId: undefined }), true);
+    const result = await decideTurnAutoApproval(request, options);
     assert.equal(result.approved, true);
     assert.equal(f.store.db.prepare("SELECT reviewed_operation FROM lark_turn_auto_reviews WHERE id=?").pluck().get(result.reviewId), operation);
     assert.equal((await decideTurnAutoApproval({ ...input, operation: "x".repeat(8_001), operationKind: "command" }, options)).approved, false);

@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExecutionEngine, ExecutionTurnResult } from "./executionEngines.js";
-import type { NativeAcpEngineId } from "./nativeAcpExecutionEngine.js";
+import { createNativeAcpExecutionEngine, type NativeAcpEngineId } from "./nativeAcpExecutionEngine.js";
 import { RetainedExecutionClient } from "./retainedExecutionClient.js";
 import { listenRetainedExecutionHost } from "./retainedExecutionHost.js";
 import type { RetainedExecutionTurns, RetainedInputStatus } from "./retainedExecutionTurns.js";
@@ -36,8 +36,14 @@ createInterface({input:process.stdin}).on("line", line => {
   if (method === "session/new") result(id,{sessionId,modes:{currentModeId:"default",availableModes:[{id:"default",name:"Default"}]}});
   if (method === "session/prompt") {
     assert.equal(promptId, undefined);
-    assert.equal(params.prompt[0].text, "fixture");
-    assert.deepEqual(params.prompt[1], {type:"image",mimeType:"image/png",data:"iVBORw0KGgo="});
+    if (params.prompt[0].text === "large-write") {
+      tool.title = "write_file";
+      tool.kind = "edit";
+      tool.rawInput = {Content:"文".repeat(700_000)+"-end", Path:"/tmp/fixture.py"};
+    } else {
+      assert.equal(params.prompt[0].text, "fixture");
+      assert.deepEqual(params.prompt[1], {type:"image",mimeType:"image/png",data:"iVBORw0KGgo="});
+    }
     promptId = id;
     update({sessionUpdate:"tool_call",...tool});
     write({id:999,method:"session/request_permission",params:{sessionId,toolCall:tool,
@@ -115,6 +121,32 @@ test("retained guidance respects trust, preserves full input without MCP and lea
   assert.match(restricted, /受限执行策略/);
   assert.doesNotMatch(restricted, /已通过可信校验|可直接使用本机工具/);
   assert.equal(await run(true, "reviewer"), "Only inspect the fixture");
+});
+
+test("AGY worker approvals larger than the ordinary snapshot budget survive reconnect and denial", async t => {
+  const root = mkdtempSync("/tmp/lark-large-acp-");
+  const config = { socketPath: path.join(root, "h.sock"), token: randomBytes(32).toString("hex"), engineIds: ["agy"] };
+  const engine = createNativeAcpExecutionEngine("agy", {
+    launcher: launcher(root, "agy", false), restrictedLauncher: launcher(root, "agy", true), models: []
+  });
+  const host = await listenRetainedExecutionHost({ ...config, workspace: root, engines: [engine] });
+  t.after(async () => { await host.close(); rmSync(root, { recursive: true, force: true }); });
+  const client = new RetainedExecutionClient(config);
+  const { generation } = await client.call<{ generation: string }>({ method: "status" });
+  const ref = { generation, id: randomUUID() };
+  await client.call({ ...ref, method: "start", engineId: "agy", lane: "task", taskId: randomUUID(),
+    trusted: false, model: null, sessionId: null, text: "large-write" });
+  const recovered = new RetainedExecutionClient(config);
+  const attach = () => recovered.call<Snapshot>({ ...ref, method: "attach", afterSequence: 0 });
+  const approval = await eventually(async () => (await attach()).approvals[0]);
+  const expected = "acp.agy.write_file: " + JSON.stringify({ Content: "文".repeat(700_000) + "-end", Path: "/tmp/fixture.py" });
+  assert.ok(approval.operation.text === expected);
+  await recovered.call({ ...ref, method: "answerApproval", requestId: approval.id, allow: false });
+  const result = await eventually(async () => {
+    const { status } = await attach();
+    return status.state === "finished" ? status.result : undefined;
+  });
+  assert.equal(result.status === "completed" && result.text, "not executed");
 });
 
 test("retained steering survives a new subscriber and settles before the terminal result", { timeout: 10_000 }, async () => {
