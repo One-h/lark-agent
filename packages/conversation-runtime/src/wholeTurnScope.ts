@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { commandPolicyInputs, executesDeploymentScript, simpleShellArgs } from "./approvalCommands.js";
+import { commandPolicyInputs, executesDeploymentScript, requiresManualCliApproval, simpleShellArgs } from "./approvalCommands.js";
 import type { ApprovalPlan } from "./approvalPlan.js";
 import { planCoversOperation } from "./approvalPlan.js";
 import type { TurnApprovalInput } from "./turnAutoApproval.js";
@@ -108,18 +108,48 @@ function readScope(command: string, cwd: string | null, botReadScope = false): s
   return bounded && scope.length > 2 ? JSON.stringify(scope) : undefined;
 }
 
-// Only named, bounded service reads may request an additional grant.
+// A shell envelope can carry permissions and execution context outside
+// the command string. Never drop those when comparing two reads.
+function separateNativeEffect(input: TurnApprovalInput) {
+  if (!input.nativeEngineId) return false;
+  const op = input.operation;
+  const codex = op.startsWith("Run command (Codex): ");
+  if (!codex && !op.startsWith("acp.")) return false;
+  if (codex ? input.nativeEngineId !== "codex" : !op.startsWith("acp." + input.nativeEngineId + ".")) return true;
+  const name = op.slice(0, op.indexOf(": "));
+  if (!codex && !/^acp\.(?:agy\.run_command|claude\.(?:Bash|run_command)|opencode\.bash|dsh\.bash|\w+\.(?:read_file|Read|read|Glob|Grep|list_dir))$/.test(name)) return true;
+  try {
+    const args = JSON.parse(op.slice(name.length + 2));
+    return [args.cwd, args.Cwd, args.workdir].some(value => value != null && value !== input.cwd)
+      || Boolean(args.BypassSandbox || args.run_in_background || args.permissions || args.additionalPermissions);
+  } catch { return true; }
+}
+
 function scopedCommand(input: TurnApprovalInput): string {
   if (!input.nativeEngineId) return input.operation;
+  if (separateNativeEffect(input)) return "";
   const commands = commandPolicyInputs(input.operation, input.nativeEngineId);
   return commands.length === 1 ? commands[0] : "";
 }
 
+// Compare two already reviewed reads without discarding the setup that
+// selected their environment. A setup is never proof that an operation is
+// safe: the complete compound command requires explicit read-only review.
+function readEvidence(command: string, cwd: string | null, limited: boolean) {
+  const direct = readScope(command, cwd, limited);
+  if (direct) return { key: direct, setup: "" };
+  if (!limited) return;
+  const setup = /^(?:(?:[A-Za-z_]\w*=[\w./-]+|export +[A-Za-z_]\w*|source +[\w./-]+(?: +[\w.-]+)*); *)+/.exec(command)?.[0];
+  if (!setup) return;
+  const key = readScope(command.slice(setup.length), cwd, true);
+  return key ? { key, setup } : undefined;
+}
+
 export function supplementalReadScope(input: TurnApprovalInput): string | undefined {
   if (!input.readOnlyWholeTask || input.operationKind !== "command") return;
-  const key = readScope(scopedCommand(input), input.cwd, true);
-  if (!key) return;
-  const parts = JSON.parse(key) as unknown[];
+  const evidence = readEvidence(scopedCommand(input), input.cwd, true);
+  if (!evidence) return;
+  const parts = JSON.parse(evidence.key) as unknown[];
   if (parts[0] === "kubectl") {
     const args = parts.slice(2).map(String);
     const target = args[0];
@@ -169,26 +199,40 @@ export function isProtectedTurnWrite(operation: string, nativeEngineId?: string,
     || /forge\.deploy\.production:|\bargocd\b.*\bapp\s+sync\b|\bkubectl\b.*\b(?:apply|patch|delete|edit|scale|rollout\s+restart)\b/i.test(text));
 }
 
+// Collaborative turns may ask for a read investigation, never a blanket
+// permission to edit files or change a deployment.
+export function requiresSeparateWriteApproval(input: TurnApprovalInput): boolean {
+  if (input.operationKind !== "command") return true;
+  if (/^(?:Modify workspace files|Request additional permissions)/.test(input.operation) || separateNativeEffect(input)) return true;
+  if (isProtectedTurnWrite(input.operation, input.nativeEngineId, true)) return true;
+  return commandPolicyInputs(input.operation, input.nativeEngineId).some(text => requiresManualCliApproval(text, 0, true));
+}
+
 /** An intent is not a permission to run unrecognized shell commands. The
  * precise declared steps remain usable if no semantic matcher is available. */
 export function wholeTurnScope(first: TurnApprovalInput, plan?: ApprovalPlan, readOnlyTask = false) {
   if (first.readOnlyWholeTask) plan = boundedReadApprovalPlan(plan);
   const initial = { operation: first.operation, cwd: first.cwd, kind: first.operationKind };
-  const reads = [initial, ...(plan?.steps.filter(step => step.effect === "read") ?? [])]
-    .flatMap(step => step.kind === "command" ? [{ key: readScope(step === initial ? scopedCommand(first) : step.operation, step.cwd, first.readOnlyWholeTask), cwd: step.cwd }] : [])
-    .filter(step => step.key !== undefined);
+  const reads = [initial, ...(plan?.steps.filter(step => step.effect === "read") ?? [])].flatMap(step => {
+    if (step.kind !== "command") return [];
+    const evidence = readEvidence(step === initial ? scopedCommand(first) : step.operation, step.cwd, !!first.readOnlyWholeTask);
+    return evidence ? [{ ...evidence, cwd: step.cwd }] : [];
+  });
   return (candidate: TurnApprovalInput, manual = false): boolean => {
     if (candidate.messageId !== first.messageId || candidate.senderId !== first.senderId || candidate.turnId !== first.turnId
       || candidate.originalMessage !== first.originalMessage || !candidate.operationKind) return false;
-    if (first.readOnlyWholeTask && (!candidate.readOnlyWholeTask || !hasWholeTurnReadScope(candidate))) return false;
+    if (first.readOnlyWholeTask && (!candidate.readOnlyWholeTask || candidate.cwd !== first.cwd
+      || candidate.nativeEngineId !== first.nativeEngineId || requiresSeparateWriteApproval(candidate))) return false;
     const remoteWrite = isProtectedTurnWrite(candidate.operation, candidate.nativeEngineId, readOnlyTask);
     if (readOnlyTask && (remoteWrite || plan?.steps.some(step => step.effect === "remote-write"
       && planCoversOperation({ ...plan, steps: [step] }, candidate)))) return false;
     if (manual && !remoteWrite && !first.readOnlyWholeTask && !candidate.readOnlyWholeTask) return true;
+    // An opaque operation can only match its own reviewed payload. A different
+    // operation needs a proven resource match or a new scope decision.
     if (candidate.operationKind === initial.kind && candidate.operation === initial.operation && candidate.cwd === initial.cwd) return true;
     if (plan && planCoversOperation(plan, candidate)) return true;
     if (candidate.operationKind !== "command") return false;
-    const key = readScope(scopedCommand(candidate), candidate.cwd, first.readOnlyWholeTask);
-    return key !== undefined && reads.some(step => step.key === key && step.cwd === candidate.cwd);
+    const evidence = readEvidence(scopedCommand(candidate), candidate.cwd, !!first.readOnlyWholeTask);
+    return !!evidence && reads.some(step => step.cwd === candidate.cwd && step.key === evidence.key && step.setup === evidence.setup);
   };
 }

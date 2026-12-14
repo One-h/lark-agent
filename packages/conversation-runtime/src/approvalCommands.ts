@@ -121,7 +121,7 @@ function commandIndex(tokens: ParseEntry[], start: number, tool: Tool): number |
   return null;
 }
 
-export function requiresManualCliApproval(operation: string, depth = 0): boolean {
+export function requiresManualCliApproval(operation: string, depth = 0, readOnly = false): boolean {
   // Ambiguous continuations (comments or escaped backslashes) remain manual.
   if (depth > 4 || /\\\r?\n/.test(operation)) return true;
   let tokens: ParseEntry[];
@@ -134,22 +134,24 @@ export function requiresManualCliApproval(operation: string, depth = 0): boolean
       // shell-quote treats the remainder after # as a comment, including later lines.
       if ("comment" in token) {
         const newline = /\r?\n/.exec(token.comment);
-        if (newline && requiresManualCliApproval(token.comment.slice(newline.index + newline[0].length), depth + 1)) return true;
+        if (newline && requiresManualCliApproval(token.comment.slice(newline.index + newline[0].length), depth + 1, readOnly)) return true;
       }
+      if (readOnly && "op" in token && typeof token.op === "string" && token.op.includes(">")) return true;
       continue;
     }
     const executable = path.basename(word(token)!);
+    if (readOnly && /^(?:rm|mv|cp|touch|chmod|chown|tee|mkdir|rmdir|truncate|deploy)$/.test(executable)) return true;
     if (["sh", "bash", "zsh", "dash", "fish"].includes(executable)) {
       for (let argument = index + 1; argument < tokens.length; argument++) {
         const flag = word(tokens[argument]);
         if (flag === null) break;
         if (/^-[^-]*c/.test(flag) || flag === "--command") {
           const script = tokens[argument + 1];
-          if (typeof script !== "string" || requiresManualCliApproval(script, depth + 1)) return true;
+          if (typeof script !== "string" || requiresManualCliApproval(script, depth + 1, readOnly)) return true;
           break;
         }
         if (flag.startsWith("--command=")) {
-          if (requiresManualCliApproval(flag.slice("--command=".length), depth + 1)) return true;
+          if (requiresManualCliApproval(flag.slice("--command=".length), depth + 1, readOnly)) return true;
           break;
         }
       }
@@ -159,6 +161,8 @@ export function requiresManualCliApproval(operation: string, depth = 0): boolean
     const verbIndex = commandIndex(tokens, index + 1, tool);
     if (verbIndex === null) return true;
     const verb = word(tokens[verbIndex]);
+    if (readOnly && (tool === "git" && ["commit", "add", "restore", "checkout"].includes(String(verb))
+      || tool === "kubectl" && ["create", "replace", "set", "rollout", "annotate", "label", "patch", "apply", "scale"].includes(String(verb)))) return true;
     if (tool === "git" && ["push", "merge", "reset", "clean"].includes(String(verb))) return true;
     if (tool === "kubectl" && ["delete", "edit"].includes(String(verb))) return true;
     if (tool === "argocd" && verb === "app" && word(tokens[verbIndex + 1]) === "delete") return true;

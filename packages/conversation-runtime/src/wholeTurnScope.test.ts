@@ -72,3 +72,35 @@ test("managed observability reuse keeps exact source, service, namespace and saf
     assert.equal(boundedReadNamespace({ ...base, operation: "kubectl logs deploy/store -n infra --tail=30" }), "infra");
   } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });
+
+test("all five ACP envelopes reuse a verified target but preserve setup, cwd and permission boundaries", () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "lark-intent-"));
+  const dir = ".agents/skills/grafana-observability/scripts";
+  const loader = dir + "/lib/load-super-env.sh";
+  fs.mkdirSync(path.dirname(path.join(cwd, loader)), {recursive:true});
+  fs.writeFileSync(path.join(cwd,loader),"");
+  fs.writeFileSync(path.join(cwd,dir,"grafana_observe.py"),"");
+  try {
+    const setup = "CONFIG_DIR=/fixture; export CONFIG_DIR; source " + loader + " fixture; ";
+    const query = (filter:string, app="fixture") => "python3 " + dir + "/grafana_observe.py logs --uid demo --query '" +
+      '{namespace="test",app="' + app + '"} |= "' + filter + '"' + "' --since 10m --limit 10";
+    for (const [engine,tool] of [["codex","command"],["agy","run_command"],["claude","Bash"],["dsh","bash"],["opencode","bash"]]) {
+      const operation = (command:string, extra = {}):TurnApprovalInput => ({
+        messageId:1, senderId:"ou_fixture", turnId:"active", originalMessage:"检查服务报错", cwd,
+        operationKind:"command", nativeEngineId:engine, readOnlyWholeTask:true,
+        operation:(engine==="codex" ? "Run command (Codex): " : "acp."+engine+"."+tool+": ") +
+          JSON.stringify({...(engine==="agy" ? {CommandLine:command} : {command}),...extra})
+      });
+      const first = operation(setup+query("408"));
+      assert.equal(hasWholeTurnReadScope(first), false, "setup requires full review");
+      const allows = wholeTurnScope(first);
+      assert.ok(allows(operation(setup+query("Timeout"))),engine);
+      assert.ok(!allows(operation(setup+query("Timeout","other"))),engine);
+      assert.ok(!allows(operation(setup+"other-command; "+query("408"))),engine);
+      assert.ok(!allows(operation(setup.replace(loader,"unmanaged.sh")+query("408"))),engine);
+      assert.ok(!allows(operation(setup+query("408"),{[engine==="agy"?"Cwd":engine==="codex"?"cwd":"workdir"]:"/elsewhere"})),engine);
+      assert.ok(!allows(operation(setup+query("408"),{BypassSandbox:true})),engine);
+      assert.ok(!allows(operation(setup+query("408")+"; git push")),engine);
+    }
+  } finally { fs.rmSync(cwd,{recursive:true,force:true}); }
+});

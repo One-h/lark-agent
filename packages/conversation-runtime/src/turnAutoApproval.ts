@@ -8,7 +8,7 @@ import { loadApprovalDirectQuote, loadApprovalTaskContext, type ApprovalTaskCont
 import { approvalPlanSummary, clearApprovalPlan, currentApprovalPlan, currentApprovalPlanGrant, reviewLimit,
   operationIsDeclaredRemoteWrite, planCoversOperation, type ApprovalOperationKind, type ApprovalPlan } from "./approvalPlan.js";
 import { redactReplyValues } from "./replySanitization.js";
-import { boundedReadApprovalPlan, hasWholeTurnReadScope } from "./wholeTurnScope.js";
+import { boundedReadApprovalPlan, hasWholeTurnReadScope, requiresSeparateWriteApproval } from "./wholeTurnScope.js";
 
 export const defaultTurnAutoApprovalModel = "gpt-6.1-sol";
 export const turnAutoApprovalModel = defaultTurnAutoApprovalModel;
@@ -49,6 +49,7 @@ export type TurnApprovalInput = {
   taskContext?: ApprovalTaskContext;
   wholeTask?: boolean;
   readOnlyWholeTask?: boolean;
+  assistSource?: "allowlisted-bot" | "member";
   supplementalRead?: boolean;
 };
 export type ApprovalPrecedent = {
@@ -56,6 +57,7 @@ export type ApprovalPrecedent = {
   status: string; scope: string; decidedAt: string;
 };
 export type ModelApprovalDecision = {
+  verifiedReadOnly?: boolean;
   taskIntent?: string;
   decision: "approve_turn" | "approve_once" | "manual"; reason: string;
   approvedSteps?: number[];
@@ -185,6 +187,7 @@ function deploymentWrite(operation: string): boolean {
 function outsideAutomaticOperationScope(input: TurnApprovalInput, task: ApprovalTask | null): boolean {
   const isDeployment = commandPolicyInputs(input.operation, input.nativeEngineId).some(deploymentWrite);
   return requiresManualTurnApproval(input) || input.operation.length > reviewLimit(input)
+    || Boolean(input.readOnlyWholeTask && requiresSeparateWriteApproval(input))
     || (isDeployment && task !== null && !deploymentOperationMatchesTask(task, input.operation))
     || (operationIsDeclaredRemoteWrite(input.approvalPlan, input)
       && !(isDeployment && task?.type === "deployment" && deploymentOperationMatchesTask(task, input.operation)));
@@ -278,7 +281,7 @@ export async function decideTurnAutoApproval(input: TurnApprovalInput, options: 
     const plan = reviewedInput.approvalPlan;
     if (reviewedInput.wholeTask) {
       const approveWhole = judged.decision === "approve_turn"
-        && (!reviewedInput.readOnlyWholeTask || hasWholeTurnReadScope(reviewedInput));
+        && (!reviewedInput.readOnlyWholeTask || hasWholeTurnReadScope(reviewedInput) || judged.verifiedReadOnly === true);
       const reason = approveWhole || judged.decision === "manual" ? judged.reason
         : judged.decision === "approve_once" ? "审核未确认整轮任务，转人工决定，不单独放行当前操作。"
         : "未能验证本轮限定只读操作，转人工决定。";

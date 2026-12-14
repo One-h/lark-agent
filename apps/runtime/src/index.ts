@@ -52,7 +52,7 @@ import { runLarkAttachmentMcpTool, runRetainedLarkMediaTool } from "@lark-agent/
 import {
 approvalPlanToolName,confirmExternalLarkMcpTurn,confirmExternalLarkNativeTurn,getLocalLarkMcpToolContext,larkMcpHostCapabilityId,
 boundedReadApprovalPlan,listLarkMcpTools,setExternalNativeApprovalHandler,submitLarkMcpApprovalPlan,
-approvalStatusToolName,boundedReadNamespace,hasWholeTurnReadScope,readLarkMcpApprovalStatus,supplementalReadScope,isProtectedTurnWrite,wholeTurnScope
+approvalStatusToolName,requiresSeparateWriteApproval,hasWholeTurnReadScope,readLarkMcpApprovalStatus,supplementalReadScope,isProtectedTurnWrite,wholeTurnScope
 } from "@lark-agent/conversation-runtime";
 import { mcpApprovalKey } from "./mcpApprovalBridge.js";
 import { ForgeHostReceipts } from "./forgeHostReceipts.js";
@@ -289,12 +289,13 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   reconcileLarkCodexResponder();
   if (pluginHost.enabled("owner-assist")) reconcileOwnerMentionAssists();
   const pendingApprovals = new Map<number, PendingApproval>();
-  type ScopeGrant = { allows: ReturnType<typeof wholeTurnScope>; decision: Promise<WholeTaskDecision>;
+  type ScopeGrant = { matches: ReturnType<typeof wholeTurnScope>; allows: ReturnType<typeof wholeTurnScope>; decision: Promise<WholeTaskDecision>;
     settled?: WholeTaskDecision };
   const wholeTasks = new Map<string, ScopeGrant & { identity: string; messageId: number; senderId: string; approverId: string;
-    limitedReadOnly: boolean; cwd: string | null; readNamespace?: string; supplements: ScopeGrant[] }>();
+    limitedReadOnly: boolean; cwd: string | null; supplements: ScopeGrant[] }>();
   const authorizations = new Set<{ turnId: string; messageId: number; controller: AbortController; started: boolean }>();
   const removeOwnerContextListener = onOwnerAssistContextChanged(messageId => {
+    for (const [turn, grant] of wholeTasks) if (grant.messageId === messageId) wholeTasks.delete(turn);
     if (!ownerAssistMayExecute(messageId)) for (const [id, pending] of pendingApprovals)
       if (pending.planInput.messageId === messageId) settleApproval(id,"failed","once","本人协同上下文已变化。");
     for (const call of authorizations) if (call.messageId === messageId && !call.started) call.controller.abort();
@@ -548,6 +549,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       pendingApprovals.set(approvalId, { resolve, timer, cleanup: () => signal.removeEventListener("abort", abort),
         plan, requiresPlan, exactManualOnly, planInput, planApplied, stillCurrent, confirmWorkerRequest, wholeTask: planInput.wholeTask });
     });
+    if (exactManualOnly && !planInput.taskIntent) planInput.taskIntent = wholeTaskIntent(planInput);
     if (previous) return result;
     try {
       const shownPlan = planInput.readOnlyWholeTask ? boundedReadApprovalPlan(plan) : plan;
@@ -557,7 +559,7 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         operationIntents: planInput.operationIntent ? [planInput.operationIntent] : undefined,
         taskPlan: shownPlan ? approvalPlanSummary(shownPlan) : undefined, wholeTask: planInput.wholeTask, supplementalRead: planInput.supplementalRead,
         allowPlanApproval: exactManualOnly ? false : planInput.wholeTask ? true : plan ? planCoversOperation(plan, planInput) : requiresPlan ? false : undefined,
-        reason: planInput.readOnlyWholeTask ? "仅授权本轮限定只读查询，不含写入或部署。" :
+        reason: planInput.readOnlyWholeTask && planInput.wholeTask ? "仅授权本轮限定只读查询，不含写入或部署。" :
           planInput.wholeTask ? "人工允许后，当前轮不按原计划逐项复审；既有权限和安全限制仍有效。" :
             "仅在本 turn 仍有效时执行；批准不代表操作已完成。" });
       const pending = pendingApprovals.get(approvalId);
@@ -688,11 +690,16 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       }
       state = undefined;
     }
-    const createGrant = (supplement?: string): ScopeGrant => {
+    const additionalScope = () => supplementalReadScope(input) ?? "核对新操作与已批准的排查意图及只读边界";
+    const createGrant = (supplement?: string, approvedIntent?: string): ScopeGrant => {
       const plan = currentApprovalPlan(store.db, input);
-      const allows = wholeTurnScope(input, supplement ? undefined : plan, isReadOnlyTask(input));
+      // If the effect is not known, only the originating callback may use
+      // this decision until the reviewer has explicitly confirmed a read.
+      let reusable = !input.readOnlyWholeTask || hasWholeTurnReadScope(input);
+      const allows = wholeTurnScope(input, supplement || !reusable ? undefined : plan, isReadOnlyTask(input));
       if (!allows(input)) throw new LarkApprovalError("blocked");
-      const reviewed: TurnApprovalInput = { ...input, wholeTask: true, ...(supplement && { supplementalRead: true, operationIntent: supplement }) };
+      const reviewed: TurnApprovalInput = { ...input, wholeTask: true, taskIntent: approvedIntent ?? wholeTaskIntent(input),
+        ...(supplement && { supplementalRead: true, operationIntent: supplement }) };
       const stillCurrent = () => store.db.open && approverId === approver && wholeTasks.get(input.turnId) === state
         && !options.signal.aborted && (options.stillCurrent?.() ?? true)
         && currentApprovalPlan(store.db, input) === plan;
@@ -701,32 +708,45 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         if (!stillCurrent()) return { approved: false, status: "failed" };
         const hasOriginalCard = input.retainedRequestId && store.db.prepare(
           "SELECT 1 FROM lark_retained_approval_links WHERE turn_id=? AND request_id=?").get(input.turnId, input.retainedRequestId);
-        if (!supplement) reviewed.taskIntent = wholeTaskIntent(input);
         if (!hasOriginalCard && options.allowModelReview && automaticReviewEnabled()) {
           const result = await waitForTurnAuthorization(reviewLarkTurnAutoApproval(reviewed), options.signal);
           options.assertActive();
           if (!stillCurrent()) return { approved: false, status: "failed" };
-          if (result.taskIntent) reviewed.taskIntent = result.taskIntent;
-          if (automaticReviewEnabled() && result.approved && result.scope === "turn")
-            return { approved: true, source: "automatic", reviewId: result.reviewId, taskIntent: result.taskIntent };
+          if (!supplement && result.taskIntent) reviewed.taskIntent = result.taskIntent;
+          if (automaticReviewEnabled() && result.approved && result.scope === "turn") {
+            reusable = true;
+            return { approved: true, source: "automatic", reviewId: result.reviewId, taskIntent: reviewed.taskIntent };
+          }
         }
-        const status = await awaitApproval({ messageId: input.messageId, turnId: input.turnId, operation: options.display, capabilityId: wholeTaskApprovalCapabilityId },
-          options.signal, reviewed, () => {}, stillCurrent, false, options.confirmWorkerRequest);
-        return status === "approved" ? { approved: true, source: "manual" } : { approved: false, status };
+        // An unverified effect cannot be presented as an established read-only
+        // grant. A person can authorize this exact request without widening it.
+        const once = !reusable;
+        const manual = once ? { ...reviewed, wholeTask: false, supplementalRead: false,
+          operationIntent: "当前操作的只读范围尚未核实，请核对本地审批记录，仅允许本次。" } : reviewed;
+        const status = await awaitApproval({ messageId: input.messageId, turnId: input.turnId, operation: options.display,
+          capabilityId: once ? options.capabilityId : wholeTaskApprovalCapabilityId },
+          options.signal, manual, () => {}, stillCurrent, once, options.confirmWorkerRequest);
+        return status === "approved" ? { approved: true, source: "manual", taskIntent: once ? undefined : reviewed.taskIntent } : { approved: false, status };
       });
-      // Calls for the same accepted input share its decision, including rejection or expiry.
-      void decision.catch(() => {});
-      return { allows, decision };
+      // Withdrawal of the first callback must not poison a later, live
+      // request. Rejections and expiry still belong to the accepted input.
+      const forgetFailed = () => {
+        if (!state || wholeTasks.get(input.turnId) !== state) return;
+        if (state.decision === decision) wholeTasks.delete(input.turnId);
+        else state.supplements = state.supplements.filter(g => g.decision !== decision);
+      };
+      void decision.then(result => { if (!result.approved && result.status === "failed") forgetFailed(); }, forgetFailed);
+      return { matches: allows, allows: (candidate, manual) => (reusable || candidate === input) && allows(candidate, manual), decision };
     };
     if (!state) {
       const restoredSupplement = input.retainedRequestId && store.db.prepare(
         "SELECT 1 FROM lark_retained_approval_links WHERE turn_id=? AND request_id=? AND policy_hash GLOB 'read-scope-v1:*'")
         .get(input.turnId, input.retainedRequestId);
-      const supplement = restoredSupplement ? supplementalReadScope(input) : undefined;
-      if (restoredSupplement && !supplement) throw new LarkApprovalError("blocked");
+      const supplement = restoredSupplement ? additionalScope() : undefined;
+      if (restoredSupplement && !input.readOnlyWholeTask) throw new LarkApprovalError("blocked");
       state = { identity, messageId: input.messageId, senderId, approverId: approver,
         ...createGrant(supplement), limitedReadOnly: input.readOnlyWholeTask === true, cwd: input.cwd,
-        readNamespace: input.readOnlyWholeTask === true ? boundedReadNamespace(input) : undefined, supplements: [] };
+        supplements: [] };
       wholeTasks.set(input.turnId, state);
     }
     const assertCurrent = () => {
@@ -740,27 +760,25 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     let result = state.settled ?? await waitForTurnAuthorization(state.decision, options.signal);
     state.settled = result;
     assertCurrent();
-    if (!result.approved) {
-      if (worker && result.status === "failed") wholeTasks.delete(input.turnId);
-      throw new LarkApprovalError(result.status);
-    }
-    let reusedSameNamespaceRead = false;
+    if (!result.approved) throw new LarkApprovalError(result.status);
     if (state.limitedReadOnly && input.readOnlyWholeTask && !state.allows(input)) {
-      const candidateNs = boundedReadNamespace(input);
-      if (state.cwd === input.cwd && !requiresManualTurnApproval(input) && hasWholeTurnReadScope(input)
-        && state.readNamespace && candidateNs === state.readNamespace
-        && (result.source === "manual" || store.setting("turnAutoApprovalEnabled", "false") === "true")) {
-        reusedSameNamespaceRead = true;
-      } else {
-        const supplement = supplementalReadScope(input);
-        if (!supplement || state.cwd !== input.cwd || requiresManualTurnApproval(input)
-          || result.source === "automatic" && store.setting("turnAutoApprovalEnabled", "false") !== "true") throw new LarkApprovalError("blocked");
-        const existing = state.supplements.find(g => g.allows(input));
-        grant = existing ?? createGrant(supplement);
-        if (!existing) state.supplements.push(grant);
-        result = grant.settled ?? await waitForTurnAuthorization(grant.decision, options.signal);
-        grant.settled = result;
+      if (requiresManualTurnApproval(input) || requiresSeparateWriteApproval(input)
+        || result.source === "automatic" && store.setting("turnAutoApprovalEnabled", "false") !== "true")
+        throw new LarkApprovalError("blocked");
+      // Wait for an equivalent in-flight review. It may still turn into
+      // a one-off card, in which case each distinct callback needs its own decision.
+      const existing = state.supplements.find(g => g.allows(input) || !g.settled && g.matches(input));
+      if (existing) {
+        existing.settled ??= await waitForTurnAuthorization(existing.decision, options.signal);
+        assertCurrent();
+        if (!existing.settled.approved) throw new LarkApprovalError(existing.settled.status);
       }
+      if (existing?.allows(input)) grant = existing;
+      else {
+        grant = createGrant(result.taskIntent ? additionalScope() : undefined, result.taskIntent);
+        state.supplements.push(grant);
+      }
+      result = grant.settled ??= await waitForTurnAuthorization(grant.decision, options.signal);
     }
     const validate = () => {
       assertCurrent();
@@ -770,7 +788,6 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         // Ordinary reviews grant the active turn, not a list of operations.
         if (!state.limitedReadOnly && !input.readOnlyWholeTask) return;
       }
-      if (reusedSameNamespaceRead) return;
       const manual = result.source === "manual" && !requiresManualTurnApproval(input);
       if (!grant.allows(input, manual))
         throw new LarkApprovalError("blocked");
@@ -788,12 +805,12 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
   };
   const authorizeTurnOperation = async (input: TurnApprovalInput, options: {
     required: boolean; allowModelReview: boolean; explicitlyApproved?: boolean; capabilityId?: string; display: string;
-    signal: AbortSignal; assertActive: () => void; stillCurrent?: () => boolean; sessionId?: string | null; legacyOnly?: boolean;
+    signal: AbortSignal; assertActive: () => void; stillCurrent?: () => boolean; sessionId?: string | null;
     exactManualOnly?: boolean; confirmActive?: () => Promise<boolean>;
     confirmWorkerRequest?: PendingApproval["confirmWorkerRequest"];
   }) => {
     const { signal, assertActive } = options;
-    if (config.wholeTaskAutoApproval !== false && options.required && !options.explicitlyApproved && !options.legacyOnly && !options.exactManualOnly) {
+    if (config.wholeTaskAutoApproval !== false && options.required && !options.explicitlyApproved && !options.exactManualOnly) {
       const whole = await authorizeWholeTask(input, options);
       return { legacyRevoked: () => false, validate() { whole.validate(); whole.markApplied(); } };
     }
@@ -859,11 +876,17 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
     assertActive();
     const input: TurnApprovalInput = { messageId, turnId, senderId: source.sender_id, originalMessage: source.content ?? "",
       operation: operation.text, operationKind: "command", nativeEngineId: operation.engineId, cwd: operation.cwd, retainedRequestId };
-    const botRead = assist && source.sender_type === "bot" && hasWholeTurnReadScope(input);
-    if (botRead) input.readOnlyWholeTask = true;
+    // Admission follows the task context for all engines and senders. The
+    // shape of a command is evidence for reuse, never the admission criterion.
+    const separateWrite = assist && requiresSeparateWriteApproval(input);
+    if (assist && !separateWrite) {
+      input.readOnlyWholeTask = true;
+      input.assistSource = source.sender_type === "bot" ? "allowlisted-bot" : "member";
+      input.operationIntent = supplementalReadScope(input)?.replace(/^补充只读范围：/, "");
+    }
     const approval = await authorizeTurnOperation(input, { required: true, allowModelReview: true,
       display: operation.text, sessionId: source.codex_session_id, signal, assertActive, stillCurrent,
-      exactManualOnly:permission || (assist && !botRead) || requiresManualTurnApproval(input)
+      exactManualOnly: permission || separateWrite || (assist && config.wholeTaskAutoApproval === false) || requiresManualTurnApproval(input)
         || isProtectedTurnWrite(operation.text, operation.engineId, isReadOnlyTask(input)) });
     assertActive();
     if (approval.legacyRevoked()) return false;
@@ -1145,8 +1168,8 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
         allowModelReview: capability.risk === "local-write" || id === "forge.deploy.production" && deploymentInScope,
         capabilityId: id, display: groupQuestion
           ? `${capability.title}: ${JSON.stringify({ ...questionTarget!, text: questionText })}`
-          : `${capability.title}: ${textResult(input)}`, signal, assertActive, exactManualOnly: groupQuestion,
-        sessionId: message.codex_session_id, stillCurrent: contextStillCurrent, legacyOnly: message.reply_trigger === "owner_mention",
+          : `${capability.title}: ${textResult(input)}`, signal, assertActive, exactManualOnly: groupQuestion || message.reply_trigger === "owner_mention",
+        sessionId: message.codex_session_id, stillCurrent: contextStillCurrent,
         confirmActive, confirmWorkerRequest: workerContext ? confirmActive : undefined });
       const reviewApprover = approverId;
       const plan = currentApprovalPlan(store.db, approvalInput);

@@ -606,3 +606,112 @@ test("owner context blocks stale execution during intake only for the same chat 
     assert.equal((await f.decision("om_question","handle")).state, "owner_context_updated");
   } finally { await f.close(); }
 });
+
+test("owner assistance reviews the goal for unfamiliar commands and never promotes a single manual reply", async () => {
+  const decisions: { task?: string; additional?: boolean; operation: string }[] = [];
+  const cards: { approvalId:number; taskIntent?:string; wholeTask?:boolean; allowPlanApproval?:boolean }[] = [];
+  const goal = "调查示例服务失败率并反馈，只读";
+  const f = fixture(false, {
+    turnApprovalReviewer: async input => {
+      decisions.push({ task:input.taskIntent, additional:input.supplementalRead, operation:input.operation });
+      return {decision:"approve_turn", taskIntent:goal, reason:"核对排查目标和影响",
+        verifiedReadOnly:input.operation.includes("inspect-service")};
+    },
+    approvalCardSender: (_, card) => { cards.push(card); return {ok:true, messageId:"om_intent_"+card.approvalId}; },
+    approvalCardUpdater: () => {},
+    autoApprovalNotificationSender: async () => ({ ok:true, messageId:"om_notice", chatId:null, messageAt:null, messageType:"interactive" })
+  });
+  try {
+    setAppSettingValue("turnAutoApprovalEnabled", "true");
+    const source = await f.start("om_diagnose",{content:"帮我调查示例服务的失败率"});
+    await f.decision("om_diagnose","handle");
+    const request = (id:string, command:string) => f.acp.request(source.codex_session_id,id,"Run command (Codex): " + JSON.stringify({command,cwd:f.root}));
+    const answer = (id:string) => f.records().find(r=>r.id===id && r.result)?.result?.decision;
+    const decide = async (i:number,action:string) => (await f.runtime.app.inject({ method:"POST",headers:f.headers,
+      url:"/v1/approvals/"+cards[i].approvalId+"/"+action })).statusCode;
+    const first = "export DEMO=fixture; inspect-service --logs";
+    request("new-form",first);
+    await until(()=>answer("new-form")==="accept");
+    request("reuse",first);
+    await until(()=>answer("reuse")==="accept");
+    assert.equal(decisions.length,1);
+    assert.ok(decisions[0].operation.includes(first));
+    request("different","inspect-service --metrics");
+    await until(()=>answer("different")==="accept");
+    assert.equal(decisions[1].additional,true);
+    assert.equal(decisions[1].task,goal);
+    assert.equal(cards.length,0);
+    // A reviewer that did not confirm the effect cannot turn its answer into
+    // a reusable permission. A person may still confirm the individual request.
+    request("unclear","unknown-effect --fixture");
+    await until(()=>cards.length===1);
+    assert.equal(cards[0].taskIntent,goal);
+    assert.equal(cards[0].wholeTask,false);
+    assert.equal(await decide(0,"approve-turn"),409);
+    assert.equal(await decide(0,"approve"),200);
+    await until(()=>answer("unclear")==="accept");
+    request("repeat","unknown-effect --fixture");
+    await until(()=>cards.length===2);
+    assert.equal(answer("repeat"),undefined);
+    assert.equal(await decide(1,"reject"),200);
+    await until(()=>answer("repeat")==="decline");
+    const count = decisions.length;
+    request("extra","inspect-service --logs > output.txt");
+    await until(()=>cards.length===3);
+    assert.equal(decisions.length,count);
+    assert.equal(cards[2].allowPlanApproval,false);
+    assert.equal(await decide(2,"approve"),200);
+    await until(()=>answer("extra")==="accept");
+    request("original",first);
+    await until(()=>answer("original")==="accept");
+    assert.equal(decisions.length,count);
+    await f.complete("om_diagnose","<lark-no-reply/>");
+  } finally { await f.close(); }
+});
+
+test("simultaneous alert queries share an intent decision, including environment initialization", async () => {
+  const goal = "只读核对示例服务超时";
+  const reviews: {operation:string; taskIntent?:string; supplementalRead?:boolean; assistSource?:string}[] = [];
+  const cards: number[] = [];
+  const f = fixture(false, {
+    turnApprovalReviewer: async input => {
+      reviews.push(input);
+      await immediate();
+      return {decision:"approve_turn", taskIntent:goal, verifiedReadOnly:true, reason:"核对告警影响"};
+    },
+    approvalCardSender: (_, card) => { cards.push(card.approvalId); return {ok:true,messageId:"om_card"}; },
+    approvalCardUpdater: () => {},
+    autoApprovalNotificationSender: async () => ({ ok:true, messageId:"om_notice", chatId:null, messageAt:null, messageType:"interactive" })
+  });
+  try {
+    setAppSettingValue("ownerMentionAssistBotIds",'["ou_alert"]');
+    setAppSettingValue("turnAutoApprovalEnabled","true");
+    const source = await f.start("om_alert",{sender_type:"bot",sender_id:"ou_alert",content:"示例服务超时告警"});
+    await f.decision("om_alert","handle");
+    const script = ".agents/skills/grafana-observability/scripts/grafana_observe.py";
+    fs.mkdirSync(path.dirname(path.join(f.root,script)),{recursive:true});
+    fs.writeFileSync(path.join(f.root,script),"");
+    const ask = (id:string, filter:string, app="example", env="demo") => {
+      const command = "CONFIG_DIR=/fixture; export CONFIG_DIR; source tools/load-env.sh " + env + "; python3 " + script +
+        " logs --uid sample --query '" + '{namespace="prod",app="' + app + '"} |= "' + filter + '"' + "' --since 5m --limit 20";
+      f.acp.request(source.codex_session_id,id,"Run command (Codex): " + JSON.stringify({command,cwd:f.root}));
+    };
+    const accepted = (id:string) => f.records().some(r=>r.id===id && r.result?.decision==="accept");
+    ask("first","408");
+    ask("second","Timeout");
+    await until(()=>accepted("first") && accepted("second"));
+    assert.equal(reviews.length,1);
+    assert.equal(reviews[0].assistSource,"allowlisted-bot");
+    assert.match(reviews[0].operation,/source tools\/load-env/);
+    ask("changed","408","different-service");
+    ask("changed-too","Timeout","different-service");
+    await until(()=>accepted("changed") && accepted("changed-too"));
+    assert.equal(reviews[1].supplementalRead,true);
+    assert.equal(reviews[1].taskIntent,goal);
+    ask("changed-env","408","example","other");
+    await until(()=>accepted("changed-env"));
+    assert.equal(reviews.length,3);
+    assert.deepEqual(cards,[]);
+    await f.complete("om_alert","<lark-no-reply/>");
+  } finally { await f.close(); }
+});

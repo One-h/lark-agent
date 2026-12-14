@@ -541,3 +541,30 @@ test("modern execution approvals require both thread and turn, and grants bind t
   assert.equal(shouldReuseLarkTurnApproval({ ...grant, currentApproverId: "new-owner" }), false);
   assert.equal(shouldReuseLarkTurnApproval({ ...grant, currentApproverId: "" }), false);
 });
+
+test("only verified assistance supplies alert context and an opaque read needs affirmative evidence", async () => {
+  const f = fixture();
+  try {
+    const request: TurnApprovalInput = { ...input, wholeTask:true, readOnlyWholeTask:true, assistSource:"allowlisted-bot",
+      operationKind:"command", nativeEngineId:"codex", originalMessage:"demo-api 告警",
+      operation:'Run command (Codex): {"command":"inspect-service --logs"}' };
+    assert.match(turnApprovalThreadInstructions("",true,request.assistSource).developerInstructions,/配置允许的机器人/);
+    assert.doesNotMatch(turnApprovalThreadInstructions("",true).developerInstructions,/配置允许的机器人/);
+    assert.match(turnApprovalModelPrompt(request,[]),/verifiedReadOnly/);
+    const decision = {decision:"approve_turn" as const, reason:"只读核实告警", approvedSteps:[], taskIntent:"检查示例服务错误"};
+    assert.throws(()=>parseTurnApprovalDecision(JSON.stringify({...decision,verifiedReadOnly:"true"})));
+    for (const verifiedReadOnly of [undefined,false,true]) {
+      const result = await decideTurnAutoApproval(request, {database:f.store.db, enabled:true, approverId:"ou_owner",
+        reviewer:async()=>({...decision,verifiedReadOnly})});
+      assert.equal(result.approved, verifiedReadOnly===true);
+    }
+    let reviews = 0;
+    for (const operation of ["inspect-service > output.txt","git push","kubectl delete pod demo","Modify workspace files",
+      'acp.agy.run_command: {"CommandLine":"logs","BypassSandbox":true}', 'acp.claude.Write: {"file_path":"test"}']) {
+      const result = await decideTurnAutoApproval({...request,operation,nativeEngineId:operation.startsWith("acp.") ? operation.split(".")[1] : "codex"},
+        {database:f.store.db,enabled:true,approverId:"ou_owner",reviewer:async()=>{reviews++;return {...decision,verifiedReadOnly:true};}});
+      assert.equal(result.approved,false,operation);
+    }
+    assert.equal(reviews,0);
+  } finally { f.close(); }
+});
