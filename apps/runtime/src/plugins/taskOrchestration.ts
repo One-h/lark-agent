@@ -397,7 +397,7 @@ export class TaskOrchestration {
     if (revised) this.db.prepare("UPDATE lark_orchestration_tasks SET spec=?,contract_revision=? WHERE id=?").run(encoded, revision, task.id);
   }
 
-  async command(origin: TaskOrigin, raw: unknown, authorize: (intent: string) => Promise<TaskAuthorization | { turnGrant: TurnGrant }>,
+  async command(origin: TaskOrigin, raw: unknown, authorize: (intent: string, workspace?: string) => Promise<TaskAuthorization | { turnGrant: TurnGrant }>,
     beforeCommit: () => Promise<boolean> = async () => true) {
     this.lifetime.signal.throwIfAborted();
     if (!this.options.allows(origin, "execute")) throw new Error("Task orchestration is unavailable for this conversation");
@@ -495,7 +495,7 @@ export class TaskOrchestration {
       const decision = request.action === "dispatch" || request.action === "amend_review" || request.action === "follow_up" && request.expandsScope
         ? await authorize(request.action === "dispatch" ? JSON.stringify(request) : request.action === "amend_review"
           ? JSON.stringify({ authorizedTask: spec, requestedReview: request.reviewer })
-          : JSON.stringify({ authorizedTask: spec, requestedAddition: request.text }))
+          : JSON.stringify({ taskId: command.id, authorizedTask: spec, requestedAddition: request.text }), spec.workspace)
         : "approved";
       if (typeof decision === "object") {
         if (!(request.action === "dispatch" || request.action === "follow_up" && request.expandsScope) || !origin.turnId)

@@ -58,6 +58,7 @@ export function approvalToolSummary(operation: string): string | undefined {
 export function turnApprovalModelPrompt(input: TurnApprovalInput, history: ApprovalPrecedent[]): string {
   return JSON.stringify({
     request: unicodeSafePrefix(input.originalMessage, 2400),
+    approvedTurnIntent: input.delegatedTurnIntent,
     directQuote: reviewContextText(input.directQuote, 1000),
     approvalPlan: input.approvalPlan,
     ...(input.readOnlyWholeTask ? {

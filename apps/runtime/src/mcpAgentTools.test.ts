@@ -112,11 +112,16 @@ test("an opted-in restricted engine gets the shared MCP catalog and loses access
   } finally { finish(); await app.app.close(); app.stop(); await host.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-for (const mode of ["manual", "automatic", "rejected", "disabled", "other-workspace"]) {
-  test("ACP first read and Worker dispatch share only the matching turn decision: " + mode, async () => {
+for (const mode of ["manual", "automatic", "rejected", "disabled", "other-workspace", "different-target", "within", "beyond", "denied-follow-up"]) {
+  test("ACP first read and Worker delegation share only the matching turn decision: " + mode, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "lark-turn-dispatch-"));
     const other = path.join(root, "another");
     const goal = "只读测算并交付复测计划，本轮不创建生产任务。";
+    const followUp = ["different-target", "within", "beyond", "denied-follow-up"].includes(mode);
+    const needsCard = mode === "beyond" || mode === "different-target";
+    const taskId = randomUUID();
+    const rejected = mode === "rejected" || mode === "denied-follow-up";
+    let comparedIntent: string | undefined;
     const cards: string[] = [], receipts: string[] = [];
     let reviews = 0, starts = 0, approvalId = 0, prompt = "", allowed: boolean | undefined;
     const answers = new Map<string, boolean>();
@@ -164,6 +169,12 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
       } },
       turnApprovalReviewer: async input => {
         reviews++;
+        if (input.operation.startsWith("Delegate task:") && followUp) {
+          comparedIntent = input.delegatedTurnIntent;
+          const payload = JSON.parse(input.operation.slice("Delegate task: ".length));
+          const covered = payload.taskId === taskId && payload.authorizedTask.goal === "复测计划" && payload.requestedAddition === "只读核对数量后交付复测计划";
+          return { decision: covered ? "approve_turn" : "manual", taskIntent: goal, reason: "Compare addition" };
+        }
         return { decision: mode === "automatic" || input.operation.startsWith("Delegate task:") ? "approve_turn" : "manual",
           taskIntent: goal, reason: "Fixture decision" };
       },
@@ -189,7 +200,7 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
       assert.equal(enqueueLarkCodexReply(2), true);
       if (mode !== "automatic") {
         await waitFor(() => cards[0]);
-        const action = mode === "rejected" ? "reject" : "approve-turn";
+        const action = rejected ? "reject" : "approve-turn";
         assert.equal((await runtime.app.inject({ method: "POST", headers: auth, url: "/v1/approvals/" + approvalId + "/" + action })).statusCode, 200);
         for (const text of [cards[0], receipts[0]]) {
           assert.ok(text.includes("整轮任务意图：" + (mode === "disabled" ? "跑复测技能" : goal)));
@@ -198,10 +209,41 @@ for (const mode of ["manual", "automatic", "rejected", "disabled", "other-worksp
         }
       }
       await waitFor(() => allowed !== undefined);
-      assert.equal(allowed, mode !== "rejected");
+      assert.equal(allowed, !rejected);
       const token = prompt.match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
       const secret = larkAgentToolsMcpServer()?.env.find(e => e.name === "LARK_AGENT_MCP_TOKEN")?.value;
       assert(token && secret);
+      if (followUp) {
+        const task = taskId;
+        const policy = createHash("sha256").update(JSON.stringify([root, "ou_owner", false, configuredTrustedExecutionEnabled()])).digest("hex");
+        db.prepare(`INSERT INTO lark_orchestration_tasks(id,message_id,chat_id,sender_id,trusted,policy,spec,status)
+          VALUES(?,1,'oc_fixture','ou_requester',0,?,?,'running')`).run(task, policy, JSON.stringify({
+            goal: mode === "different-target" ? "其他项目" : "复测计划", worker: { engine: workerEngine } }));
+        const addition = mode === "different-target" ? goal : mode === "beyond" ? "测算后立即创建生产任务" : "只读核对数量后交付复测计划";
+        const pending = runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call",
+          headers: { authorization: "Bearer " + secret }, payload: { tool: "lark_task_orchestration", contextToken: token,
+            input: { action: "follow_up", taskId: task, text: addition, expandsScope: true, expectedRevision: 1 } } });
+        if (needsCard) {
+          await waitFor(() => cards[1]);
+          assert.match(cards[1], /补充委托任务范围/);
+          await runtime.app.inject({ method: "POST", headers: auth, url: "/v1/approvals/" + approvalId + "/reject" });
+        }
+        const response = await pending;
+        const denied = rejected || needsCard;
+        assert.equal(JSON.parse(response.json().text).status, denied ? "rejected" : "approved");
+        assert.equal(cards.length, needsCard ? 2 : 1);
+        assert.equal(comparedIntent, rejected ? undefined : goal);
+        assert.equal(reviews, comparedIntent ? 2 : 1);
+        const job = db.prepare("SELECT id FROM lark_orchestration_jobs WHERE source_id=2").pluck().get();
+        if (denied) assert.equal(job, undefined);
+        else {
+          assert.ok(job);
+          const record = JSON.parse(db.prepare("SELECT approval FROM lark_orchestration_contracts WHERE task_id=? AND revision=2").pluck().get(task) as string);
+          assert.equal(record.turnGrant, "manual");
+          assert.equal(record.jobId, job);
+        }
+        return;
+      }
       const response = await runtime.app.inject({ method: "POST", url: "/v1/internal/mcp/tools/call",
         headers: { authorization: "Bearer " + secret }, payload: { tool: "lark_task_orchestration", contextToken: token,
           input: { action: "dispatch", worker: { engine: workerEngine }, workspace: mode === "other-workspace" ? other : root,

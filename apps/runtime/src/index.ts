@@ -1763,18 +1763,17 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
           const stillApplicable = () => current() && (!("expectedRevision" in parsed)
             || taskOrchestration.revisionCurrent(parsed.taskId, parsed.expectedRevision));
           let validateGrant: (() => void) | undefined;
-          const result = await taskOrchestration.command(origin, parsed, async intent => {
+          const result = await taskOrchestration.command(origin, parsed, async (intent, workspace) => {
             if (origin.trusted) return "approved";
             if (!approverId || !current()) return "failed";
             const approval = { messageId: origin.messageId, turnId: context.turnId, senderId: origin.senderId,
               originalMessage: source.content ?? "", operation: "Delegate task: " + intent, operationIntent: intent,
-              operationKind: "capability", cwd: parsed.action === "dispatch" ? parsed.workspace ?? workspaceRoot : workspaceRoot } as const;
-            // Share the foreground decision (including an in-flight denial) only for
-            // this input's dispatch. Scope changes retain their separate review.
+              operationKind: "capability", cwd: workspace ?? workspaceRoot } as const;
             const grant = wholeTasks.get(context.turnId);
-            if (parsed.action === "dispatch" && approval.cwd === workspaceRoot && (!grant ||
-              grant.identity === wholeTaskIdentity(approval, approverId) && !grant.limitedReadOnly
-              && grant.cwd === approval.cwd && !requiresManualTurnApproval(approval) && grant.allows(approval, true))) {
+            const matching = grant?.identity === wholeTaskIdentity(approval, approverId) ? grant : undefined;
+            const shareable = matching && !matching.limitedReadOnly && matching.cwd === approval.cwd
+              && !requiresManualTurnApproval(approval) && matching.allows(approval, true);
+            if (parsed.action === "dispatch" && approval.cwd === workspaceRoot && (!grant || shareable)) {
               try {
                 const whole = await authorizeWholeTask(approval, {
                   signal: lifetime, display: approval.operation, allowModelReview: true, stillCurrent: stillApplicable,
@@ -1787,15 +1786,30 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
                 throw error;
               }
             }
-            if (parsed.action === "dispatch" && grant?.identity === wholeTaskIdentity(approval, approverId)) {
-              const decision = await waitForTurnAuthorization(grant.decision, lifetime);
-              if (!decision.approved) return decision.status;
-            }
             const bindWorker = parsed.action === "dispatch" || parsed.action === "follow_up" && parsed.expandsScope;
-            const reviewed = { ...approval, wholeTask: true };
+            const reviewed: TurnApprovalInput = { ...approval, wholeTask: true };
+            let inheritedSource: "manual" | "automatic" | undefined;
+            if (bindWorker && matching) {
+              const decision = await waitForTurnAuthorization(matching.decision, lifetime);
+              if (!decision.approved) return decision.status;
+              // Expanding the old Worker contract need not expand this message's grant.
+              if (parsed.action === "follow_up" && shareable && decision.taskIntent) {
+                const validateInherited = () => {
+                  if (wholeTasks.get(context.turnId) !== matching || !stillApplicable()
+                    || decision.source === "automatic" && store.setting("turnAutoApprovalEnabled", "false") !== "true")
+                    throw new LarkApprovalError("failed");
+                };
+                validateInherited();
+                validateGrant = validateInherited;
+                inheritedSource = decision.source;
+                reviewed.delegatedTurnIntent = decision.taskIntent;
+              }
+            }
             const review = await waitForTurnAuthorization(reviewLarkTurnAutoApproval(reviewed), lifetime);
             if (!await active() || !stillApplicable()) return "failed";
+            validateGrant?.();
             if (review.approved && review.scope === "turn" && store.setting("turnAutoApprovalEnabled", "false") === "true") {
+              if (inheritedSource) return { turnGrant: inheritedSource };
               validateGrant = () => {
                 if (store.setting("turnAutoApprovalEnabled", "false") !== "true") throw new LarkApprovalError("failed");
                 if (review.reviewId !== undefined) markTurnAutoApprovalApplied(review.reviewId, review.taskIntent);
