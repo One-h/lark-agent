@@ -54,7 +54,7 @@ approvalPlanToolName,approvalToolSummary,confirmExternalLarkMcpTurn,confirmExter
 boundedReadApprovalPlan,listLarkMcpTools,setExternalNativeApprovalHandler,submitLarkMcpApprovalPlan,
 approvalStatusToolName,requiresSeparateWriteApproval,hasWholeTurnReadScope,readLarkMcpApprovalStatus,supplementalReadScope,isProtectedTurnWrite,wholeTurnScope
 } from "@lark-agent/conversation-runtime";
-import { mcpApprovalKey } from "./mcpApprovalBridge.js";
+import { agyStickerContextToken, mcpApprovalKey } from "./mcpApprovalBridge.js";
 import { ForgeHostReceipts } from "./forgeHostReceipts.js";
 import { TaskCommandError, TaskOrchestration, taskCommand, taskInputSchema, type TaskEngineHost, type TaskOrigin } from "./plugins/taskOrchestration.js";
 import { registerTaskOrchestrationReadRoutes } from "./plugins/taskOrchestrationReadRoutes.js";
@@ -879,6 +879,16 @@ export function createRuntime(config: RuntimeConfig & RuntimeAdapters) {
       if (current?.sender_id !== source.sender_id) throw new Error("ACP 审批发送人已变化。");
     };
     assertActive();
+    const stickerToken = agyStickerContextToken(operation);
+    if (stickerToken) {
+      if (retainedRequestId) {
+        const active = await confirmRetainedLarkMcpTurn(messageId, turnId, stickerToken);
+        assertActive();
+        return active;
+      }
+      const context = getLocalLarkMcpToolContext(stickerToken);
+      return context?.larkMessageId === messageId && context.turnId === turnId;
+    }
     const input: TurnApprovalInput = { messageId, turnId, senderId: source.sender_id, originalMessage: source.content ?? "",
       operation: operation.text, operationKind: "command", nativeEngineId: operation.engineId, cwd: operation.cwd, retainedRequestId };
     // Admission follows the task context for all engines and senders. The

@@ -29,6 +29,7 @@ for (const id of ["codex", "claude", "dsh", "opencode", "agy"] as const) {
     const observations: LarkTurnObservation[] = [];
     const engine: ExecutionEngine = {
       descriptor: { id, label: id, models: [] }, driverKind: "acp", supportsNativeApproval: true, supportsPolicy: () => true,
+      supportsLarkMcp: id === "agy",
       async open({ authorizeNative }) {
         if (failOpen) throw new AcpExecutionError({ stage: "model", code: "selector" });
         return {
@@ -36,6 +37,17 @@ for (const id of ["codex", "claude", "dsh", "opencode", "agy"] as const) {
           async run(_text, signal, observe) {
             runs++;
             observe?.({ type: "work", stage: "read" });
+            if (id === "agy" && runs === 1) {
+              const context_token = _text.match(/context_token=([A-Za-z0-9_-]{32})/)?.[1];
+              assert(context_token);
+              const sticker = (ToolName: string, args: object) => authorizeNative!({ engineId: id, cwd: root,
+                text: "acp.agy.call_mcp_tool: " + JSON.stringify({ Arguments: { context_token, ...args }, ServerName: "lark_stickers", ToolName })
+              }, signal, () => !signal.aborted);
+              assert(await sticker("search", { query: "smile" }));
+              assert(await sticker("select", { sticker_id: "stk_fixture" }));
+              assert.equal(await sticker("search", { context_token: "x".repeat(32), query: "smile" }), false);
+              assert.equal(cards.length, 0);
+            }
             const allowed = await authorizeNative!({ engineId: id, cwd: root, text: "fixture_read" }, signal, () => !signal.aborted);
             if (allowed) effects++;
             return { status: "completed", text: allowed ? "confirmed reply" : "no operation" };
@@ -44,7 +56,9 @@ for (const id of ["codex", "claude", "dsh", "opencode", "agy"] as const) {
         };
       }
     };
-    function startHost() { return listenRetainedExecutionHost({ socketPath, token, workspace: root, engines: [engine] }); }
+    const server = { name: "lark_tools", command: process.execPath, args: [], env: [] };
+    function startHost() { return listenRetainedExecutionHost({ socketPath, token, workspace: root, engines: [engine],
+      foregroundMcpServer: server, foregroundMediaMcpServer: { ...server, name: "lark_stickers" } }); }
     let host = await startHost();
     const setup = () => {
       const runtime = createRuntime({

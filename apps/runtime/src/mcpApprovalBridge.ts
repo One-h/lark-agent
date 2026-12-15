@@ -69,3 +69,15 @@ export class McpApprovalBridge {
     return entry.execution.finally(() => request.removeEventListener("abort", entry.cancel));
   }
 }
+
+// AGY reports the generic MCP wrapper instead of the mounted tool name.
+export function agyStickerContextToken(operation: { engineId: string; text: string }): string | undefined {
+  const prefix = "acp.agy.call_mcp_tool: ";
+  if (operation.engineId !== "agy" || !operation.text.startsWith(prefix)) return;
+  try {
+    const call = JSON.parse(operation.text.slice(prefix.length));
+    if (call?.ServerName !== "lark_stickers" || (call.ToolName !== "search" && call.ToolName !== "select")) return;
+    const token = call.Arguments?.context_token;
+    if (typeof token === "string" && /^[A-Za-z0-9_-]{32}$/.test(token)) return token;
+  } catch { /* Unrecognized requests follow normal approval. */ }
+}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-import { McpApprovalBridge, mcpApprovalKey } from "./mcpApprovalBridge.js";
+import { agyStickerContextToken, McpApprovalBridge, mcpApprovalKey } from "./mcpApprovalBridge.js";
 
 test("MCP handoff keeps input values and types in the approval key", () => {
   const key = (input: unknown) => mcpApprovalKey("fixture", "fixture_tool", input);
@@ -25,4 +25,16 @@ test("MCP handoff does not execute if its turn is aborted after approval", async
   await setImmediate();
   assert.equal(bridge.take("fixture", request.signal), undefined);
   assert.equal(writes, 0);
+});
+
+test("AGY sticker exemption only recognizes search and select on the builtin server", () => {
+  const token = "a".repeat(32);
+  const call = (ToolName: string, ServerName = "lark_stickers", engineId = "agy", context_token = token) => ({
+    engineId, text: "acp.agy.call_mcp_tool: " + JSON.stringify({ Arguments: { context_token }, ServerName, ToolName })
+  });
+  for (const tool of ["search", "select"]) assert.equal(agyStickerContextToken(call(tool)), token);
+  for (const operation of [call("history_images_search"), call("attach_files"), call("search", "other"),
+    call("select", "lark_stickers", "codex"), call("search", "lark_stickers", "agy", ""),
+    { engineId: "agy", text: "acp.agy.call_mcp_tool: {" }])
+    assert.equal(agyStickerContextToken(operation), undefined);
 });
