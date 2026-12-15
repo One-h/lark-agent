@@ -115,15 +115,16 @@ if (process.argv.includes("+messages-mget")) {
     "print(len(values))", "EOF"].join("\n");
   const agy = (CommandLine: string, toolSummary: string) =>
     "acp.agy.run_command: " + JSON.stringify({CommandLine,toolSummary,WaitMsBeforeAsync:100});
-  for (const n of [5,8,12]) {
+  const loop = 'for pair in "alpha 1" "beta 2"; do h=${pair% *}; v=${pair#* }; curl -sS "https://example.org/$h/$v" | head -c 500; done';
+  for (const command of [script(5), script(8), script(12), loop, loop.replace("head -c 500", "python3 -c 'import sys; print(sys.stdin.read())'")]) {
     calls.length = 0;
-    const decision = ask(agy(script(n),"Check sample history " + n));
+    const decision = ask(agy(command,"Check sample history"));
     await until(() => cards.length > 0 || calls.at(-1)==="answerApproval");
     assert.equal(cards.length,0);
     assert.equal(await decision,true);
   }
   assert.equal(reviews,0);
-  const protectedRequest = ask(agy(script(8)+"\ngit push origin private-branch","Publish the confirmed changes"));
+  const protectedRequest = ask(agy(loop+"\n"+script(8)+"\ngit push origin private-branch","Publish the confirmed changes"));
   await until(() => cards.length === 1);
   const id = cards[0];
   const click = (message_id: string) => runtime.decideApprovalFromCard({ action_value:{approval_id:id,action:"reject"},operator_id:"ou_owner",message_id });

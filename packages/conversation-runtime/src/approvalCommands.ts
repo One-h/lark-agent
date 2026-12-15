@@ -1,5 +1,7 @@
 import path from "node:path";
-import { parse, type ParseEntry } from "shell-quote";
+import { createRequire } from "node:module";
+import { Language, Parser, type Node } from "web-tree-sitter";
+import { parse } from "shell-quote";
 
 export function isNativeAcpOperation(operation: string, engineId?: string): boolean {
   return !!engineId && operation.startsWith("acp." + engineId + ".");
@@ -43,7 +45,7 @@ export function commandPolicyInputs(operation: string, nativeEngineId?: string):
   }
   if (!isNativeAcpOperation(operation, nativeEngineId))
     return shellPolicyInputs(nativeEngineId === "codex" ? operation.replace(/^Run command: /, "") : operation);
-  const match = /^acp\.(agy|claude|opencode|dsh)\.(\w+): (\{.*\})$/s.exec(operation);
+  const match = /^acp\.(agy|claude|opencode|dsh|codex)\.(\w+): (\{.*\})$/s.exec(operation);
   if (!match) return [operation];
   let args: Record<string, unknown>;
   try { args = JSON.parse(match[3]); } catch { return [operation]; }
@@ -66,7 +68,7 @@ export function commandPolicyInputs(operation: string, nativeEngineId?: string):
   if (tool === "agy.run_command" && typeof args.CommandLine === "string" && args.CommandLine.trim()
     && Object.keys(args).every(key => ["CommandLine", "toolSummary", "BypassSandbox", "NotificationTimeoutSeconds",
       "WaitMsBeforeAsync", "Cwd", "SafeToAutoRun"].includes(key))) return shellPolicyInputs(args.CommandLine);
-  if (["claude.Bash", "claude.run_command", "opencode.bash", "dsh.bash"].includes(tool)
+  if (["codex.Bash", "claude.Bash", "claude.run_command", "opencode.bash", "dsh.bash"].includes(tool)
     && typeof args.command === "string" && args.command.trim()
     && Object.keys(args).every(key => ["command", "description", "timeout", "workdir", "run_in_background"].includes(key)))
     return shellPolicyInputs(args.command);
@@ -91,11 +93,11 @@ const booleanOptions: Record<Tool, ReadonlySet<string>> = {
   argocd: new Set(["--core", "--grpc-web", "--insecure", "--plaintext", "--port-forward", "--prompts-enabled"])
 };
 
-function word(token: ParseEntry | undefined): string | null {
+function word(token: string | undefined): string | null {
   return typeof token === "string" ? token.replace(/[\r\n]/g, "") : null;
 }
 
-function commandIndex(tokens: ParseEntry[], start: number, tool: Tool): number | null {
+function commandIndex(tokens: string[], start: number, tool: Tool): number | null {
   for (let index = start; index < tokens.length; index++) {
     const token = word(tokens[index]);
     if (token === null) return null;
@@ -121,46 +123,78 @@ function commandIndex(tokens: ParseEntry[], start: number, tool: Tool): number |
   return null;
 }
 
-// shell-quote returns everything after an unquoted '#' as one comment,
-// including later commands. Resume at the next line in the same shell.
-// Only entering an actual nested interpreter consumes a depth level.
-export function requiresManualCliApproval(operation: string, depth = 0, readOnly = false): boolean {
-  if (depth > 4 || /\\\r?\n/.test(operation)) return true;
-  let rest = operation;
-  while (rest) {
-    let tokens: ParseEntry[];
-    try { tokens = parse(rest, name => "$" + name); }
-    catch { return true; }
-    if (requiresManualTokens(tokens, depth, readOnly)) return true;
-    const last = tokens.at(-1);
-    if (!last || typeof last === "string" || !("comment" in last)) break;
-    const newline = last.comment.indexOf("\n");
-    if (newline < 0) break;
-    rest = last.comment.slice(newline + 1).replace(/^(?:[ \t]*#[^\n]*\n)+/, "");
-  }
-  return false;
+// Parse the complete shell program once. Only decode individual literal words
+// after the grammar has separated commands, expansions, comments and data.
+await Parser.init();
+const bash = await Language.load(createRequire(import.meta.url).resolve("tree-sitter-bash/tree-sitter-bash.wasm"));
+const parser = new Parser().setLanguage(bash);
+const interpreters = new Set(["sh", "bash", "zsh", "dash", "fish"]);
+
+function shellWord(node: Node | null): string {
+  if (!node) return "$dynamic";
+  if (node.type === "command_name") return shellWord(node.firstNamedChild);
+  if (node.type === "concatenation") return node.namedChildren.map(shellWord).join("");
+  if (node.type === "raw_string") return node.text.slice(1, -1);
+  if (node.type === "string" && node.namedChildren.every(child => child?.type === "string_content"))
+    return node.text.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+  if (node.type === "word" || node.type === "number") return node.text.replace(/\\(.)/g, "$1");
+  return "$dynamic";
 }
 
-function requiresManualTokens(tokens: ParseEntry[], depth: number, readOnly: boolean): boolean {
+export function requiresManualCliApproval(operation: string, depth = 0, readOnly = false): boolean {
+  if (depth > 4) return true;
+  // A command envelope without a verified native engine is not a shell program.
+  if (/^acp\.\w+\.(?:run_command|Bash|bash):/.test(operation)) return true;
+  let tree;
+  try {
+    tree = parser.parse(operation);
+    if (!tree) return true;
+    const root = tree.rootNode;
+    if (root.hasError) return true;
+    for (const node of root.descendantsOfType(["command", "file_redirect"])) {
+      if (!node) return true;
+      if (node.type === "file_redirect") {
+        if (readOnly && node.text.includes(">")) return true;
+        continue;
+      }
+      const name = shellWord(node.childForFieldName("name"));
+      if (name.includes("$")) return true;
+      const args = node.childrenForFieldName("argument").map(shellWord);
+      const tokens = [name, ...args];
+      // Shell input from a pipe or redirected data isn't an argv script.
+      // Never mistake its opaque body for an ordinary data argument.
+      const parent = node.parent;
+      const stdin = parent?.type === "redirected_statement" ||
+        (parent?.type === "pipeline" && parent.firstNamedChild?.id !== node.id);
+      if (stdin && tokens.some(token => interpreters.has(path.basename(token))) &&
+          !args.some(arg => /^-[^-]*c|^--command(?:=|$)/.test(arg))) return true;
+      if (requiresManualTokens(tokens, depth, readOnly)) return true;
+    }
+    return false;
+  } catch {
+    // Parser failures must never widen an existing grant.
+    return true;
+  } finally {
+    tree?.delete();
+  }
+}
+
+function requiresManualTokens(tokens: string[], depth: number, readOnly: boolean): boolean {
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
-    if (typeof token !== "string") {
-      if (readOnly && "op" in token && typeof token.op === "string" && token.op.includes(">")) return true;
-      continue;
-    }
     const executable = path.basename(word(token)!);
     if (readOnly && /^(?:rm|mv|cp|touch|chmod|chown|tee|mkdir|rmdir|truncate|deploy)$/.test(executable)) return true;
-    if (["sh", "bash", "zsh", "dash", "fish"].includes(executable)) {
+    if (interpreters.has(executable)) {
       for (let argument = index + 1; argument < tokens.length; argument++) {
         const flag = word(tokens[argument]);
         if (flag === null) break;
         if (/^-[^-]*c/.test(flag) || flag === "--command") {
           const script = tokens[argument + 1];
-          if (typeof script !== "string" || requiresManualCliApproval(script, depth + 1, readOnly)) return true;
+          if (!script || script.includes("$dynamic") || requiresManualCliApproval(script, depth + 1, readOnly)) return true;
           break;
         }
         if (flag.startsWith("--command=")) {
-          if (requiresManualCliApproval(flag.slice("--command=".length), depth + 1, readOnly)) return true;
+          if (flag.includes("$dynamic") || requiresManualCliApproval(flag.slice("--command=".length), depth + 1, readOnly)) return true;
           break;
         }
       }

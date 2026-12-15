@@ -56,6 +56,8 @@ test("command guards distinguish literal examples, summaries and continuations f
   const agy = (CommandLine: string, toolSummary = "example: DROP TABLE records") =>
     "acp.agy.run_command: " + JSON.stringify({ CommandLine, toolSummary, BypassSandbox: true });
   for (const command of [
+    'printf "%s" "${name:-unknown}" | sort', 'while read -r item; do echo "${item##*/}"; done < list',
+    'case "$file" in *.csv) head "$file";; *) wc -l "$file";; esac',
     "git --version", "git --help", "python3 batch.py \\\n  --plan", 'echo "DROP TABLE records"',
     'echo "kubectl apply -f test.yaml"', "printf '%s' 'argocd app sync demo'", "echo git push",
     "echo 'node deploy-app.mjs --execute'", "git status", "git -C /tmp --version",
@@ -67,6 +69,8 @@ test("command guards distinguish literal examples, summaries and continuations f
     assert.equal(check("Run command (Codex): " + JSON.stringify({ command, reason: "Find DROP TABLE in notes" }), "codex"), false, command);
   }
   for (const command of [
+    'echo "${name:-$(git push)}"', 'cat <(kubectl delete pod demo)', 'bash <<EOF\ngit push\nEOF',
+    'git "$verb"', 'bash -c "$script"', 'if true; then git status', 'git "pu"sh',
     "git --version && git push", "git pu\\\nsh", "git \\\n push", "kubectl ap\\\nply -f test.yaml",
     "echo ok && argocd app sync demo", "echo $(git push)", "echo ok | kubectl apply -f -",
     "echo 'DROP TABLE records' | sqlite3 demo.db", "mysql -e 'DROP TABLE records'", "kubectl delete pod test"
