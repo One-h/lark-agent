@@ -37,6 +37,7 @@ type Contract = ResolvedDispatch & { additions?: string[]; handoffTurnId?: strin
 export type TaskOrigin = { messageId: number; chatId: string; threadId?: string | null; senderId: string; trusted: boolean; policy: string; turnId?: string };
 type Route = { engine: string; model?: string };
 type Job = {
+  selector_retry_of: string | null; native_session_id: string | null;
   id: string; task_id: string; source_id: number; kind: "worker" | "reviewer"; route: string;
   prompt: string; state: string; generation: string | null; parent_id: string | null;
   session_id: string | null; result: string | null; resume_session: string | null; resume_proof: string | null;
@@ -249,12 +250,13 @@ export class TaskOrchestration {
           DROP TABLE lark_orchestration_commands_old;`);
       }
       const migrations = {
+        lark_orchestration_commands: { foreground_turn: "TEXT" },
         lark_orchestration_tasks: { thread_id: "TEXT", task_revision: "INTEGER NOT NULL DEFAULT 1",
           contract_revision: "INTEGER NOT NULL DEFAULT 1", review_revision: "INTEGER NOT NULL DEFAULT 1",
           rework_used: "INTEGER NOT NULL DEFAULT 0", worker_proof: "TEXT", uncertainty_reason: "TEXT" },
         lark_orchestration_jobs: { task_revision: "INTEGER NOT NULL DEFAULT 1", contract_revision: "INTEGER NOT NULL DEFAULT 1",
           review_revision: "INTEGER NOT NULL DEFAULT 0", resume_session: "TEXT", clarification: "INTEGER NOT NULL DEFAULT 0", workspace: "TEXT",
-          native_session_id: "TEXT", native_turn_id: "TEXT", resume_proof: "TEXT", worker_issue: "TEXT" },
+          native_session_id: "TEXT", native_turn_id: "TEXT", resume_proof: "TEXT", worker_issue: "TEXT", selector_retry_of: "TEXT" },
         lark_orchestration_outbox: { reply_source_id: "INTEGER", artifact_id: "TEXT", artifact_name: "TEXT", file_key: "TEXT" }
       };
       for (const [table, columns] of Object.entries(migrations)) {
@@ -336,9 +338,11 @@ export class TaskOrchestration {
 
   ownsForegroundReply(messageId: number, turnId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM lark_orchestration_tasks t JOIN lark_orchestration_commands c
-      ON c.task_id=t.id AND c.source_id=t.message_id AND c.action='dispatch' AND c.status='approved'
-      WHERE t.message_id=? AND json_extract(t.spec,'$.delivery')='worker_only' AND json_extract(t.spec,'$.handoffTurnId')=?`)
-      .get(messageId, turnId));
+      ON c.task_id=t.id AND c.status='approved'
+      WHERE c.source_id=? AND json_extract(t.spec,'$.delivery')='worker_only'
+        AND ((c.action='dispatch' AND c.source_id=t.message_id AND json_extract(t.spec,'$.handoffTurnId')=?)
+          OR (c.action='follow_up' AND c.foreground_turn=?))`)
+      .get(messageId, turnId, turnId));
   }
 
   private workerFiles(job: Job, artifacts: TaskArtifacts): string {
@@ -474,8 +478,8 @@ export class TaskOrchestration {
         if (["authorizing", "rejected", "expired", "failed"].includes(task.status))
           throw new TaskCommandError({ reason: "task_" + task.status, message: "Task has no recoverable or authorized worker" });
       }
-      this.db.prepare("INSERT INTO lark_orchestration_commands(source_id,task_id,action,request_hash,status) VALUES(?,?,?,?,'authorizing')")
-        .run(origin.messageId, task.id, request.action, hash);
+      this.db.prepare("INSERT INTO lark_orchestration_commands(source_id,task_id,action,request_hash,status,foreground_turn) VALUES(?,?,?,?,'authorizing',?)")
+        .run(origin.messageId, task.id, request.action, hash, origin.turnId ?? null);
       return { id: task.id, revision: task.task_revision, priorResultId: task.current_result, previous: undefined };
     })();
     if (command.previous) {
@@ -745,12 +749,27 @@ export class TaskOrchestration {
           + "\n\n复核：" + label + (explicit ? "\n" + verdict.body : "\n未取得可确认的验收结论。"));
         return;
       }
+      // Only an explicit pre-prompt selector failure proves that no work started.
+      // Keep the failed host receipt for acknowledgement and give the retry a fresh ID.
+      const diagnostic = acpDiagnostic(status?.diagnostic);
+      if (state === "failed" && status?.state === "failed" && snapshot?.engineId === "agy"
+        && diagnostic?.stage === "model" && diagnostic.code === "selector"
+        && !job.selector_retry_of && !job.native_session_id && !sessionId && !snapshot.nativeIdentity
+        && !status.result && !snapshot.inputs?.length && !snapshot.approvals.length
+        && task.task_revision === job.task_revision && task.contract_revision === job.contract_revision
+        && this.options.allows(taskOrigin(task), "execute")) {
+        const retry = this.enqueue(task, job.source_id, "worker", JSON.parse(job.route), job.prompt,
+          { resultId: job.parent_id ?? undefined, clarification: job.clarification });
+        this.db.prepare("UPDATE lark_orchestration_jobs SET selector_retry_of=? WHERE id=?").run(job.id, retry);
+        this.workerIssue(job, formatAcpFailure(diagnostic));
+        this.setStatus(task.id, "queued");
+        return;
+      }
       if (sessionId) this.db.prepare("UPDATE lark_orchestration_tasks SET worker_session=?,worker_proof=? WHERE id=?")
         .run(sessionId, proof ?? null, task.id);
       if (noResult) {
-        const diagnostic = acpDiagnostic(status?.diagnostic);
         const reason = artifactError ? "产物引用无法验证（" + artifactError + "），未交付或送审。"
-          : diagnostic ? formatAcpFailure(diagnostic)
+          : diagnostic ? (job.selector_retry_of ? "已自动重试一次。" : "") + formatAcpFailure(diagnostic)
           : status?.result?.status === "cancelled" ? "引擎已取消本轮执行。"
           : state === "failed" ? "引擎执行失败，未返回具体错误。"
           : output.label === "blocked" ? "Worker 报告受阻，但未说明原因。"
@@ -851,7 +870,7 @@ export class TaskOrchestration {
         .pluck().get(task.id, input.contract_revision, sourceId) as string | undefined;
       if (receipt?.startsWith("{")) {
         const record = JSON.parse(receipt);
-        if (record.jobId === input.id && record.turnId && (record.turnGrant === "manual" || record.turnGrant === "automatic"))
+        if (record.jobId === (input.selector_retry_of ?? input.id) && record.turnId && (record.turnGrant === "manual" || record.turnGrant === "automatic"))
           grant = record.turnGrant;
       }
     }

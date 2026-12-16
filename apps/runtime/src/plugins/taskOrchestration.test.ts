@@ -945,3 +945,53 @@ test("trusted workers require an unambiguous input both before and after approva
   assert.equal(calls, 1);
   assert.deepEqual(f.answers.map(answer => answer.allow), [false, false]);
 });
+
+test("worker-only follow-up owns just its admitted turn and retries AGY setup once across restart", async t => {
+  const f = fixture(t);
+  const id = taskId(await f.service.command({ ...origin, turnId: "first" },
+    { ...dispatch, delivery: "worker_only", worker: { engine: "agy" } }, approved));
+  await tick(f);
+  f.finish(0, "Result: deliver\nFirst answer");
+  await tick(f, 2);
+  await f.service.command({ ...origin, messageId: 2, turnId: "second" },
+    { action: "follow_up", taskId: id, expectedRevision: f.revision(id), text: "Add a report", expandsScope: true },
+    async () => ({ turnGrant: "manual" as const }));
+  await tick(f);
+  const fail = (index: number) => {
+    f.native.get(String(f.starts[index].id))!.status = { state: "failed", diagnostic: { stage: "model", code: "selector" } };
+  };
+  fail(1);
+  await tick(f);
+  f.restart();
+  assert.equal(f.service.ownsForegroundReply(2, "second"), true);
+  assert.equal(f.service.ownsForegroundReply(2, "other"), false);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.starts.length, 3);
+  assert.notEqual(f.starts[2].id, f.starts[1].id);
+  assert.ok(f.starts[1].sessionId);
+  assert.equal(f.starts[2].sessionId, f.starts[1].sessionId);
+  assert.equal(f.service.workerTurn(String(f.starts[2].id))?.grant, "manual");
+  fail(2);
+  await tick(f, 3);
+  assert.equal(f.starts.length, 3);
+  assert.deepEqual(f.targets, [1, 2]);
+  assert.match(f.sent[1], /已自动重试一次/);
+});
+
+test("AGY selector recovery delivers once and never replays a session with execution evidence", async t => {
+  const f = fixture(t);
+  for (const messageId of [1, 2]) {
+    await f.service.command({ ...origin, messageId }, { ...dispatch, worker: { engine: "agy" } }, approved);
+    await tick(f);
+    const run = f.native.get(String(f.starts.at(-1)!.id))!;
+    run.status = { state: "failed", diagnostic: { stage: "model", code: "selector" },
+      sessionId: messageId === 1 ? undefined : "already-started" };
+    await tick(f);
+    if (messageId === 1) f.finish(1, "Result: deliver\nRecovered");
+    await tick(f, 2);
+  }
+  assert.equal(f.starts.length, 3);
+  assert.deepEqual(f.targets, [1, 2]);
+  assert.match(f.sent[0], /Recovered/);
+  assert.match(f.sent[1], /选择器/);
+});
